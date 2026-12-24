@@ -592,6 +592,8 @@ fn bulging(start: Point2, end: Point2, kind: usize, bulge: f64) -> Curve2 {
     let side = chord.perpendicular() * bulge;
     match kind {
         0 => Line::new(start, end).into(),
+        // The radius would be so large that rounding moves the ends by more than a nanometre.
+        1 if bulge.abs() < 1e-4 => Line::new(start, end).into(),
         1 => {
             // The angle between chord and tangent is half of the sweep.
             let half = 2.0 * libm::atan(2.0 * bulge);
@@ -610,6 +612,21 @@ fn bulging(start: Point2, end: Point2, kind: usize, bulge: f64) -> Curve2 {
             Nurbs::new(2, knots, points, vec![1.0, 2.0, 0.7, 1.0])
                 .unwrap()
                 .into()
+        }
+    }
+}
+
+#[test]
+fn bulging_curves_join_their_ends() {
+    let (start, end) = (p(-22.9, 8.7), p(27.3, -14.6));
+    for kind in 0..4 {
+        for bulge in [0.3, 1e-2, 1.01e-4, 1e-6, 1e-8, 0.0, -1e-7, -1.01e-4, -0.3] {
+            let there = bulging(start, end, kind, bulge);
+            let back = Line::new(end, start).into();
+            assert!(
+                Path2::new(vec![there, back], 1e-9).is_ok(),
+                "{kind} {bulge}"
+            );
         }
     }
 }

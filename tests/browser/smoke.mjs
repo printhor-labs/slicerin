@@ -235,6 +235,18 @@ async function main(browser, server) {
     const event = new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true });
     document.getElementById("app").dispatchEvent(event);
   })()`);
+  // Waits until frames are quick again. The page handles keys with the next frame, and without a
+  // graphics card that may take seconds after something large was drawn.
+  const settled = () => run(`new Promise((done) => {
+    let [last, quick] = [performance.now(), 0];
+    const next = () => {
+      const now = performance.now();
+      quick = now - last < 200 ? quick + 1 : 0;
+      last = now;
+      quick < 10 ? requestAnimationFrame(next) : done(true);
+    };
+    requestAnimationFrame(next);
+  })`);
   // 2 is Ctrl, and 4 is the command key of macOS.
   const command = process.platform === "darwin" ? 4 : 2;
   const press = async (key, code, number, modifiers = command) => {
@@ -399,16 +411,20 @@ async function main(browser, server) {
   await press("z", "KeyZ", 90);
   await drop("torus.stl", torus(300, 60));
   await says("torus.stl is on the bed");
+  await settled();
   await run(`(() => {
-    const pauses = window.pauses_seen = { last: performance.now(), longest: 0, frames: 0 };
+    const pauses = window.pauses_seen = { last: performance.now(), longest: 0, before: "", frames: 0 };
+    const status = document.getElementById("status");
     const look = () => {
       const now = performance.now();
-      pauses.longest = Math.max(pauses.longest, now - pauses.last);
+      if (now - pauses.last > pauses.longest) {
+        pauses.longest = now - pauses.last;
+        pauses.before = status.textContent;
+      }
       pauses.last = now;
     };
     const timer = setInterval(look, 10);
     // The status changes just before the result is drawn.
-    const status = document.getElementById("status");
     new MutationObserver((_, observer) => {
       if (!status.textContent.includes("The G-code is ready")) return;
       look();
@@ -433,8 +449,8 @@ async function main(browser, server) {
   const start = Date.now();
   await says("The G-code is ready");
   const seconds = ((Date.now() - start) / 1000).toFixed(1);
-  const { longest, frames, isComplete } = await run("window.pauses_seen");
-  console.log(`   a ring of 36,000 triangles: ${seconds} s, ${frames} frames, the longest pause ${longest.toFixed(0)} ms`);
+  const { longest, before, frames, isComplete } = await run("window.pauses_seen");
+  console.log(`   a ring of 36,000 triangles: ${seconds} s, ${frames} frames, the longest pause ${longest.toFixed(0)} ms, before "${before}"`);
   check(isComplete && longest < LONGEST_PAUSE, "the page answers while it slices");
   await picture("ring");
 
