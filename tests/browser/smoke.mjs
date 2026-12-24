@@ -420,6 +420,13 @@ async function main(browser, server) {
   await press("z", "KeyZ", 90);
   await drop("torus.stl", torus(300, 60));
   await says("torus.stl is on the bed");
+  await press("Enter", "Enter", 13);
+  await says("Slicing");
+  await sleep(500);
+  await press("Escape", "Escape", 27, 0);
+  await says("Slicing was cancelled");
+  check(true, "a job can be cancelled");
+  // The first run has drawn the previous result again, which is not part of slicing.
   await settled();
   await run(`(() => {
     const pauses = window.pauses_seen = { last: performance.now(), longest: 0, counted: 0, frames: 0 };
@@ -440,12 +447,6 @@ async function main(browser, server) {
     };
     requestAnimationFrame(next);
   })()`);
-  await press("Enter", "Enter", 13);
-  await says("Slicing");
-  await sleep(500);
-  await press("Escape", "Escape", 27, 0);
-  await says("Slicing was cancelled");
-  check(true, "a job can be cancelled");
   await press("Enter", "Enter", 13);
   await says("Slicing…");
   const start = Date.now();
