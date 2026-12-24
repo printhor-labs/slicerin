@@ -12,7 +12,9 @@ const CELL_SIZE: f64 = 4.0;
 /// `radius` away that is kept, or itself.
 ///
 /// Points are visited in order and kept if no kept point is near. So no point moves
-/// further than `radius`, and points that were kept are more than `radius` apart.
+/// further than `radius`, and points that were kept are more than `radius` apart. The
+/// others are replaced once all kept points are known. So copies of a point always get
+/// the same replacement, and a closed surface stays closed.
 /// Space is divided into cells, stored in a hash table, and only the cells within the
 /// radius are searched.
 ///
@@ -30,9 +32,7 @@ pub(crate) fn weld(points: &[Point3], radius: f64) -> Vec<u32> {
     // knows the next.
     let mut first: HashMap<[i64; 3], u32> = HashMap::with_capacity(points.len() / 4);
     let mut next = vec![LAST; points.len()];
-    let mut replacement = Vec::with_capacity(points.len());
-    for (index, &point) in points.iter().enumerate() {
-        let index = index as u32;
+    let nearest = |point: Point3, first: &HashMap<[i64; 3], u32>, next: &[u32]| {
         let range = |coordinate: f64| cell(coordinate - radius)..=cell(coordinate + radius);
         let mut nearest: Option<(f64, u32)> = None;
         for x in range(point.x) {
@@ -50,10 +50,27 @@ pub(crate) fn weld(points: &[Point3], radius: f64) -> Vec<u32> {
                 }
             }
         }
-        replacement.push(nearest.map_or(index, |(_, other)| other));
-        if nearest.is_none() {
-            let place = [cell(point.x), cell(point.y), cell(point.z)];
-            next[index as usize] = first.insert(place, index).unwrap_or(LAST);
+        nearest
+    };
+    let mut replacement = Vec::with_capacity(points.len());
+    // The points for which a nearer one may be kept later.
+    let mut open = Vec::new();
+    for (index, &point) in points.iter().enumerate() {
+        let index = index as u32;
+        let found = nearest(point, &first, &next);
+        replacement.push(found.map_or(index, |(_, other)| other));
+        match found {
+            Some((distance, _)) if distance > 0.0 => open.push(index),
+            Some(_) => {}
+            None => {
+                let place = [cell(point.x), cell(point.y), cell(point.z)];
+                next[index as usize] = first.insert(place, index).unwrap_or(LAST);
+            }
+        }
+    }
+    for index in open {
+        if let Some((_, other)) = nearest(points[index as usize], &first, &next) {
+            replacement[index as usize] = other;
         }
     }
     replacement
@@ -74,18 +91,27 @@ mod tests {
         assert_eq!(weld(&points, 1e-6), [0, 0]);
     }
 
+    #[test]
+    fn copies_of_a_point_stay_together() {
+        // The second point is near the first one, and nearer to the third one, which comes later.
+        let points = [0.0, 0.9, 1.5, 0.9].map(|x| Point3::new(x, 0.0, 0.0));
+        assert_eq!(weld(&points, 1.0), [0, 2, 2, 2]);
+    }
+
     proptest! {
         #[test]
         fn agrees_with_comparing_all(points in vec(point3(), 0..60), radius in 1.0..500.0) {
-            let mut expected: Vec<u32> = Vec::new();
+            let mut kept: Vec<usize> = Vec::new();
             for (index, point) in points.iter().enumerate() {
-                let kept = (0..index).filter(|&i| expected[i] == i as u32);
-                let nearest = kept
-                    .map(|i| (point.distance(points[i]), i))
-                    .filter(|near| near.0 <= radius)
-                    .min_by(|a, b| a.partial_cmp(b).unwrap());
-                expected.push(nearest.map_or(index, |near| near.1) as u32);
+                if kept.iter().all(|&i| point.distance(points[i]) > radius) {
+                    kept.push(index);
+                }
             }
+            let nearest = |point: &Point3| {
+                let distances = kept.iter().map(|&i| (point.distance(points[i]), i));
+                distances.min_by(|a, b| a.partial_cmp(b).unwrap()).unwrap().1 as u32
+            };
+            let expected: Vec<u32> = points.iter().map(nearest).collect();
             prop_assert_eq!(weld(&points, radius), expected);
         }
     }

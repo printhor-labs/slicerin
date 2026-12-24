@@ -85,7 +85,7 @@ impl Host for Desktop {
 
     fn choose_files(&mut self) {
         let dialog = rfd::FileDialog::new().add_filter(
-            &tr("Models, scans, photos, settings and jobs"),
+            tr("Models, scans, photos, settings and jobs"),
             &[
                 "stl", "STL", "3mf", "3MF", "ply", "PLY", "xyz", "xyzn", "pts", "asc", "txt",
                 "csv", "json", "jpg", "JPG", "jpeg", "JPEG", "png", "PNG",
@@ -97,7 +97,7 @@ impl Host for Desktop {
     }
 
     fn choose_settings(&mut self) {
-        let dialog = rfd::FileDialog::new().add_filter(&tr("Settings (JSON)"), &["json", "JSON"]);
+        let dialog = rfd::FileDialog::new().add_filter(tr("Settings (JSON)"), &["json", "JSON"]);
         if let Some(path) = dialog.pick_file() {
             self.read(std::iter::once(path.as_path()));
         }

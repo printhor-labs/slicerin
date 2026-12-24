@@ -88,7 +88,8 @@ jobs:
         with:
           tool: cargo-fuzz
       - run: mkdir -p fuzz/corpus/stl && cp ../../fixtures/*.stl fuzz/corpus/stl
-      - run: cargo fuzz run ${{ matrix.reader }} -- -max_total_time=60
+      # The installed cargo-fuzz is built for musl and would use that target, which has no sanitizer.
+      - run: cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.reader }} -- -max_total_time=60
 
   build-web:
     runs-on: ubuntu-latest

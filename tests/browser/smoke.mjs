@@ -31,8 +31,10 @@ const CHROME = process.env.CHROME ?? ["/usr/bin/google-chrome", "/usr/bin/chromi
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find(existsSync);
 const FIXTURES = resolve(import.meta.dirname, "../../fixtures");
 const TIMEOUT = 90_000;
-/// The longest time without a new frame while slicing, in ms. A blocked page takes seconds.
-const LONGEST_FRAME = 700;
+/// The longest time in which the page does nothing else while it slices, in ms. A blocked page takes
+/// seconds. Frames would not tell: without a graphics card, Chrome needs seconds to draw the result,
+/// but the page still answers.
+const LONGEST_PAUSE = 700;
 
 const folder = mkdtempSync(join(tmpdir(), "slicerin-smoke-"));
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -398,11 +400,14 @@ async function main(browser, server) {
   await drop("torus.stl", torus(300, 60));
   await says("torus.stl is on the bed");
   await run(`(() => {
-    const frames = window.frames_seen = { last: performance.now(), longest: 0, count: 0 };
-    const next = (now) => {
-      frames.longest = Math.max(frames.longest, now - frames.last);
-      frames.last = now;
-      frames.count += 1;
+    const pauses = window.pauses_seen = { last: performance.now(), longest: 0, frames: 0 };
+    setInterval(() => {
+      const now = performance.now();
+      pauses.longest = Math.max(pauses.longest, now - pauses.last);
+      pauses.last = now;
+    }, 10);
+    const next = () => {
+      pauses.frames += 1;
       requestAnimationFrame(next);
     };
     requestAnimationFrame(next);
@@ -417,10 +422,12 @@ async function main(browser, server) {
   await says("Slicing…");
   const start = Date.now();
   await says("The G-code is ready");
-  const { longest, count } = await run("window.frames_seen");
   const seconds = ((Date.now() - start) / 1000).toFixed(1);
-  console.log(`   a ring of 36,000 triangles: ${seconds} s, ${count} frames, the longest ${longest.toFixed(0)} ms`);
-  check(longest < LONGEST_FRAME, "the page answers while it slices");
+  // Also what the page does with the result.
+  await sleep(500);
+  const { longest, frames } = await run("window.pauses_seen");
+  console.log(`   a ring of 36,000 triangles: ${seconds} s, ${frames} frames, the longest pause ${longest.toFixed(0)} ms`);
+  check(longest < LONGEST_PAUSE, "the page answers while it slices");
   await picture("ring");
 
   await press("z", "KeyZ", 90);

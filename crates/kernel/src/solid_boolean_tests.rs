@@ -5,7 +5,7 @@ use proptest::prelude::*;
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 use crate::testing::{Soup, assert_close, cuboid, hash, rotation3, sphere, torus};
-use crate::{Affine3, Lattice, LatticeKind, Point3, Solid, SolidError, Tolerance, Vec3};
+use crate::{Affine3, Lattice, LatticeKind, Point3, Rotation3, Solid, SolidError, Tolerance, Vec3};
 
 fn tolerance() -> Tolerance {
     Tolerance::default()
@@ -146,6 +146,35 @@ fn results_are_identical_on_every_platform() {
         10_275_778_936_244_457_525,
     ];
     assert_eq!(hashes, expected);
+}
+
+/// Corners of the result are little more than a grid step apart here. The surface must not tear
+/// where they are joined.
+#[test]
+fn corners_that_are_almost_joined_leave_no_gap() {
+    let rotation = |quaternion| Affine3::rotation(Rotation3::from_quaternion(quaternion).unwrap());
+    let turn = rotation([
+        0.816911617122316,
+        0.39360070048464635,
+        0.1156239412813988,
+        -0.40541953898542443,
+    ]);
+    let other_turn = rotation([
+        0.0019590589562654423,
+        -0.23919123441344714,
+        0.7224637081665075,
+        0.6487140401209741,
+    ]);
+    let shift = Vec3::new(0.19470624096126393, 2.682890104159826, 5.160108174042806);
+    let cube = block([-5, -5, -5], [5, 5, 5]);
+    let turned = cube.transformed(turn, &tolerance()).unwrap();
+    let moved = Affine3::translation(shift) * other_turn;
+    let other = cube.transformed(moved, &tolerance()).unwrap();
+    let rest = cube.difference(&turned, &tolerance()).unwrap();
+    let [union, common, left, right] = volumes(&rest, &other);
+    assert_close!(union, rest.volume() + other.volume() - common, 1e-6);
+    assert_close!(left, rest.volume() - common, 1e-6);
+    assert_close!(right, other.volume() - common, 1e-6);
 }
 
 fn corner() -> impl Strategy<Value = [i32; 3]> {
