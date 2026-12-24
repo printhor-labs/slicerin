@@ -1,0 +1,338 @@
+![Minimum Rust: 1.100](https://img.shields.io/badge/Minimum%20Rust%20Version-1.100-green.svg)
+![CI](https://github.com/printhor-labs/slicerin/actions/workflows/ci.yml/badge.svg)
+[![Slicerin](https://img.shields.io/badge/Slicerin-open-blue.svg)](https://printhor-labs.github.io/slicerin/)
+![Status: beta](https://img.shields.io/badge/Status-beta-f5b84b.svg)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
+<p align="center">
+  <img src="docs/logo/slicerin-logo.svg" alt="Slicerin" width="400" />
+</p>
+
+<h3>Slicerin: From 3D models, scans and photos to G-code, entirely in your browser</h3>
+
+<h5><p align="center"><i>If you are using this product or like the project, please <a href="https://github.com/printhor-labs/slicerin/stargazers">★</a> this repository to show your support! 🤩</i></p></h5>
+
+> [!WARNING]
+> **Slicerin is a beta.** It can still fail while it runs, and no part has been printed with it yet. Save your work often,
+> look at the layers and check the G-code before you print, and never leave the machine alone. It comes without any
+> warranty.
+
+# Overview
+
+Slicerin turns geometry into machine motion: 3D printing first, then cutting and milling. It is written in Rust and is
+meant to run entirely in the browser as WebAssembly. The native builds run the same code and exist mainly for debugging.
+
+Please consider supporting printhor-lab with a donation
+
+<a href="https://liberapay.com/printhor-labs/donate">
+  <img src="https://liberapay.com/assets/widgets/donate.svg" alt="Liberapay">
+</a>
+
+**Status: early development.** The web app and the command line turn STL and 3MF files, and point clouds of scanners, into G-code for printers with Marlin, Klipper or Printhor. See
+[ROADMAP.md](ROADMAP.md) for the plan, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and
+[docs/decisions](docs/decisions) for the reasons behind it.
+
+## Structure
+
+| Crate | Contents |
+|---|---|
+| `crates/kernel` | Geometry kernel: numbers, topology, geometry, booleans, distances, morphology and kinematics, each in its own module |
+| `crates/formats` | File formats: STL and 3MF, and point clouds in PLY and XYZ |
+| `crates/reconstruct` | From the points of a scanner, or from photos, to a closed solid |
+| `crates/cam` | Manufacturing strategy shared by all processes: layers, progress and diagnostics |
+| `crates/motion` | Machine programs of any process: statistics and verification |
+| `crates/gcode` | G-code for Marlin, Klipper and Printhor, and a parser to check it |
+| `crates/fdm` | 3D printing: settings, walls, infill, bridges, supports, cooling and the order of the beads |
+| `crates/engine` | Services over a document, used by every host: import, inspect, plan, write |
+| `crates/cli` | Command line |
+| `crates/app` | User interface, for the browser and for a native window |
+| `tests` | Tests from a model to G-code, with golden files |
+
+More crates are added as the roadmap advances.
+
+## Requirements
+
+- [Rust through rustup](https://rustup.rs). `rust-toolchain.toml` selects the compiler version, components and wasm target.
+- [Trunk](https://trunkrs.dev), to build and serve the web app.
+- Node.js and `wasm-bindgen-cli`, only to run the wasm tests. The browser test needs Chrome and Node.js 22 or later.
+
+```sh
+cargo install trunk --locked
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+```
+
+The `wasm-bindgen-cli` version must match the `wasm-bindgen` version in `Cargo.toml` exactly.
+
+## Build & Run
+
+Please consider omiting --release for debug and development
+
+```sh
+trunk serve --release                       # web app, at http://127.0.0.1:8080
+cargo run -p slicerin-app --release         # the same app in a native window
+cargo run -p slicerin-cli --release         # command line
+```
+
+## Build
+
+```sh
+trunk build --release                      # static site in dist/
+cargo build --release -p slicerin-cli      # target/release/slicerin
+cargo build --release -p slicerin-app      # target/release/slicerin-app
+```
+
+## Validate the installation
+
+1. The command line reports its version:
+
+   ```console
+   $ cargo run -q -p slicerin-cli -- --version
+   slicerin 0.1.0
+   ```
+
+2. Logs go to standard error, separate from results. This discards the results and shows only the log:
+
+   ```console
+   $ RUST_LOG=debug cargo run -q -p slicerin-cli 2>&1 >/dev/null
+   ... DEBUG slicerin: no command given, printing help
+   ```
+
+3. The interface draws correctly in both targets. Each command should end with `shows_name_and_version ... ok`:
+
+   ```sh
+   cargo test -p slicerin-app --test ui
+   cargo test -p slicerin-app --test ui --target wasm32-unknown-unknown
+   ```
+
+4. With `trunk serve` running, <http://127.0.0.1:8080> shows "Slicerin", "Version 0.1.0" and an empty bed. It needs a browser with WebGPU or WebGL 2.
+
+5. A model is read and cut. The plate measures 40 x 20 x 10 mm and has a square hole of 10 mm, so its volume is
+   7000 mm³ and each section has 700 mm²:
+
+   ```console
+   $ cargo run -q -p slicerin-cli -- inspect fixtures/plate.stl
+   size       40.000 x 20.000 x 10.000 mm
+   ...
+   volume     7000.000 mm³
+   closed     yes
+   $ cargo run -q -p slicerin-cli -- section fixtures/plate.stl --layer 3
+   layer      3 of 50
+   z          0.5000 mm
+   area       700.000 mm²
+   ...
+   ```
+
+   With `--svg` it draws the section instead. Open the file in a browser:
+
+   ```sh
+   cargo run -q -p slicerin-cli -- section fixtures/plate.stl --layer 3 --svg > layer.svg
+   ```
+
+6. A path becomes G-code. This example writes a tube of 40 mm in diameter and 20 mm high, with a wall of one bead that rises
+   without stopping. Its length is 100 turns of `2π · 20 mm`, and its volume that length times 0.0814 mm²:
+
+   ```console
+   $ cargo run -q -p slicerin-gcode --example tube > tube.gcode
+   length        12566.4 mm
+   volume        1023.1 mm³
+   time          314 s
+   ...
+   ```
+
+   Any G-code viewer can open `tube.gcode`. It has no start sequence, so do not send it to a printer.
+
+7. A model becomes G-code. The report shows what it needs:
+
+   ```console
+   $ cargo run -q -p slicerin-cli -- slice fixtures/cube.stl -o cube.gcode
+   layers     100
+   ...
+   ```
+
+## Slice in the browser
+
+Open or drop STL, 3MF, PLY or XYZ files, check the pages of the printer, the filament and the process, and press **Slice**. Nothing leaves
+the computer, and after the first visit it also works without a network. **Save job** gives a file that the command line
+repeats, next to the model:
+
+```sh
+slicerin slice --job part.json -o part.gcode
+```
+
+The page of the model renames a part and saves it, with all its changes, as 3MF or STL. Prefer 3MF: it is an open standard, and keeps the
+unit, the names and the exact coordinates.
+
+After slicing, **Path** follows the nozzle: **By time** draws each segment gradually, with its accelerations, and **By segment**
+draws them complete, one after another. Movements without printing are thin lines. The card on the left shows the average speed,
+and what the fan, the filament and the heaters do. Space plays and stops, and the left and right arrows go step by step.
+
+The mouse turns the scene; with Shift or another button it moves it, and the wheel zooms. Dragging the part moves it on the
+bed. Ctrl (or ⌘) with O opens, with Enter slices, with S downloads the G-code, and with Z undoes; Esc cancels.
+
+The language, English or Spanish, is chosen at the top. **Settings** keeps your settings under a name in the browser, and exports and imports
+them as JSON. **Install app**, which appears when Chrome allows it, opens Slicerin in its own window.
+
+When a newer version is published, the page says so and lets you save your work first. The browser also asks before you close or
+reload a page with work in it.
+
+### Accessible version
+
+The first press of Tab, or a screen reader, finds the link "Accessible version" (F6 leads to it from the drawing). It has the same functions made of HTML elements, for
+the keyboard, screen readers, large text and your own colours. It is written for level AAA of [WCAG 2.2](https://www.w3.org/TR/WCAG22/) and checked by programs, but people with screen readers have not
+tried it yet. Please report what does not work.
+
+### Printhor
+
+Choose the firmware **Printhor** for [Printhor](https://github.com/printhor-labs/printhor) 0.2.0 or later. It gets the commands of Marlin, and curves as `G5` where a program has them.
+
+### Publish the web app
+
+The workflow `pages.yml` publishes the web app after CI passes on the branch `main`. In the settings of the repository, the source of Pages
+must be "GitHub Actions".
+
+## Slice in the command line
+
+```sh
+slicerin settings > settings.json          # the default settings; edit what your printer needs
+slicerin slice part.stl --settings settings.json -o part.gcode --save-job part.json
+slicerin slice --job part.json -o again.gcode      # the same G-code again
+slicerin slice a.stl b.stl plate.3mf -o all.gcode   # several files, next to each other
+slicerin slice part.stl --dump stages --layer 42   # the intermediate results of a layer, as SVG and JSON
+```
+
+A settings file only needs the values that differ from the default ones. `slicerin settings --schema` describes them all.
+The defaults are for PLA on a printer with a bed of 220 x 220 mm: check at least the size, the temperatures and the
+retraction before printing.
+
+## Scans
+
+A PLY or XYZ file with points becomes a closed solid. In the app, scans that are opened together are views of the same object and are
+put together, if they overlap: turn the object by at most 45° between two scans, and open the files in that order. An AI client can do this too, and a saved job repeats it in the command line.
+
+```sh
+slicerin inspect scan.ply                           # how exact it is, and what was guessed
+slicerin export scan.xyz -o part.3mf                # a model for other programs; also .stl
+slicerin export --job part.json -o part.3mf         # the parts of a job, with their changes
+slicerin slice scan.xyz -o part.gcode
+```
+
+The recipe of the part has the unit, the detail and a scale, to correct it with a distance that you measured. An AI client, or the chat of
+the app, can change them. Areas that the scanner did not see are closed with a smooth surface, and the report says where.
+
+## Photos
+
+Photos of an object from all sides become a part too, for example from a phone. A printed sheet with marks under the object tells
+the program its size and where each photo was taken. **This has only been tried with calculated photos so far**, not with those of a real phone.
+
+1. Get the sheet, with "Copy an object from photos" in the app or with `slicerin photo-sheet`. Print it on white, matt A4 paper in actual
+   size (100 %), and check that its line is 100 mm long.
+2. Lay it flat, put the object in the middle, and do not move them any more. A plain surface needs spots: a pen, tape or chalk. Shiny and transparent
+   objects need a matt powder.
+3. Take 20 to 40 sharp photos in two circles around it, one from about 30° above the table and one from about 60°, with 10° to 20° between
+   neighbours. The object should fill a third to half of each photo, with many marks around it. Do not zoom, and use no flash.
+4. Open them together in the app, or take them there with the phone, and choose "Make the part". They must be JPEG or PNG files. An iPhone saves JPEG after
+   Settings, Camera, Formats, Most Compatible.
+
+```sh
+slicerin inspect photos/*.jpg                       # which photos were used, and how exact the points are
+slicerin export photos/*.jpg -o part.3mf
+```
+
+The base becomes flat, and the photos never leave your device.
+
+## Use with an AI client
+
+`slicerin-mcp` is a server for clients of the [Model Context Protocol](https://modelcontextprotocol.io). Build it with
+`cargo build --release -p slicerin-mcp`, and let the client start it with the folder of your models:
+
+```json
+{ "mcpServers": { "slicerin": { "command": "/path/to/slicerin-mcp", "args": ["--folder", "/path/to/models"] } } }
+```
+
+Then describe the part that you need: "a bracket 40 mm wide with two holes for M4 screws in each arm". The assistant makes it from
+named dimensions and steps, looks at it, checks whether it can be printed, and changes it when you ask. It can round and chamfer edges, make threads and
+letters, move an outline along a path, flatten, bend or twist a part, add a texture, and remove details. All of this also works on
+the models in the folder, which it can drill, cut, hollow or combine too.
+
+The server does not use the network and only reads and writes files in that folder, without replacing any. What it answers goes to the
+client, which may send it to its AI service.
+
+The same recipes work without AI. `slicerin make part.json --set width=50 --save-job job.json` makes a part, and
+`slicerin slice --job job.json` slices it. `slicerin make --schema` describes the format:
+
+```json
+{
+  "parameters": { "width": 40, "hole": 4.4 },
+  "steps": [
+    { "name": "plate", "do": { "add": { "shape": { "box": { "size_mm": ["width", 20, 4] } } } } },
+    { "name": "hole", "do": { "remove": {
+      "shape": { "cylinder": { "radius_mm": "hole / 2", "height_mm": 6 } }, "at_mm": [0, 0, -1] } } }
+  ]
+}
+```
+
+### Chat in the app
+
+Press "Chat" at the top of the app to talk to Claude, which makes and changes the parts in front of you, looks at them and slices them.
+It needs an [API key](https://platform.claude.com/settings/keys) of your own account in the Claude Console, which pays for what you use;
+a plan of claude.ai is separate. In the native window, `ANTHROPIC_API_KEY` or the sign-in of `ant auth login` work too.
+
+What you write and what Claude looks at is sent to Anthropic. The key is forgotten when you close the app, unless you choose to keep it.
+You can stop Claude and undo each change, and only you save files.
+
+In a browser with [WebMCP](https://webmachinelearning.github.io/webmcp/), tick "Assistant" at the top of the page to let the assistant
+of the browser use the open document. It is off in every visit.
+
+## Test
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --target wasm32-unknown-unknown -- -D warnings
+cargo test --workspace
+cargo test -p slicerin-app -p slicerin-cam -p slicerin-engine -p slicerin-fdm -p slicerin-formats \
+  -p slicerin-gcode -p slicerin-kernel -p slicerin-mcp -p slicerin-motion -p slicerin-reconstruct -p slicerin-tests \
+  --target wasm32-unknown-unknown
+```
+
+A real browser also tests the web app without a network. It needs Chrome, and about 5 GB of free disk space, or Chrome does not store the
+app:
+
+```sh
+trunk build --release
+cargo build --release -p slicerin-cli
+node tests/browser/smoke.mjs dist target/release/slicerin
+```
+
+The command-line crate is left out of the wasm tests because its tests start a process.
+
+The readers are also tested with random files. This needs `cargo install cargo-fuzz`, and stops after one minute:
+
+```sh
+cd crates/formats
+mkdir -p fuzz/corpus/stl && cp ../../fixtures/*.stl fuzz/corpus/stl          # or three_mf, cloud
+RUSTC_BOOTSTRAP=1 cargo fuzz run stl -- -max_total_time=60
+```
+
+`RUSTC_BOOTSTRAP=1` lets the stable compiler use the sanitizer that the fuzzer needs.
+
+The golden files in `tests/golden` are reviewed G-code. After changing the output on purpose, write them again and review
+the difference:
+
+```sh
+UPDATE_GOLDEN=1 cargo test -p slicerin-tests
+```
+
+The tests of `kernel` also check that each of its modules only uses those below it.
+
+## Publish
+
+`dist/` is a static site that works in any folder of any server. `.github/workflows/pages.yml` publishes it to GitHub Pages
+after CI passes on the main branch; first choose "GitHub Actions" as the source in the settings of the repository.
+
+## Debug
+
+- Start with a native build: any Rust debugger works on `target/debug/slicerin` and `target/debug/slicerin-app`. Slicerin's
+  own crates are not optimised in debug builds, so they are easy to step through.
+- Set `RUST_LOG` to change what native builds log, for example `RUST_LOG=slicerin_app=debug`.
+- In the browser, logs and panics appear in the developer console.

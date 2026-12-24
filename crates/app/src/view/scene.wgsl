@@ -1,0 +1,127 @@
+// The lines of the bed, the surface of the part, and the beads of a plan.
+
+struct Scene {
+    projection: mat4x4<f32>,
+    // A direction towards the light.
+    light: vec4<f32>,
+    // The colours of the kinds of movement; the last one is for travels.
+    kinds: array<vec4<f32>, 9>,
+    // From the slowest to the fastest.
+    speeds: array<vec4<f32>, 3>,
+    // The slowest and the fastest speed, whether colours show the speed, and whether travels
+    // are visible.
+    options: vec4<f32>,
+    // The first piece of the layer that is highlighted, the number of pieces, and whether the
+    // travels of that layer are visible in any case.
+    top: vec4<u32>,
+    // How much of the last piece is done.
+    end: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> scene: Scene;
+
+struct Varying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) normal: vec3<f32>,
+}
+
+fn lit(color: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    // Half Lambert, so that the dark side is not flat:
+    // https://en.wikipedia.org/wiki/Lambertian_reflectance
+    let share = 0.5 + 0.5 * dot(normalize(normal), scene.light.xyz);
+    return color * (0.3 + 0.75 * share * share);
+}
+
+@vertex
+fn line_vertex(@location(0) position: vec3<f32>, @location(1) color: vec4<f32>) -> Varying {
+    return Varying(scene.projection * vec4(position, 1.0), color, vec3(0.0));
+}
+
+@fragment
+fn line_fragment(in: Varying) -> @location(0) vec4<f32> {
+    return in.color;
+}
+
+@vertex
+fn part_vertex(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    // The same for the whole part.
+    @location(2) offset: vec3<f32>,
+    @location(3) color: vec4<f32>,
+) -> Varying {
+    return Varying(scene.projection * vec4(position + offset, 1.0), color, normal);
+}
+
+@fragment
+fn lit_fragment(in: Varying) -> @location(0) vec4<f32> {
+    return vec4(lit(in.color.rgb, in.normal), in.color.a);
+}
+
+fn speed_color(speed: f32) -> vec3<f32> {
+    let range = max(scene.options.y - scene.options.x, 1e-3);
+    let t = 2.0 * clamp((speed - scene.options.x) / range, 0.0, 1.0);
+    if t < 1.0 {
+        return mix(scene.speeds[0].rgb, scene.speeds[1].rgb, t);
+    }
+    return mix(scene.speeds[1].rgb, scene.speeds[2].rgb, t - 1.0);
+}
+
+// A bead is drawn as a prism whose section is a rhombus. Its corners are at the sides, the top
+// and the bottom.
+@vertex
+fn bead_vertex(
+    @builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) piece: u32,
+    @location(0) start: vec3<f32>,
+    @location(1) whole_end: vec3<f32>,
+    @location(2) size: vec3<f32>,
+    @location(3) kind: f32,
+) -> Varying {
+    let number = u32(kind + 0.5);
+    let is_travel = number == 8u;
+    let is_followed = scene.top.z == 1u && piece >= scene.top.x;
+    if is_travel && scene.options.w < 0.5 && !is_followed {
+        // Outside of the picture.
+        return Varying(vec4(2.0, 2.0, 2.0, 1.0), vec4(0.0), vec3(1.0));
+    }
+    var corners = array<vec2<f32>, 4>(
+        vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0), vec2(0.0, -1.0));
+    // The two triangles of a side: which end, and which of its two edges.
+    var ends = array<u32, 6>(0u, 1u, 1u, 0u, 1u, 0u);
+    var edges = array<u32, 6>(0u, 0u, 1u, 0u, 1u, 1u);
+    let side = vertex / 6u;
+    let corner = corners[(side + edges[vertex % 6u]) % 4u];
+
+    var end = whole_end;
+    if piece + 1u == scene.top.y {
+        end = mix(start, whole_end, scene.end.x);
+    }
+    let path = end - start;
+    let flat_length = length(path.xy);
+    var along = vec3(0.0, 0.0, 1.0);
+    var across = vec3(1.0, 0.0, 0.0);
+    if flat_length > 1e-6 {
+        along = path / length(path);
+        across = vec3(path.y, -path.x, 0.0) / flat_length;
+    }
+    let width = select(size.x, 0.12, is_travel);
+    let height = select(size.y, 0.12, is_travel);
+    // A little longer, to close the gaps at corners.
+    let share = f32(ends[vertex % 6u]);
+    let longer = along * width * 0.3 * (2.0 * share - 1.0);
+    var place = mix(start, end, share) + longer;
+    place += across * corner.x * width / 2.0;
+    place.z += (corner.y - 1.0) * height / 2.0;
+
+    var color = scene.kinds[number].rgb;
+    if scene.options.z > 0.5 && !is_travel {
+        color = speed_color(size.z);
+    }
+    if piece < scene.top.x {
+        color = mix(color, vec3(0.07, 0.10, 0.15), 0.5);
+    }
+    let normal = across * corner.x + vec3(0.0, 0.0, corner.y);
+    return Varying(scene.projection * vec4(place, 1.0), vec4(color, 1.0), normal);
+}

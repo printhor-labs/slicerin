@@ -1,0 +1,844 @@
+//! The Slicerin user interface.
+//!
+//! This library is independent of the system it runs on, which it reaches through [`Host`].
+//! `main.rs` starts it in a native window or in a browser canvas. All work on the document
+//! goes through the operations of `slicerin-engine`.
+
+pub mod accessible;
+mod assistant;
+mod chat;
+mod claude;
+mod host;
+mod job;
+mod language;
+mod saved;
+mod studio;
+mod theme;
+#[cfg(not(target_arch = "wasm32"))]
+mod thread;
+mod ui;
+mod view;
+
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+
+use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, RichText, Ui};
+use eframe::egui_wgpu::RenderState;
+use slicerin_engine::{FdmSettings, ObjectId, Vec3};
+
+pub use assistant::{Answer, RequestId, Tool};
+pub use claude::{Access, Call, CallId, Caller, Heard, listen};
+pub use host::{Host, Message, OpenedFile, Outbox};
+pub use job::{
+    Job, JobEvent, JobRunner, Question, RunId, SharedJob, Shares, Sliced, Summary, Task,
+    investigate, slice, work,
+};
+pub use language::{Language, tr};
+#[cfg(not(target_arch = "wasm32"))]
+pub use thread::ThreadRunner;
+
+use chat::Chat;
+use saved::SavedSettings;
+use studio::{Status, Studio};
+use ui::chat::{ChatPage, ChatRequest};
+use ui::saved::{SavedPage, SavedRequest};
+use ui::{Editor, ModelPage, ModelRequest, Page, ResultPage, result::Request};
+use view::{Layers, View};
+
+/// The icon, 192 pixels wide.
+pub const ICON: &[u8] = include_bytes!("../assets/icons/icon-192.png");
+
+/// Where the settings are kept between visits.
+const SETTINGS_KEY: &str = "slicerin.settings";
+
+/// Where the settings with a name are kept.
+const SAVED_KEY: &str = "slicerin.settings.saved";
+
+/// Where the chosen language is kept. `index.html` reads it too.
+const LANGUAGE_KEY: &str = "slicerin.language";
+
+/// What a user of this version should know.
+const CAUTION: &str = "Beta: this version can still fail while it runs. Save your work often, check \
+                       the G-code before you print and watch the machine.";
+
+/// Where the key for Claude is kept, if the user wants that.
+const KEY_KEY: &str = "slicerin.claude.key";
+
+/// The narrowest window with room for the chat next to the page and the scene.
+const WIDE: f32 = 1100.0;
+
+const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+const SLICE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter);
+/// Leaves the canvas, inside which the key Tab stays.
+const LEAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F6);
+const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+const REDO: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
+
+/// The application state and its user interface.
+pub struct SlicerinApp {
+    studio: Studio,
+    host: Box<dyn Host>,
+    inbox: Receiver<Message>,
+    view: View,
+    icon: Option<egui::TextureHandle>,
+    page: Page,
+    editor: Editor,
+    model_page: ModelPage,
+    result_page: ResultPage,
+    announced: Status,
+    /// Whether the user lets the assistant of the browser use this page. It is never kept for
+    /// the next visit.
+    is_assisted: bool,
+    /// Who waits for the current run.
+    waiting: Option<Asker>,
+    chat: Chat,
+    chat_page: ChatPage,
+    is_chat_open: bool,
+    /// The settings with a name, and the window for them.
+    saved: SavedSettings,
+    saved_page: SavedPage,
+    /// What the host has already stored of them.
+    stored: SavedSettings,
+    /// The language, if the user chose one.
+    language: Option<Language>,
+    /// Whether a newer version waits, and the user has not closed the notice.
+    is_outdated: bool,
+    /// Whether the host asks before the page goes, because there is work to lose.
+    is_guarded: bool,
+}
+
+/// Who wants to use a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    /// The assistant of the browser.
+    Browser(RequestId),
+    /// Claude in the chat.
+    Chat,
+}
+
+impl SlicerinApp {
+    /// Creates the app. The host sends its messages to `inbox`. Without a graphics card there
+    /// is no picture of the scene, but everything else works.
+    pub fn new(
+        context: &egui::Context,
+        graphics: Option<&RenderState>,
+        settings: FdmSettings,
+        mut host: Box<dyn Host>,
+        inbox: Receiver<Message>,
+    ) -> Self {
+        theme::apply(context);
+        let preferred = host.language();
+        let preferred = preferred.and_then(|tag| Language::from_tag(&tag));
+        let language = preferred.unwrap_or_default();
+        language.select();
+        host.use_language(language);
+        let icon = image::load_from_memory(ICON).ok().map(|icon| {
+            let icon = icon.into_rgba8();
+            let size = [icon.width() as usize, icon.height() as usize];
+            let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon);
+            context.load_texture("icon", image, egui::TextureOptions::LINEAR)
+        });
+        Self {
+            studio: Studio::new(settings),
+            host,
+            inbox,
+            view: View::new(graphics),
+            icon,
+            page: Page::default(),
+            editor: Editor::new(),
+            model_page: ModelPage::default(),
+            result_page: ResultPage::default(),
+            announced: Status::default(),
+            is_assisted: false,
+            waiting: None,
+            chat: Chat::default(),
+            chat_page: ChatPage::default(),
+            is_chat_open: false,
+            saved: SavedSettings::default(),
+            saved_page: SavedPage::default(),
+            stored: SavedSettings::default(),
+            language: None,
+            is_outdated: false,
+            is_guarded: false,
+        }
+    }
+
+    /// Creates the app inside `eframe`, with the settings of the last visit.
+    pub fn with_context(
+        context: &eframe::CreationContext,
+        make_host: impl FnOnce(Outbox) -> Box<dyn Host>,
+    ) -> Self {
+        let settings = context.storage.and_then(|storage| {
+            // Settings of another version may not fit any more.
+            serde_json::from_str(&storage.get_string(SETTINGS_KEY)?).ok()
+        });
+        let key = context
+            .storage
+            .and_then(|storage| storage.get_string(KEY_KEY));
+        let (outbox, inbox) = Outbox::new(context.egui_ctx.clone());
+        let mut app = Self::new(
+            &context.egui_ctx,
+            context.wgpu_render_state.as_ref(),
+            settings.unwrap_or_default(),
+            make_host(outbox),
+            inbox,
+        );
+        let read = |key| context.storage.and_then(|storage| storage.get_string(key));
+        let saved = read(SAVED_KEY).and_then(|text| serde_json::from_str(&text).ok());
+        app.saved = saved.unwrap_or_default();
+        app.stored = app.saved.clone();
+        if let Some(language) = read(LANGUAGE_KEY).and_then(|tag| Language::from_tag(&tag)) {
+            app.choose_language(language);
+        }
+        if let Some(key) = key.filter(|key| !key.is_empty()) {
+            app.chat.connect(Access::Key(key));
+            app.chat_page.is_remembered = true;
+        }
+        app
+    }
+
+    /// Uses this language, now and in the next visits.
+    fn choose_language(&mut self, language: Language) {
+        self.language = Some(language);
+        language.select();
+        self.host.use_language(language);
+    }
+
+    /// Whether something would be lost with the page.
+    fn has_work(&self) -> bool {
+        self.studio.part().is_some()
+            || !self.studio.photos().is_empty()
+            || !self.chat.entries().is_empty()
+    }
+
+    fn guard(&mut self, has_work: bool) {
+        if self.is_guarded != has_work {
+            self.is_guarded = has_work;
+            self.host.guard(has_work);
+        }
+    }
+
+    /// Draws the whole interface.
+    pub fn show(&mut self, ui: &mut Ui) {
+        self.work_for_chat(ui);
+        self.receive(ui);
+        self.call_claude();
+        self.use_shortcuts(ui);
+        self.guard(self.has_work());
+        egui::Panel::top("header")
+            .frame(theme::bar())
+            .show(ui, |ui| {
+                ui::landmark(ui, egui::Role::Banner, &tr("Program"));
+                self.header(ui);
+            });
+        if self.is_outdated {
+            let frame = theme::bar().fill(theme::ACCENT_SOFT);
+            egui::Panel::top("update").frame(frame).show(ui, |ui| {
+                ui::landmark(ui, egui::Role::Region, &tr("New version"));
+                self.offer_update(ui);
+            });
+        }
+        egui::Panel::bottom("footer")
+            .frame(theme::bar())
+            .show(ui, |ui| {
+                ui::landmark(ui, egui::Role::ContentInfo, &tr("Latest news"));
+                self.footer(ui);
+            });
+        let has_room = ui.available_width() >= WIDE;
+        if self.is_chat_open && has_room {
+            egui::Panel::right("chat")
+                .exact_size(370.0)
+                .resizable(false)
+                .frame(egui::Frame::new().fill(theme::BACKGROUND).inner_margin(12))
+                .show(ui, |ui| {
+                    ui::landmark(ui, egui::Role::Complementary, &tr("Chat"));
+                    self.show_chat(ui);
+                });
+        }
+        // On a narrow screen, such as that of a phone, the page is below the scene.
+        let page = if ui.available_width() < 720.0 {
+            egui::Panel::bottom("page below").exact_size(ui.available_height() * 0.55)
+        } else {
+            egui::Panel::left("page").exact_size(380.0)
+        };
+        page.resizable(false)
+            .frame(egui::Frame::new().fill(theme::BACKGROUND).inner_margin(12))
+            .show(ui, |ui| {
+                let is_chat = self.is_chat_open && !has_room;
+                let title = if is_chat { "Chat" } else { self.page.title() };
+                ui::landmark(ui, egui::Role::Main, &tr(title));
+                if is_chat {
+                    self.show_chat(ui);
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.page(ui));
+                }
+            });
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            ui::landmark(ui, egui::Role::Region, &tr("Scene"));
+            self.scene(ui);
+        });
+        self.show_saved(ui);
+        if let Some(job) = self.studio.take_job() {
+            self.host.start(job);
+        }
+        self.announce();
+    }
+
+    fn receive(&mut self, ui: &Ui) {
+        while let Ok(message) = self.inbox.try_recv() {
+            match message {
+                Message::Opened(files) => {
+                    let before = self.latest();
+                    let photos = self.studio.photos().len();
+                    self.studio.open(files);
+                    self.show_new_parts(before);
+                    if self.studio.photos().len() > photos {
+                        // It has the button that uses them.
+                        self.page = Page::Model;
+                    }
+                }
+                Message::Job(run, JobEvent::Scanned(surface)) => {
+                    let before = self.latest();
+                    if let Some(answer) = self.studio.resume(run, &surface) {
+                        self.answer_waiting(answer);
+                    }
+                    self.show_new_parts(before);
+                }
+                Message::Job(run, event) => {
+                    if self.studio.is_running(run) {
+                        match &event {
+                            JobEvent::Progress(_) | JobEvent::Scanned(_) => {}
+                            JobEvent::Answered(value) => self.answer_waiting(Ok(value.clone())),
+                            JobEvent::Failed(error) => self.answer_waiting(Err(error.clone())),
+                            JobEvent::Done(sliced) => {
+                                let summary = serde_json::to_value(&sliced.summary);
+                                self.answer_waiting(summary.map_err(|error| error.to_string()));
+                            }
+                        }
+                    }
+                    if self.studio.listen(run, event)
+                        && let Some(sliced) = self.studio.result()
+                    {
+                        self.result_page.reset(sliced);
+                        self.page = Page::Result;
+                    }
+                }
+                Message::Failed(error) => self.studio.complain(error),
+                Message::Asked { id, tool, request } => {
+                    self.assist(Asker::Browser(id), &tool, request);
+                }
+                Message::Claude(id, heard) => self.chat.hear(id, heard),
+                Message::Updated => {
+                    self.is_outdated = true;
+                    self.host
+                        .announce(&tr("A new version of Slicerin is ready."));
+                }
+                Message::Withdrawn(id) => {
+                    if self.waiting == Some(Asker::Browser(id)) {
+                        self.waiting = None;
+                        self.perform(Request::Cancel);
+                    }
+                }
+            }
+        }
+        let dropped = ui.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+        if !dropped.is_empty() {
+            self.host.read_dropped(dropped);
+        }
+    }
+
+    /// Says that there is a newer version, and what a reload costs.
+    fn offer_update(&mut self, ui: &mut Ui) {
+        let title = tr("A new version of Slicerin is ready.");
+        ui.label(RichText::new(title).strong().color(theme::ACCENT_STRONG));
+        let has_work = self.has_work();
+        let text = if has_work {
+            "Reload the page to use it. The parts, photos, layers and the chat on this page will be lost: \
+             save your work first. Your settings are kept."
+        } else {
+            "Reload the page to use it. Your settings are kept."
+        };
+        ui.add(egui::Label::new(tr(text)).wrap());
+        ui.horizontal_wrapped(|ui| {
+            if self.studio.part().is_some() {
+                if ui.button(tr("Save job")).clicked() {
+                    self.perform(Request::SaveJob);
+                }
+                let all = slicerin_engine::ModelFormat::ThreeMf;
+                if ui.button(tr("Save parts (3MF)")).clicked()
+                    && let Some((name, content)) = self.studio.export(None, all)
+                {
+                    self.host.save_file(&name, &content);
+                }
+            }
+            let text = tr(if has_work {
+                "Reload and lose changes"
+            } else {
+                "Reload"
+            });
+            if ui.add(theme::primary(&text)).clicked() {
+                // The user has just decided it.
+                self.guard(false);
+                self.host.reload();
+            }
+            if ui.button(tr("Later")).clicked() {
+                self.is_outdated = false;
+            }
+        });
+    }
+
+    /// The window with the settings of the user.
+    fn show_saved(&mut self, ui: &Ui) {
+        if let Some(name) = self.studio.take_settings_name() {
+            self.saved.use_name(None);
+            self.saved_page.propose(name);
+        }
+        let request = self.saved_page.show(ui, &mut self.saved, &mut self.studio);
+        match request {
+            Some(SavedRequest::Import) => self.host.choose_settings(),
+            Some(SavedRequest::Export(name, content)) => self.host.save_file(&name, &content),
+            None => {}
+        }
+    }
+
+    /// The newest part on the bed.
+    fn latest(&self) -> Option<ObjectId> {
+        let parts = self.studio.parts().iter();
+        parts.map(|part| part.summary.object).max()
+    }
+
+    /// Shows the parts, if there is one that is newer than `before`.
+    fn show_new_parts(&mut self, before: Option<ObjectId>) {
+        let after = self.latest();
+        if after > before {
+            self.page = Page::Model;
+            self.view.fit(&self.studio);
+        }
+    }
+
+    /// Does what an AI asks for, if the user lets it.
+    fn assist(&mut self, asker: Asker, tool: &str, request: serde_json::Value) {
+        let refuse = |reason: &str| Err(reason.to_owned());
+        let tools = match asker {
+            Asker::Browser(_) => assistant::tools(),
+            Asker::Chat => assistant::chat_tools(),
+        };
+        let is_offered = tools.iter().any(|offered| offered.name == tool);
+        let is_slow = tool == assistant::SLICE || assistant::is_slow(tool);
+        let answer = if asker != Asker::Chat && !self.is_assisted {
+            refuse("the user does not let the assistant use this page")
+        } else if !is_offered {
+            refuse("there is no such tool")
+        } else if !is_slow {
+            let before = self.latest();
+            let answer = self.studio.assist(tool, request);
+            // The user sees the dimensions of the new part.
+            if let Some(newest) = self.latest().filter(|newest| Some(*newest) > before) {
+                self.studio.select(newest);
+            }
+            self.show_new_parts(before);
+            match answer {
+                Some(answer) => answer,
+                None => {
+                    self.waiting = Some(asker);
+                    return;
+                }
+            }
+        } else if self.studio.progress().is_some() {
+            refuse("another calculation is running; try again later")
+        } else {
+            let name = tool.to_owned();
+            let job = if tool != assistant::SLICE {
+                self.studio.investigate(Question { name, request })
+            } else if let Some(reason) = self.studio.obstacle() {
+                return self.answer(asker, refuse(reason));
+            } else {
+                self.studio.start()
+            };
+            match job {
+                Some(job) => {
+                    self.waiting = Some(asker);
+                    return self.host.start(job);
+                }
+                None => refuse("the document cannot be used now"),
+            }
+        };
+        self.answer(asker, answer);
+    }
+
+    /// Answers someone who used a tool.
+    fn answer(&mut self, asker: Asker, answer: Answer) {
+        match asker {
+            Asker::Browser(id) => self.host.answer(id, answer),
+            Asker::Chat => self.chat.answer(answer),
+        }
+    }
+
+    /// Answers whoever waits for the current run, if there is someone.
+    fn answer_waiting(&mut self, answer: Answer) {
+        if let Some(asker) = self.waiting.take() {
+            self.answer(asker, answer);
+        }
+    }
+
+    /// Uses the next tool for the chat, one per frame, so that the user sees each step.
+    fn work_for_chat(&mut self, ui: &Ui) {
+        if let Some(tool) = self.chat.take_tool() {
+            self.assist(Asker::Chat, &tool.name, tool.request);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Makes the call that the chat needs, if there is one.
+    fn call_claude(&mut self) {
+        if let Some(call) = self.chat.take_call() {
+            self.host.call_claude(call);
+        }
+    }
+
+    fn show_chat(&mut self, ui: &mut Ui) {
+        let has_sign_in = self.host.has_sign_in();
+        let Some(request) = self.chat_page.show(ui, &self.chat, has_sign_in) else {
+            return;
+        };
+        match request {
+            ChatRequest::Connect(access) => self.chat.connect(access),
+            ChatRequest::Say(text) => self.chat.say(&text),
+            ChatRequest::Retry => self.chat.retry(),
+            ChatRequest::Stop | ChatRequest::Clear | ChatRequest::Disconnect => {
+                self.host.stop_claude();
+                self.chat.stop();
+                // After the chat stopped, so that it does not take the answer.
+                if self.waiting == Some(Asker::Chat) {
+                    self.perform(Request::Cancel);
+                }
+                match request {
+                    ChatRequest::Clear => self.chat.clear(),
+                    ChatRequest::Disconnect => {
+                        self.chat.disconnect();
+                        self.chat_page.is_remembered = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+
+    fn use_shortcuts(&mut self, ui: &Ui) {
+        let pressed = |shortcut| ui.input_mut(|input| input.consume_shortcut(&shortcut));
+        if pressed(OPEN) {
+            self.host.choose_files();
+        }
+        if self.host.has_accessible_version() && pressed(LEAVE) {
+            self.host.leave_canvas();
+        }
+        if pressed(SLICE) {
+            self.perform(Request::Slice);
+        }
+        let is_running = self.studio.progress().is_some();
+        if is_running && pressed(KeyboardShortcut::new(Modifiers::NONE, Key::Escape)) {
+            self.perform(Request::Cancel);
+        }
+        if pressed(SAVE) {
+            self.perform(Request::SaveGcode);
+        }
+        // Inside a field, these belong to its text. Redo goes first, because it is the longer one.
+        if !ui.ctx().text_edit_focused() {
+            if pressed(REDO) {
+                self.studio.redo();
+            }
+            if pressed(UNDO) {
+                self.studio.undo();
+            }
+        }
+    }
+
+    fn header(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(icon) = &self.icon {
+                let size = egui::vec2(38.0, 38.0);
+                ui.add(egui::Image::new((icon.id(), size)));
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(RichText::new(tr("Slicerin")).size(17.0).strong());
+                    theme::badge(ui, &tr("BETA")).on_hover_text(tr(CAUTION));
+                });
+                let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+                ui.label(RichText::new(tr(version)).small().color(theme::MUTED));
+            });
+            ui.add_space(8.0);
+            let open = ui.button(tr("Open settings…"));
+            let help = tr("Uses the settings of a .json file, such as one that you exported");
+            if open.on_hover_text(help).clicked() {
+                self.host.choose_settings();
+            }
+            let (undoable, redoable) = self.studio.history();
+            let undo = ui.add_enabled(undoable > 0, egui::Button::new(tr("Undo")));
+            if undo.clicked() {
+                self.studio.undo();
+            }
+            let redo = ui.add_enabled(redoable > 0, egui::Button::new(tr("Redo")));
+            if redo.clicked() {
+                self.studio.redo();
+            }
+            let settings = ui.button(tr("Settings"));
+            let help = tr("Save, load and export your settings");
+            if settings.on_hover_text(help).clicked() {
+                self.saved_page.is_open = true;
+            }
+            if self.host.has_assistant() {
+                let toggle = ui.checkbox(&mut self.is_assisted, tr("Assistant"));
+                let toggle = toggle.on_hover_text(tr(
+                    "Lets the AI assistant of your browser see and change this document. What it \
+                     sees may leave your computer. You can undo its changes.",
+                ));
+                if toggle.changed() {
+                    let tools = self.is_assisted.then(assistant::tools);
+                    self.host.offer(&tools.unwrap_or_default());
+                    if !self.is_assisted && self.waiting.is_some() {
+                        self.perform(Request::Cancel);
+                    }
+                    self.studio.say(if self.is_assisted {
+                        "The assistant of your browser can use this page now."
+                    } else {
+                        "The assistant cannot use this page any more."
+                    });
+                }
+            }
+            let mut language = Language::current();
+            let label = ui.label(tr("Language:"));
+            let choice = egui::ComboBox::from_id_salt("language")
+                .width(84.0)
+                .selected_text(language.name());
+            let choice = choice.show_ui(ui, |ui| {
+                for other in Language::ALL {
+                    let option = ui.selectable_value(&mut language, other, other.name());
+                    if option.clicked() {
+                        // Only the pointer closes it by itself.
+                        ui.close();
+                    }
+                }
+            });
+            choice.response.labelled_by(label.id);
+            if language != Language::current() {
+                self.choose_language(language);
+            }
+            let chat = ui.add(theme::choice(&tr("Chat"), self.is_chat_open));
+            if chat
+                .on_hover_text(tr("Claude makes and changes parts for you"))
+                .clicked()
+            {
+                self.is_chat_open = !self.is_chat_open;
+            }
+            if self.host.can_install() {
+                let install = ui.button(tr("Install app"));
+                let help = tr("Opens Slicerin in its own window, also without a network");
+                if install.on_hover_text(help).clicked() {
+                    self.host.install();
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui::landmark(ui, egui::Role::Navigation, &tr("Steps"));
+            let has_part = self.studio.part().is_some();
+            let is_sliced = self.studio.is_result_current();
+            for (index, page) in Page::ALL.into_iter().enumerate() {
+                let is_done = match page {
+                    Page::Model => has_part,
+                    Page::Result => is_sliced,
+                    _ => has_part && self.studio.problems().is_empty(),
+                };
+                if ui::step(ui, index + 1, page, self.page == page, is_done) {
+                    self.page = page;
+                }
+            }
+        });
+    }
+
+    fn footer(&mut self, ui: &mut Ui) {
+        // The page with the result has a larger one.
+        if let Some(progress) = self.studio.progress().filter(|_| self.page != Page::Result) {
+            ui.horizontal(|ui| {
+                if ui.button(tr("Cancel")).clicked() {
+                    self.perform(Request::Cancel);
+                }
+                let bar = egui::ProgressBar::new(progress as f32).show_percentage();
+                ui.add(bar.desired_width(200.0));
+            });
+        }
+        let Status { text, is_error } = self.studio.status();
+        let color = if *is_error { theme::ERROR } else { theme::TEXT };
+        // An empty label would change the height.
+        let text = if text.is_empty() {
+            " ".to_owned()
+        } else {
+            tr(text)
+        };
+        ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+        let caution = RichText::new(tr(CAUTION)).small().color(theme::MUTED);
+        ui.add(egui::Label::new(caution).wrap());
+    }
+
+    fn page(&mut self, ui: &mut Ui) {
+        let section = match self.page {
+            Page::Model => {
+                let has_camera = self.host.has_camera();
+                let request =
+                    self.model_page
+                        .show(ui, &mut self.studio, &mut self.view, has_camera);
+                match request {
+                    Some(ModelRequest::Open) => self.host.choose_files(),
+                    Some(ModelRequest::TakePhoto) => self.host.take_photo(),
+                    Some(ModelRequest::Save(name, content)) => {
+                        self.host.save_file(&name, &content);
+                    }
+                    None => {}
+                }
+                return;
+            }
+            Page::Result => {
+                if let Some(request) = self.result_page.show(ui, &mut self.studio) {
+                    self.perform(request);
+                }
+                return;
+            }
+            Page::Machine => "machine",
+            Page::Material => "material",
+            Page::Process => "process",
+        };
+        if self.editor.show(ui, section, &mut self.studio) {
+            self.studio.commit_draft();
+        }
+    }
+
+    fn perform(&mut self, request: Request) {
+        match request {
+            Request::Slice => match self.studio.obstacle() {
+                Some(reason) => self.studio.complain(reason),
+                None => {
+                    self.answer_waiting(Err("the user started another calculation".to_owned()));
+                    if let Some(job) = self.studio.start() {
+                        self.page = Page::Result;
+                        self.host.start(job);
+                    }
+                }
+            },
+            Request::Cancel => {
+                self.answer_waiting(Err("the user cancelled the calculation".to_owned()));
+                self.host.cancel();
+                self.studio.cancel();
+            }
+            Request::SaveGcode => {
+                let is_current = self.studio.is_result_current();
+                match self.studio.result().filter(|_| is_current) {
+                    Some(sliced) => {
+                        let name = format!("{}.gcode", self.studio.base_name());
+                        self.host.save_file(&name, &sliced.gcode);
+                    }
+                    None => self.studio.complain("Slice the parts first."),
+                }
+            }
+            Request::SaveJob => {
+                let job = self.studio.job_file();
+                let text = job.and_then(|job| serde_json::to_vec_pretty(&job).ok());
+                if let Some(text) = text {
+                    let name = format!("{}.json", self.studio.base_name());
+                    self.host.save_file(&name, &text);
+                }
+            }
+        }
+    }
+
+    fn scene(&mut self, ui: &mut Ui) {
+        let sliced = self.studio.result().filter(|_| self.page == Page::Result);
+        let sliced = sliced.map(Arc::clone);
+        if let Some(sliced) = &sliced {
+            egui::Panel::bottom("layers")
+                .frame(theme::bar())
+                .show(ui, |ui| self.result_page.navigate(ui, sliced));
+        }
+        let options = sliced
+            .as_ref()
+            .map(|sliced| self.result_page.visible(sliced));
+        let layers = sliced.as_ref().zip(options);
+        let layers = layers.map(|(sliced, options)| Layers { sliced, options });
+        let rect = self.view.show(ui, &mut self.studio, layers);
+        let corner = rect.shrink(12.0);
+        let mut over = ui.new_child(egui::UiBuilder::new().max_rect(corner));
+        over.horizontal(|ui| {
+            if ui.button(tr("Fit")).clicked() {
+                self.view.fit(&self.studio);
+            }
+            for (name, from) in [("Top", Vec3::Z), ("Front", -Vec3::Y), ("Side", Vec3::X)] {
+                if ui.button(tr(name)).clicked() {
+                    self.view.look(from);
+                }
+            }
+        });
+        if ui.input(|input| !input.raw.hovered_files.is_empty()) {
+            let painter = ui.painter();
+            let stroke = egui::Stroke::new(2.0, theme::ACCENT);
+            let inside = egui::StrokeKind::Inside;
+            painter.rect(corner, 10.0, theme::ACCENT_SOFT, stroke, inside);
+            let font = egui::FontId::proportional(20.0);
+            let center = egui::Align2::CENTER_CENTER;
+            let text = tr("Drop the file to open it");
+            painter.text(corner.center(), center, text, font, theme::ACCENT_STRONG);
+        }
+    }
+
+    /// Tells the host the news once.
+    fn announce(&mut self) {
+        if self.announced != *self.studio.status() {
+            self.announced = self.studio.status().clone();
+            self.host.announce(&tr(&self.announced.text));
+        }
+    }
+}
+
+impl eframe::App for SlicerinApp {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.show(ui);
+        // Settings that the user has just saved do not wait for the next time.
+        if self.stored != self.saved
+            && let Some(storage) = frame.storage_mut()
+        {
+            self.stored = self.saved.clone();
+            eframe::App::save(self, storage);
+            storage.flush();
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if let Ok(text) = serde_json::to_string(self.studio.settings()) {
+            storage.set_string(SETTINGS_KEY, text);
+        }
+        if let Ok(text) = serde_json::to_string(&self.saved) {
+            storage.set_string(SAVED_KEY, text);
+        }
+        if let Some(language) = self.language {
+            storage.set_string(LANGUAGE_KEY, language.code().to_owned());
+        }
+        // An empty text takes the place of a key that the user does not want to keep any more.
+        let key = match self.chat.access() {
+            Some(Access::Key(key)) if self.chat_page.is_remembered => key.clone(),
+            _ => String::new(),
+        };
+        storage.set_string(KEY_KEY, key);
+    }
+
+    fn auto_save_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(5)
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+}

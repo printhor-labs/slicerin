@@ -1,0 +1,21 @@
+[package]
+name = "slicerin-gcode"
+description = "G-code for the machines that Slicerin drives"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+slicerin-kernel.workspace = true
+slicerin-motion.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
+[lints]
+workspace = true

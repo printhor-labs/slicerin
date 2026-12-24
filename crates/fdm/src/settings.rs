@@ -1,0 +1,640 @@
+//! What the user decides. Every name says its unit.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use slicerin_cam::planar::LayerHeights;
+use slicerin_kernel::{Bounds3, MotionLimits, Point3, Vec3};
+use slicerin_motion::Machine;
+use thiserror::Error;
+
+/// Everything that a print depends on, apart from the part.
+///
+/// Values that are missing when it is read get their default. Unknown names are an error.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FdmSettings {
+    /// The printer.
+    pub machine: MachineSettings,
+    /// The filament.
+    pub material: MaterialSettings,
+    /// How to print.
+    pub process: ProcessSettings,
+}
+
+/// A printer that moves along X, Y and Z. The origin is at the front left of the bed.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct MachineSettings {
+    /// Size of the bed along X, in mm.
+    pub bed_width_mm: f64,
+    /// Size of the bed along Y, in mm.
+    pub bed_depth_mm: f64,
+    /// Largest height of the nozzle above the bed, in mm.
+    pub max_height_mm: f64,
+    /// Diameter of the hole of the nozzle, in mm.
+    pub nozzle_diameter_mm: f64,
+    /// Largest speed along X and along Y, in mm/s.
+    pub max_speed_xy_mm_s: f64,
+    /// Largest speed along Z, in mm/s.
+    pub max_speed_z_mm_s: f64,
+    /// Largest acceleration along X and along Y, in mm/s².
+    pub max_acceleration_xy_mm_s2: f64,
+    /// Largest acceleration along Z, in mm/s².
+    pub max_acceleration_z_mm_s2: f64,
+    /// How far the nozzle may leave the path at a corner, in mm. Only the estimated time
+    /// depends on it, because the controller decides how it moves.
+    pub corner_deviation_mm: f64,
+    /// Length of filament that is pulled back before a travel, in mm.
+    pub retraction_length_mm: f64,
+    /// Speed of the filament when it is pulled back, in mm/s.
+    pub retraction_speed_mm_s: f64,
+    /// Whether the controller understands arcs, `G2` and `G3`, and with Printhor also splines,
+    /// `G5`.
+    pub arcs: bool,
+    /// The firmware of the controller, which decides the commands.
+    pub firmware: Firmware,
+}
+
+/// The program that runs in a printer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Firmware {
+    /// Used by many printers.
+    #[default]
+    Marlin,
+    /// Runs on a small computer next to the printer.
+    Klipper,
+    /// Marlin's commands with extensions, such as splines.
+    Printhor,
+}
+
+/// Where the walls start and end, which leaves a mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Seam {
+    /// In a corner, best in one that goes inwards, where it is hard to see.
+    #[default]
+    Hidden,
+    /// In a line from bottom to top, that starts at the back.
+    Aligned,
+    /// As near as possible to where the nozzle comes from. It is the fastest.
+    Nearest,
+}
+
+/// The shape of the infill with gaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InfillPattern {
+    /// Parallel lines that cross those of the next layer. It is the fastest.
+    #[default]
+    Lines,
+    /// Lines in two directions in every layer. It is strong from above.
+    Grid,
+    /// A curved surface, about equally strong in all directions.
+    Gyroid,
+}
+
+/// A filament.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct MaterialSettings {
+    /// Diameter of the filament, in mm.
+    pub filament_diameter_mm: f64,
+    /// Temperature of the nozzle, in °C.
+    pub nozzle_temperature_c: f64,
+    /// Temperature of the nozzle for the first layer, in °C.
+    pub first_layer_nozzle_temperature_c: f64,
+    /// Below this temperature, the filament must not be pushed, in °C.
+    pub min_nozzle_temperature_c: f64,
+    /// Temperature of the bed, in °C. Zero leaves it off.
+    pub bed_temperature_c: f64,
+    /// Speed of the fan, from 0 to 1.
+    pub fan_speed: f64,
+    /// Number of layers at the bottom without fan, so that they stick to the bed.
+    pub layers_without_fan: u32,
+    /// Most material that the nozzle can melt, in mm³/s. It limits the speed.
+    pub max_flow_mm3_s: f64,
+    /// Speed of the fan over the air, from 0 to 1.
+    pub bridge_fan_speed: f64,
+    /// Each layer takes at least this time to cool down, in seconds. The fastest beads become
+    /// slower first.
+    pub min_layer_time_s: f64,
+    /// Cooling never makes the beads slower than this, in mm/s.
+    pub min_print_speed_mm_s: f64,
+}
+
+/// How to print.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProcessSettings {
+    /// Height of the layers, in mm.
+    pub layer_height_mm: f64,
+    /// Height of the first layer, in mm.
+    pub first_layer_height_mm: f64,
+    /// Width of the beads, in mm.
+    pub bead_width_mm: f64,
+    /// Number of walls.
+    pub walls: u32,
+    /// Number of layers without gaps below each surface that faces up.
+    pub top_layers: u32,
+    /// Number of layers without gaps above each surface that faces down.
+    pub bottom_layers: u32,
+    /// Part of the inside that is filled, from 0 to 1.
+    pub infill_density: f64,
+    /// Speed of the outermost wall, in mm/s.
+    pub outer_wall_speed_mm_s: f64,
+    /// Speed of the other walls, in mm/s.
+    pub inner_wall_speed_mm_s: f64,
+    /// Speed of the infill without gaps, in mm/s.
+    pub solid_infill_speed_mm_s: f64,
+    /// Speed of the infill with gaps, in mm/s.
+    pub infill_speed_mm_s: f64,
+    /// Largest speed in the first layer, except for travels, in mm/s.
+    pub first_layer_speed_mm_s: f64,
+    /// Speed without printing, in mm/s.
+    pub travel_speed_mm_s: f64,
+    /// Shorter travels do not pull the filament back, in mm.
+    pub min_retraction_travel_mm: f64,
+    /// Number of lines around the part in the first layer.
+    pub skirt_loops: u32,
+    /// Distance between the part and the skirt, in mm.
+    pub skirt_distance_mm: f64,
+    /// Width of the brim in mm: lines that touch the part in the first layer, so that it
+    /// sticks better to the bed. Zero leaves it out.
+    pub brim_width_mm: f64,
+    /// Where the walls start and end.
+    pub seam: Seam,
+    /// Width of the narrowest bead, in mm, but at most the usual width. Narrow places get beads between this width and
+    /// about twice as much. Narrower places are left out.
+    pub min_bead_width_mm: f64,
+    /// Straight sides of the model become arcs where both are at most this far apart, in mm.
+    /// It makes round parts round again. Zero keeps the sides.
+    pub arc_tolerance_mm: f64,
+    /// The shape of the infill with gaps.
+    pub infill_pattern: InfillPattern,
+    /// How much longer a travel may be to go around the walls instead of over them, in mm.
+    pub max_detour_mm: f64,
+    /// Speed of the walls that hang over the air, in mm/s.
+    pub overhang_speed_mm_s: f64,
+    /// Speed of the lines over the air between two sides, in mm/s.
+    pub bridge_speed_mm_s: f64,
+    /// Whether what hangs in the air gets supports, to be removed afterwards.
+    pub supports: bool,
+    /// Surfaces that lean more than this from the vertical get supports, in degrees.
+    pub support_angle_deg: f64,
+    /// Part of the supports that is filled, from 0 to 1.
+    pub support_density: f64,
+    /// Number of empty layers between the supports and the part.
+    pub support_gap_layers: u32,
+    /// Distance between the supports and the sides of the part, in mm.
+    pub support_distance_mm: f64,
+    /// Speed of the supports, in mm/s.
+    pub support_speed_mm_s: f64,
+}
+
+impl Default for MachineSettings {
+    /// A common printer with a bed of 220 mm, slower than most.
+    fn default() -> Self {
+        Self {
+            bed_width_mm: 220.0,
+            bed_depth_mm: 220.0,
+            max_height_mm: 250.0,
+            nozzle_diameter_mm: 0.4,
+            max_speed_xy_mm_s: 200.0,
+            max_speed_z_mm_s: 10.0,
+            max_acceleration_xy_mm_s2: 1000.0,
+            max_acceleration_z_mm_s2: 100.0,
+            corner_deviation_mm: 0.02,
+            retraction_length_mm: 1.0,
+            retraction_speed_mm_s: 30.0,
+            arcs: false,
+            firmware: Firmware::Marlin,
+        }
+    }
+}
+
+impl Default for MaterialSettings {
+    /// PLA.
+    fn default() -> Self {
+        Self {
+            filament_diameter_mm: 1.75,
+            nozzle_temperature_c: 210.0,
+            first_layer_nozzle_temperature_c: 215.0,
+            min_nozzle_temperature_c: 180.0,
+            bed_temperature_c: 60.0,
+            fan_speed: 1.0,
+            layers_without_fan: 1,
+            max_flow_mm3_s: 8.0,
+            bridge_fan_speed: 1.0,
+            min_layer_time_s: 8.0,
+            min_print_speed_mm_s: 10.0,
+        }
+    }
+}
+
+impl Default for ProcessSettings {
+    fn default() -> Self {
+        Self {
+            layer_height_mm: 0.2,
+            first_layer_height_mm: 0.2,
+            bead_width_mm: 0.45,
+            walls: 2,
+            top_layers: 5,
+            bottom_layers: 4,
+            infill_density: 0.2,
+            outer_wall_speed_mm_s: 30.0,
+            inner_wall_speed_mm_s: 50.0,
+            solid_infill_speed_mm_s: 50.0,
+            infill_speed_mm_s: 60.0,
+            first_layer_speed_mm_s: 20.0,
+            travel_speed_mm_s: 150.0,
+            min_retraction_travel_mm: 1.5,
+            skirt_loops: 2,
+            skirt_distance_mm: 5.0,
+            brim_width_mm: 0.0,
+            seam: Seam::Hidden,
+            min_bead_width_mm: 0.3,
+            arc_tolerance_mm: 0.025,
+            infill_pattern: InfillPattern::Lines,
+            max_detour_mm: 30.0,
+            overhang_speed_mm_s: 15.0,
+            bridge_speed_mm_s: 25.0,
+            supports: false,
+            support_angle_deg: 50.0,
+            support_density: 0.15,
+            support_gap_layers: 1,
+            support_distance_mm: 0.7,
+            support_speed_mm_s: 50.0,
+        }
+    }
+}
+
+/// A setting with a value that cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Error)]
+#[error("`{name}` must be from {min} to {max}, but it is {value}")]
+pub struct InvalidSetting {
+    /// Where the setting is, such as `process.walls`.
+    pub name: &'static str,
+    /// Its value.
+    pub value: f64,
+    /// The smallest value accepted.
+    pub min: f64,
+    /// The largest value accepted.
+    pub max: f64,
+}
+
+impl FdmSettings {
+    /// Checks all values and returns all problems.
+    ///
+    /// A bead must be at least as wide as high, or it would not be pressed against the
+    /// layer below, and the nozzle cannot press one that is higher than its hole.
+    pub fn validate(&self) -> Result<(), Vec<InvalidSetting>> {
+        /// Lengths and speeds that no machine reaches, and the smallest useful ones.
+        const LARGE: f64 = 10_000.0;
+        const SMALL: f64 = 0.01;
+        let (machine, material, process) = (&self.machine, &self.material, &self.process);
+        // A wrong diameter or width has its own error.
+        let or_large = |value: f64| if value > SMALL { value } else { LARGE };
+        let nozzle = or_large(machine.nozzle_diameter_mm);
+        let highest = or_large(process.bead_width_mm).min(nozzle);
+        let hottest = 500.0;
+        let count = |value: u32| f64::from(value);
+        let checks = [
+            ("machine.bed_width_mm", machine.bed_width_mm, 1.0, LARGE),
+            ("machine.bed_depth_mm", machine.bed_depth_mm, 1.0, LARGE),
+            ("machine.max_height_mm", machine.max_height_mm, 1.0, LARGE),
+            (
+                "machine.nozzle_diameter_mm",
+                machine.nozzle_diameter_mm,
+                0.05,
+                10.0,
+            ),
+            (
+                "machine.max_speed_xy_mm_s",
+                machine.max_speed_xy_mm_s,
+                0.1,
+                LARGE,
+            ),
+            (
+                "machine.max_speed_z_mm_s",
+                machine.max_speed_z_mm_s,
+                0.1,
+                LARGE,
+            ),
+            (
+                "machine.max_acceleration_xy_mm_s2",
+                machine.max_acceleration_xy_mm_s2,
+                1.0,
+                1e6,
+            ),
+            (
+                "machine.max_acceleration_z_mm_s2",
+                machine.max_acceleration_z_mm_s2,
+                1.0,
+                1e6,
+            ),
+            (
+                "machine.corner_deviation_mm",
+                machine.corner_deviation_mm,
+                1e-4,
+                1.0,
+            ),
+            (
+                "machine.retraction_length_mm",
+                machine.retraction_length_mm,
+                0.0,
+                20.0,
+            ),
+            (
+                "machine.retraction_speed_mm_s",
+                machine.retraction_speed_mm_s,
+                0.1,
+                1000.0,
+            ),
+            (
+                "material.filament_diameter_mm",
+                material.filament_diameter_mm,
+                0.5,
+                10.0,
+            ),
+            (
+                "material.min_nozzle_temperature_c",
+                material.min_nozzle_temperature_c,
+                0.0,
+                hottest,
+            ),
+            (
+                "material.nozzle_temperature_c",
+                material.nozzle_temperature_c,
+                material.min_nozzle_temperature_c.max(0.0),
+                hottest,
+            ),
+            (
+                "material.first_layer_nozzle_temperature_c",
+                material.first_layer_nozzle_temperature_c,
+                material.min_nozzle_temperature_c.max(0.0),
+                hottest,
+            ),
+            (
+                "material.bed_temperature_c",
+                material.bed_temperature_c,
+                0.0,
+                200.0,
+            ),
+            ("material.fan_speed", material.fan_speed, 0.0, 1.0),
+            (
+                "material.max_flow_mm3_s",
+                material.max_flow_mm3_s,
+                0.01,
+                1000.0,
+            ),
+            (
+                "process.layer_height_mm",
+                process.layer_height_mm,
+                SMALL,
+                highest,
+            ),
+            (
+                "process.first_layer_height_mm",
+                process.first_layer_height_mm,
+                SMALL,
+                highest,
+            ),
+            (
+                "process.bead_width_mm",
+                process.bead_width_mm,
+                0.5 * nozzle.min(LARGE),
+                3.0 * nozzle,
+            ),
+            ("process.walls", count(process.walls), 0.0, 1000.0),
+            ("process.infill_density", process.infill_density, 0.0, 1.0),
+            (
+                "process.outer_wall_speed_mm_s",
+                process.outer_wall_speed_mm_s,
+                0.1,
+                LARGE,
+            ),
+            (
+                "process.inner_wall_speed_mm_s",
+                process.inner_wall_speed_mm_s,
+                0.1,
+                LARGE,
+            ),
+            (
+                "process.solid_infill_speed_mm_s",
+                process.solid_infill_speed_mm_s,
+                0.1,
+                LARGE,
+            ),
+            (
+                "process.infill_speed_mm_s",
+                process.infill_speed_mm_s,
+                0.1,
+                LARGE,
+            ),
+            (
+                "process.first_layer_speed_mm_s",
+                process.first_layer_speed_mm_s,
+                0.1,
+                LARGE,
+            ),
+            (
+                "process.travel_speed_mm_s",
+                process.travel_speed_mm_s,
+                0.1,
+                LARGE,
+            ),
+            (
+                "process.min_retraction_travel_mm",
+                process.min_retraction_travel_mm,
+                0.0,
+                LARGE,
+            ),
+            (
+                "process.skirt_loops",
+                count(process.skirt_loops),
+                0.0,
+                100.0,
+            ),
+            (
+                "process.skirt_distance_mm",
+                process.skirt_distance_mm,
+                0.0,
+                1000.0,
+            ),
+            (
+                "material.bridge_fan_speed",
+                material.bridge_fan_speed,
+                0.0,
+                1.0,
+            ),
+            (
+                "material.min_layer_time_s",
+                material.min_layer_time_s,
+                0.0,
+                3600.0,
+            ),
+            (
+                "material.min_print_speed_mm_s",
+                material.min_print_speed_mm_s,
+                0.1,
+                LARGE,
+            ),
+            ("process.brim_width_mm", process.brim_width_mm, 0.0, 1000.0),
+            (
+                "process.min_bead_width_mm",
+                process.min_bead_width_mm,
+                0.01,
+                100.0,
+            ),
+            (
+                "process.arc_tolerance_mm",
+                process.arc_tolerance_mm,
+                0.0,
+                1.0,
+            ),
+            ("process.max_detour_mm", process.max_detour_mm, 0.0, LARGE),
+            (
+                "process.overhang_speed_mm_s",
+                process.overhang_speed_mm_s,
+                0.1,
+                LARGE,
+            ),
+            (
+                "process.bridge_speed_mm_s",
+                process.bridge_speed_mm_s,
+                0.1,
+                LARGE,
+            ),
+            (
+                "process.support_angle_deg",
+                process.support_angle_deg,
+                0.0,
+                89.0,
+            ),
+            (
+                "process.support_density",
+                process.support_density,
+                0.01,
+                1.0,
+            ),
+            (
+                "process.support_gap_layers",
+                count(process.support_gap_layers),
+                0.0,
+                100.0,
+            ),
+            (
+                "process.support_distance_mm",
+                process.support_distance_mm,
+                0.0,
+                100.0,
+            ),
+            (
+                "process.support_speed_mm_s",
+                process.support_speed_mm_s,
+                0.1,
+                LARGE,
+            ),
+        ];
+        let wrong = checks.into_iter().filter_map(|(name, value, min, max)| {
+            // Written so that NaN is rejected too.
+            let is_valid = value >= min && value <= max;
+            (!is_valid).then_some(InvalidSetting {
+                name,
+                value,
+                min,
+                max,
+            })
+        });
+        let wrong: Vec<_> = wrong.collect();
+        if wrong.is_empty() { Ok(()) } else { Err(wrong) }
+    }
+
+    /// The heights of the layers.
+    pub fn layer_heights(&self) -> LayerHeights {
+        LayerHeights {
+            first: self.process.first_layer_height_mm,
+            other: self.process.layer_height_mm,
+        }
+    }
+
+    /// The machine, for [`verify`](slicerin_motion::verify()).
+    pub fn machine(&self) -> Machine {
+        let machine = &self.machine;
+        let size = Vec3::new(
+            machine.bed_width_mm,
+            machine.bed_depth_mm,
+            machine.max_height_mm,
+        );
+        let corner = Bounds3::from_point(Point3::ORIGIN + size);
+        let (speed, acceleration) = (machine.max_speed_xy_mm_s, machine.max_acceleration_xy_mm_s2);
+        Machine {
+            work_area: Bounds3::from_point(Point3::ORIGIN).union(corner),
+            motion: MotionLimits {
+                speed: Vec3::new(speed, speed, machine.max_speed_z_mm_s),
+                acceleration: Vec3::new(
+                    acceleration,
+                    acceleration,
+                    machine.max_acceleration_z_mm_s2,
+                ),
+                deviation: machine.corner_deviation_mm,
+            },
+            deposit_temperature: self.material.min_nozzle_temperature_c,
+            retraction_time: machine.retraction_length_mm / machine.retraction_speed_mm_s,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    use super::*;
+
+    fn wrong(change: impl Fn(&mut FdmSettings)) -> Vec<&'static str> {
+        let mut settings = FdmSettings::default();
+        change(&mut settings);
+        let problems = settings.validate().err().unwrap_or_default();
+        problems.iter().map(|problem| problem.name).collect()
+    }
+
+    #[test]
+    fn defaults_are_valid() {
+        assert_eq!(wrong(|_| {}), [""; 0]);
+    }
+
+    #[test]
+    fn all_problems_are_found() {
+        let found = wrong(|settings| {
+            settings.process.infill_density = 1.5;
+            settings.machine.bed_width_mm = f64::NAN;
+            settings.material.nozzle_temperature_c = 100.0;
+        });
+        let expected = [
+            "machine.bed_width_mm",
+            "material.nozzle_temperature_c",
+            "process.infill_density",
+        ];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn a_bead_must_be_pressed_down() {
+        let high = wrong(|settings| settings.process.layer_height_mm = 0.41);
+        assert_eq!(high, ["process.layer_height_mm"]);
+        // Only the value that is wrong is reported.
+        let narrow = wrong(|settings| settings.process.bead_width_mm = 0.0);
+        assert_eq!(narrow, ["process.bead_width_mm"]);
+    }
+
+    #[test]
+    fn an_error_tells_what_is_accepted() {
+        let mut settings = FdmSettings::default();
+        settings.material.fan_speed = 2.0;
+        let problems = settings.validate().unwrap_err();
+        let expected = "`material.fan_speed` must be from 0 to 1, but it is 2";
+        assert_eq!(problems[0].to_string(), expected);
+    }
+}

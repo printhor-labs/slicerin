@@ -1,0 +1,72 @@
+//! Services of Slicerin: complete tasks on a document.
+//!
+//! A [`Session`] holds a document with its history. Everything that can be done with it is
+//! an [`Operation`]: a request that can be serialised, with a response that can be too.
+//! The command line and the user interface run the same operations, and an AI client will
+//! as well. [`catalogue`] lists them with their JSON Schemas.
+//!
+//! ```
+//! use slicerin_engine::{ChangeSettings, Session, UndoChange};
+//!
+//! let mut session = Session::default();
+//! let mut settings = *session.settings();
+//! settings.process.walls = 3;
+//! session.run(&ChangeSettings { settings }, &())?;
+//! assert_eq!(session.settings().process.walls, 3);
+//! session.run(&UndoChange {}, &())?;
+//! assert_eq!(session.settings().process.walls, 2);
+//! # Ok::<_, slicerin_engine::OperationError>(())
+//! ```
+//!
+//! # References
+//!
+//! - [Service layer pattern](https://en.wikipedia.org/wiki/Service_layer_pattern)
+
+mod document;
+mod drawing;
+mod error;
+mod job;
+mod operations;
+mod placement;
+mod recipe;
+mod session;
+mod stages;
+mod view;
+
+pub use document::{Form, ObjectId};
+pub use error::{CallError, OperationError, RecipeError};
+pub use job::{JobFile, JobObject};
+pub use operations::{
+    AdjustSettings, Alternative, ArrangeObjects, Bytes, ChangeSettings, CheckObject, Combination,
+    CombineObjects, CompareAlternatives, Comparison, CopyObject, CreateDocument, CreateObject,
+    DefectGroup, DefectName, Deposit, Description, DiagnosticGroup, Done, DrawLayer, DrawObjects,
+    EdgeList, EdgeSummary, EditObject, Effect, Estimate, ExportModel, ExportedModel, GUIDE, Gcode,
+    GetRecipe, GetSettings, ImportModel, InspectObject, LayObject, LegendEntry, ListEdges,
+    ListObjects, MadeObject, MakePhotoSheet, Measurements, ModelFormat, NamedFile, Needs,
+    NewPlacement, ObjectList, ObjectSummary, OpenJob, Operation, Orientation, PHOTO_ADVICE,
+    PhotoSheet, Picture, PlaceObject, PlanId, PlanObjects, PlanSummary, PreparedPlan, Printability,
+    PrintabilityIssue, PrintabilityName, RecipeResponse, RedoChange, RemoveObject, RenameObject,
+    RepairSummary, Report, SaveJob, SectionObject, SectionSummary, SettingsResponse, StepChange,
+    StepSummary, SuggestOrientations, Suggestions, TurnObject, UndoChange, VerifyPlan, WriteGcode,
+    catalogue, is_photo, is_scan,
+};
+pub use placement::Placement;
+pub use recipe::{
+    Action, Body, Dimension, DimensionError, EdgeName, Edges, FileReference, FontName, LatticeName,
+    ModelReference, Outline, Path, PathPiece, PhotoLeftOut, PhotoSummary, Photos, Piece, Range,
+    Recipe, Repeat, Scan, ScanAlignment, ScanFile, ScanGap, ScanJob, ScanScale, ScanSummary, Shape,
+    Step, TextureName, TextureSide, Turn, scan_surface,
+};
+pub use session::Session;
+pub use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Stage};
+pub use slicerin_fdm::{
+    FdmSettings, Firmware, InfillPattern, InvalidSetting, MachineSettings, MaterialSettings,
+    ProcessSettings, Seam,
+};
+// Hosts that draw or let the user point at something need some geometry.
+pub use slicerin_kernel::{
+    Affine3, Bounds3, InfiniteLine, Intersection, Plane, Point3, Rotation3, Vec3,
+};
+pub use slicerin_motion::{Clock, Instant, Role};
+pub use stages::{StageFile, stage_files};
+pub use view::{Change, Moment, Movement, Preview, Tools};

@@ -1,0 +1,219 @@
+//! Everything that can be done with a session.
+
+mod advice;
+mod documents;
+mod exchange;
+mod inspection;
+mod modelling;
+mod output;
+mod pictures;
+mod planning;
+mod printability;
+
+pub use advice::{
+    Alternative, CompareAlternatives, Comparison, Estimate, Needs, NewPlacement, Orientation,
+    SuggestOrientations, Suggestions,
+};
+pub use documents::{
+    AdjustSettings, ArrangeObjects, ChangeSettings, CreateDocument, Done, GetSettings, LayObject,
+    ListObjects, ObjectList, ObjectSummary, OpenJob, PlaceObject, RedoChange, RemoveObject,
+    RenameObject, SaveJob, SettingsResponse, TurnObject, UndoChange,
+};
+pub use exchange::{
+    Bytes, ExportModel, ExportedModel, ImportModel, MakePhotoSheet, ModelFormat, NamedFile,
+    PHOTO_ADVICE, PhotoSheet, is_photo, is_scan,
+};
+pub use inspection::{
+    DefectGroup, DefectName, InspectObject, Measurements, RepairSummary, SectionObject,
+    SectionSummary,
+};
+pub(crate) use modelling::materials;
+pub use modelling::{
+    Combination, CombineObjects, CopyObject, CreateObject, EdgeList, EdgeSummary, EditObject,
+    GetRecipe, ListEdges, MadeObject, RecipeResponse, StepChange, StepSummary,
+};
+pub use output::{Deposit, Gcode, Report, VerifyPlan, WriteGcode};
+pub use pictures::{DrawLayer, DrawObjects, LegendEntry, Picture};
+pub use planning::{DiagnosticGroup, PlanId, PlanObjects, PlanSummary, PreparedPlan};
+pub use printability::{CheckObject, Printability, PrintabilityIssue, PrintabilityName};
+
+use schemars::{JsonSchema, Schema, schema_for};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use slicerin_cam::monitor::Monitor;
+
+use crate::error::{CallError, OperationError};
+use crate::session::Session;
+
+/// A request to a [`Session`].
+///
+/// It has no pointers and no files of the host, only identifiers and values, so it can come
+/// from another process or another computer.
+pub trait Operation: Serialize + DeserializeOwned + JsonSchema {
+    /// The answer.
+    type Response: Serialize + JsonSchema;
+
+    /// Its name, in the style of `list_objects`.
+    const NAME: &'static str;
+    /// What it does, in one sentence.
+    const SUMMARY: &'static str;
+    /// What it changes.
+    const EFFECT: Effect;
+    /// Whether repeating it has no further effect.
+    const IS_IDEMPOTENT: bool;
+
+    /// Does it. Use [`Session::run`].
+    fn run(
+        &self,
+        session: &mut Session,
+        monitor: &dyn Monitor,
+    ) -> Result<Self::Response, OperationError>;
+}
+
+/// What an operation changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    /// Nothing in the document. It may calculate and keep a result.
+    ReadOnly,
+    /// The document, in a way that can be undone.
+    Undoable,
+    /// The document, and it cannot be undone.
+    Destructive,
+}
+
+/// An operation for clients that do not know it yet.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Description {
+    /// Its name.
+    pub name: &'static str,
+    /// What it does.
+    pub summary: &'static str,
+    /// What it changes.
+    pub effect: Effect,
+    /// Whether repeating it has no further effect.
+    pub is_idempotent: bool,
+    /// JSON Schema of the request.
+    pub request: Schema,
+    /// JSON Schema of the response.
+    pub response: Schema,
+}
+
+/// An operation without its types.
+struct Entry {
+    name: &'static str,
+    describe: fn() -> Description,
+    call: fn(&mut Session, Value, &dyn Monitor) -> Result<Value, CallError>,
+}
+
+const fn entry<O: Operation>() -> Entry {
+    Entry {
+        name: O::NAME,
+        describe: || Description {
+            name: O::NAME,
+            summary: O::SUMMARY,
+            effect: O::EFFECT,
+            is_idempotent: O::IS_IDEMPOTENT,
+            request: schema_for!(O),
+            response: schema_for!(O::Response),
+        },
+        call: |session, request, monitor| {
+            let request: O = serde_json::from_value(request).map_err(CallError::Request)?;
+            let response = session.run(&request, monitor)?;
+            serde_json::to_value(response).map_err(CallError::Response)
+        },
+    }
+}
+
+const OPERATIONS: &[Entry] = &[
+    entry::<CreateDocument>(),
+    entry::<OpenJob>(),
+    entry::<SaveJob>(),
+    entry::<ListObjects>(),
+    entry::<RemoveObject>(),
+    entry::<RenameObject>(),
+    entry::<PlaceObject>(),
+    entry::<TurnObject>(),
+    entry::<LayObject>(),
+    entry::<ArrangeObjects>(),
+    entry::<UndoChange>(),
+    entry::<RedoChange>(),
+    entry::<GetSettings>(),
+    entry::<ChangeSettings>(),
+    entry::<AdjustSettings>(),
+    entry::<ImportModel>(),
+    entry::<ExportModel>(),
+    entry::<MakePhotoSheet>(),
+    entry::<CreateObject>(),
+    entry::<GetRecipe>(),
+    entry::<ListEdges>(),
+    entry::<EditObject>(),
+    entry::<CopyObject>(),
+    entry::<CombineObjects>(),
+    entry::<InspectObject>(),
+    entry::<CheckObject>(),
+    entry::<SectionObject>(),
+    entry::<DrawObjects>(),
+    entry::<SuggestOrientations>(),
+    entry::<CompareAlternatives>(),
+    entry::<PlanObjects>(),
+    entry::<DrawLayer>(),
+    entry::<VerifyPlan>(),
+    entry::<WriteGcode>(),
+];
+
+/// What an AI model should know before it uses the operations. Each host adds what it does in its
+/// own way, such as files.
+pub const GUIDE: &str = "\
+Slicerin prepares 3D models for printing. There is one document with objects and settings. Lengths \
+are in millimetres, angles in radians unless a name ends in `_deg`, X is to the right, Y to the \
+back and Z up; the origin of a placement is the middle of the bed.
+You can make parts, change them and prepare their print.
+To make a part, describe it to yourself with its main dimensions first, and ask the user about those \
+that are missing and matter. Then use `create_object` with a recipe: named parameters for the \
+dimensions that may change, and one step for each feature, with a name that the user would \
+understand. Read what each step did: one that changed no volume is in the wrong place. Look at the \
+result with `draw_objects` from several sides, and use `check_object`. To change a part, read \
+`get_recipe` and send only the differences with `edit_object`; this also drills, cuts and extends \
+imported models. Make the form first, and finish it afterwards: `list_edges` shows which edges can \
+become round or get a chamfer. Other steps flatten a surface, erase a detail in a box, refine a coarse round \
+surface, simplify a heavy one, add a texture, and twist, taper or bend the part. Shapes include \
+threads, outlines of letters, and outlines along a path in space. `copy_object` and `combine_objects` work with whole parts. Holes come out a little \
+narrower than drawn, so give screws about 0.2 to 0.4 mm more diameter.
+A file with points of a real object (a scan) becomes an object whose first step, a scan, calculates \
+the surface through them. It is always closed: `inspect_object` tells which part was measured and \
+where it is a guess, so look there first and tell the user. Usual next steps, all with \
+`edit_object`: set \"within\" of the scan to a box that leaves out the table and everything around the \
+object; correct its size with \"scale\", from a distance that the user measured; change \"detail_mm\", \
+larger against noise; and cut a guessed underside flat with a box. If the axes are not those \
+of the object, turn it with `turn_object` or `lay_object`. It is a surface without dimensions: to get \
+a part with exact holes and faces, measure the scan and make a new part with a recipe.
+Photos of an object also become a part, with one step, photos. The object must stand on the printed \
+sheet for photos, which gives the real size, and its instructions say how to take them. \
+`inspect_object` tells which photos were left out and how exact the points are. If too much is a guess, \
+ask for more photos of that side.";
+
+/// All operations.
+///
+/// # References
+///
+/// - [JSON Schema](https://json-schema.org)
+pub fn catalogue() -> Vec<Description> {
+    OPERATIONS.iter().map(|entry| (entry.describe)()).collect()
+}
+
+impl Session {
+    /// Does what a request in JSON asks for, given the name of the operation. It is
+    /// [`run`](Self::run) for clients that only know the [`catalogue`].
+    pub fn call(
+        &mut self,
+        name: &str,
+        request: Value,
+        monitor: &dyn Monitor,
+    ) -> Result<Value, CallError> {
+        let entry = OPERATIONS.iter().find(|entry| entry.name == name);
+        let entry = entry.ok_or_else(|| CallError::Unknown(name.to_owned()))?;
+        (entry.call)(self, request, monitor)
+    }
+}

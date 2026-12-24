@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c054739e5c2c44cf64470b58b810c3f9498f2a19416940a24388f8bb78736a12 # shrinks to boxes = [([2, 2, 3], [2, 2, 2]), ([1, 2, 2], [2, 1, 3])], height = 4
+cc 8ce6a2a4add3ee8d95d20a51114878ed67636c0758185c6d07290c695e0adde4 # shrinks to turn = Rotation3 { scalar: 0.9999875000260416, vector: Vec3 { x: 0.0, y: -0.00456164992133021, z: 0.0020472277993885284 } }, shift = Vec3 { x: 0.0, y: 0.0, z: 0.0 }

@@ -1,0 +1,7 @@
+/target
+/dist
+
+# Fuzzing: what the fuzzer builds and finds.
+/crates/*/fuzz/target/
+/crates/*/fuzz/corpus/
+/crates/*/fuzz/artifacts/

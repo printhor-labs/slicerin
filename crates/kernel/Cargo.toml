@@ -1,0 +1,25 @@
+[package]
+name = "slicerin-kernel"
+description = "Geometry kernel shared by every Slicerin process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+dashu-ratio.workspace = true
+libm.workspace = true
+robust.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+i_overlay.workspace = true
+proptest.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+js-sys.workspace = true
+wasm-bindgen-test.workspace = true
+
+[lints]
+workspace = true

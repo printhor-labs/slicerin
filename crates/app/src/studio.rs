@@ -1,0 +1,842 @@
+//! What the user is working on, without any drawing.
+//!
+//! Every change is an operation of `engine`. This module only keeps what the interface needs
+//! between two of them: the files, the values being edited, and the latest result.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use slicerin_engine::{
+    ArrangeObjects, Bytes, CallError, ChangeSettings, CreateObject, Done, EditObject, ExportModel,
+    FdmSettings, FileReference, Form, GetRecipe, ImportModel, InspectObject, InvalidSetting,
+    JobFile, LayObject, ListObjects, MakePhotoSheet, Measurements, ModelFormat, NamedFile,
+    ObjectId, ObjectSummary, OpenJob, Operation, OperationError, PlaceObject, Placement, Point3,
+    Recipe, RedoChange, RemoveObject, RenameObject, SaveJob, ScanJob, Session, UndoChange, Vec3,
+    is_photo, is_scan,
+};
+
+use crate::assistant::{self, Answer};
+use crate::host::OpenedFile;
+use crate::job::{Job, JobEvent, Question, RunId, Sliced, Task};
+
+/// The document and everything around it.
+#[derive(Debug, Default)]
+pub struct Studio {
+    session: Session,
+    /// The files that were opened, also of objects that can come back with an undo.
+    models: BTreeMap<FileReference, Arc<[u8]>>,
+    /// The parts on the bed, in the order in which they came.
+    parts: Vec<Part>,
+    /// The part that the user works with.
+    selected: Option<ObjectId>,
+    /// The settings as they are being edited. They may be wrong.
+    pub draft: FdmSettings,
+    /// What is wrong with `draft`.
+    problems: Vec<InvalidSetting>,
+    run: Option<Run>,
+    runs: RunId,
+    /// A run that the studio needs by itself, to be started by the app.
+    job: Option<Job>,
+    /// Photos of an object that is not calculated yet.
+    photos: Vec<OpenedFile>,
+    result: Option<SlicedJob>,
+    status: Status,
+    /// Where the settings were read from, until the app asks.
+    settings_name: Option<String>,
+}
+
+/// An object on the bed.
+#[derive(Debug, Clone)]
+pub struct Part {
+    /// Its identifier, name and placement.
+    pub summary: ObjectSummary,
+    /// Its size and defects.
+    pub measurements: Measurements,
+    /// Tells whether its surface changed.
+    form: Form,
+    /// Its surface, around the point on the bed below its middle.
+    pub triangles: Arc<Vec<[Point3; 3]>>,
+}
+
+/// A job that is running.
+#[derive(Debug, Clone)]
+struct Run {
+    id: RunId,
+    job: JobFile,
+    progress: f64,
+    /// What needs the surface that it calculates.
+    next: Option<Action>,
+}
+
+/// Something that needs the surface of a scan. It is done from the start when the surface is there.
+#[derive(Debug, Clone)]
+enum Action {
+    Open(Vec<OpenedFile>),
+    Photos,
+    Resize {
+        object: ObjectId,
+        name: String,
+        value: f64,
+    },
+    Assist {
+        tool: String,
+        request: Value,
+    },
+}
+
+/// Why something did not work.
+#[derive(Debug)]
+enum Trouble {
+    Text(String),
+    /// Something else has to calculate a surface first.
+    Scan(Box<ScanJob>),
+}
+
+impl From<String> for Trouble {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<OperationError> for Trouble {
+    fn from(error: OperationError) -> Self {
+        match error {
+            OperationError::NeedsScan(job) => Self::Scan(job),
+            error => Self::Text(error.to_string()),
+        }
+    }
+}
+
+impl Trouble {
+    /// Says which file it is about.
+    fn in_file(self, name: &str) -> Self {
+        match self {
+            Self::Text(text) => Self::Text(format!("{name}: {text}")),
+            scan => scan,
+        }
+    }
+}
+
+/// A result with what it was made from.
+#[derive(Debug, Clone)]
+struct SlicedJob {
+    job: JobFile,
+    sliced: Arc<Sliced>,
+}
+
+/// The latest news for the user.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Status {
+    /// The text.
+    pub text: String,
+    /// Whether something went wrong.
+    pub is_error: bool,
+}
+
+impl Studio {
+    /// Starts with the settings of the last visit.
+    pub fn new(settings: FdmSettings) -> Self {
+        let mut studio = Self::default();
+        let job = JobFile {
+            version: JobFile::VERSION,
+            objects: Vec::new(),
+            settings,
+        };
+        let files = Vec::new();
+        // If the old settings are not valid any more, the default ones stay.
+        let _ = studio.session.run(&OpenJob { job, files }, &());
+        studio.draft = *studio.session.settings();
+        studio.session.defer_scans();
+        studio.say("Open or drop a model or a scan to start.");
+        studio
+    }
+
+    /// The settings in use, which are always valid.
+    pub fn settings(&self) -> &FdmSettings {
+        self.session.settings()
+    }
+
+    /// What is wrong with the draft of the settings.
+    pub fn problems(&self) -> &[InvalidSetting] {
+        &self.problems
+    }
+
+    /// The parts on the bed.
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+
+    /// The part that the user works with. If there are parts, it is one of them.
+    pub fn part(&self) -> Option<&Part> {
+        let selected = self.selected?;
+        let mut parts = self.parts.iter();
+        parts.find(|part| part.summary.object == selected)
+    }
+
+    /// Works with another part.
+    pub fn select(&mut self, object: ObjectId) {
+        self.selected = Some(object);
+        self.keep_selection();
+    }
+
+    /// The latest news.
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    /// How many changes can be undone and redone.
+    pub fn history(&self) -> (usize, usize) {
+        self.session.depth()
+    }
+
+    /// The part of the running job that is done, from 0 to 1.
+    pub fn progress(&self) -> Option<f64> {
+        self.run.as_ref().map(|run| run.progress)
+    }
+
+    /// The latest result. It may be older than the document.
+    pub fn result(&self) -> Option<&Arc<Sliced>> {
+        self.result.as_ref().map(|result| &result.sliced)
+    }
+
+    /// Whether the result is that of the document as it is now.
+    pub fn is_result_current(&mut self) -> bool {
+        /// Names change nothing in the G-code.
+        fn nameless(mut job: JobFile) -> JobFile {
+            for object in &mut job.objects {
+                object.title = None;
+                if object.recipe.is_some() {
+                    object.name.clear();
+                }
+            }
+            job
+        }
+        let Some(result) = &self.result else {
+            return false;
+        };
+        let job = self.session.run(&SaveJob {}, &()).ok();
+        job.is_some_and(|job| nameless(job) == nameless(result.job.clone()))
+    }
+
+    /// Tells the user something.
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.status = Status {
+            text: text.into(),
+            is_error: false,
+        };
+    }
+
+    /// Tells the user that something went wrong.
+    pub fn complain(&mut self, text: impl Into<String>) {
+        self.status = Status {
+            text: text.into(),
+            is_error: true,
+        };
+    }
+
+    /// Uses files: models, scans, settings, or a job with its models. Several scans are views of
+    /// the same object.
+    pub fn open(&mut self, files: Vec<OpenedFile>) {
+        let (texts, models): (Vec<_>, Vec<_>) = files
+            .iter()
+            .partition(|file| has_extension(&file.name, "json"));
+        let opened = match (&texts[..], &models[..]) {
+            ([], []) => Ok(()),
+            ([], _) => return self.import(files),
+            ([text], models) => self.open_json(text, models),
+            _ => Err("Open one settings or job file at a time.".to_owned().into()),
+        };
+        if let Err(trouble) = opened {
+            self.handle(trouble, Action::Open(files));
+        }
+    }
+
+    /// Lets the surface of a scan be calculated, or says what is wrong.
+    fn handle(&mut self, trouble: Trouble, next: Action) {
+        match trouble {
+            Trouble::Text(text) => self.complain(text),
+            Trouble::Scan(_) if self.run.is_some() => {
+                self.complain("Another calculation is running. Wait for it or cancel it first.");
+            }
+            Trouble::Scan(scan) => {
+                let file = JobFile {
+                    version: JobFile::VERSION,
+                    objects: Vec::new(),
+                    settings: *self.settings(),
+                };
+                let task = Task::Scan(scan.request());
+                let news = "Calculating the surface of the scan…";
+                let job = self.begin(file, scan.files(), Vec::new(), task, Some(next), news);
+                self.job = Some(job);
+            }
+        }
+    }
+
+    /// The run that the studio needs by itself, if there is one. The app starts it.
+    pub fn take_job(&mut self) -> Option<Job> {
+        self.job.take()
+    }
+
+    fn import(&mut self, files: Vec<OpenedFile>) {
+        let is_scan = |file: &OpenedFile| is_scan(&file.name, &file.content);
+        let is_photo = |file: &OpenedFile| is_photo(&file.content);
+        let (photos, files): (Vec<_>, Vec<_>) = files.into_iter().partition(is_photo);
+        if !photos.is_empty() {
+            self.collect(photos);
+        }
+        let (scans, models): (Vec<_>, Vec<_>) = files.into_iter().partition(is_scan);
+        for model in models {
+            if let Err(trouble) = self.import_one(&model, &[]) {
+                return self.handle(trouble, Action::Open(vec![model]));
+            }
+        }
+        // Only these may have to wait, so nothing is opened twice.
+        if let Some((first, others)) = scans.split_first()
+            && let Err(trouble) = self.import_one(first, others)
+        {
+            self.handle(trouble, Action::Open(scans));
+        }
+    }
+
+    /// Keeps photos until there are enough of them.
+    fn collect(&mut self, photos: Vec<OpenedFile>) {
+        for mut photo in photos {
+            if self
+                .photos
+                .iter()
+                .any(|other| other.content == photo.content)
+            {
+                continue;
+            }
+            // Phones call each new photo the same, but a job needs different names.
+            let is_taken = |name: &str| self.photos.iter().any(|other| other.name == name);
+            if is_taken(&photo.name) {
+                let (base, end) = photo.name.rsplit_once('.').unwrap_or((&photo.name, "jpg"));
+                let mut names = (2..).map(|number| format!("{base}-{number}.{end}"));
+                if let Some(name) = names.find(|name| !is_taken(name)) {
+                    photo.name = name;
+                }
+            }
+            self.photos.push(photo);
+        }
+        self.say(format!("{} photos are ready.", self.photos.len()));
+    }
+
+    /// The photos that were collected.
+    pub fn photos(&self) -> &[OpenedFile] {
+        &self.photos
+    }
+
+    /// Forgets the photos.
+    pub fn discard_photos(&mut self) {
+        self.photos.clear();
+        self.say("The photos are discarded.");
+    }
+
+    /// Makes a part of the photos. They are kept until it is there, so that others can be added if
+    /// it does not work.
+    pub fn use_photos(&mut self) {
+        let photos = self.photos.clone();
+        let Some((first, others)) = photos.split_first() else {
+            return;
+        };
+        match self.import_one(first, others) {
+            Ok(()) => self.photos.clear(),
+            Err(trouble) => self.handle(trouble, Action::Photos),
+        }
+    }
+
+    /// The sheet to print, as a PDF file.
+    pub fn photo_sheet(&mut self) -> Result<Vec<u8>, String> {
+        let sheet = self.session.run(&MakePhotoSheet {}, &());
+        sheet
+            .map(|sheet| sheet.content.0)
+            .map_err(|error| error.to_string())
+    }
+
+    fn import_one(&mut self, file: &OpenedFile, others: &[OpenedFile]) -> Result<(), Trouble> {
+        let bytes = |file: &OpenedFile| Bytes(file.content.to_vec());
+        let request = ImportModel {
+            name: file.name.clone(),
+            content: bytes(file),
+            others: others
+                .iter()
+                .map(|other| NamedFile {
+                    name: other.name.clone(),
+                    content: bytes(other),
+                })
+                .collect(),
+            ..ImportModel::default()
+        };
+        let imported = self.session.run(&request, &());
+        let imported = imported.map_err(|error| Trouble::from(error).in_file(&file.name))?;
+        for file in std::iter::once(file).chain(others) {
+            let reference = FileReference::new(&file.name, &file.content);
+            self.models.insert(reference, Arc::clone(&file.content));
+        }
+        self.selected = imported.objects.first().map(|added| added.object);
+        self.refresh();
+        self.say(match imported.objects.len() {
+            1 => format!("{} is on the bed.", file.name),
+            count => format!("The {count} parts of {} are on the bed.", file.name),
+        });
+        Ok(())
+    }
+
+    fn open_json(&mut self, file: &OpenedFile, models: &[&OpenedFile]) -> Result<(), Trouble> {
+        let name = &file.name;
+        let wrong = |error: serde_json::Error| format!("{name}: {error}");
+        let value: serde_json::Value = serde_json::from_slice(&file.content).map_err(wrong)?;
+        if value.get("version").is_none() {
+            if !models.is_empty() {
+                return Err(format!("{name} has settings, so open it without a model.").into());
+            }
+            self.draft = serde_json::from_value(value).map_err(wrong)?;
+            self.commit_draft();
+            if self.problems.is_empty() {
+                self.settings_name = Some(base(name));
+                self.say(format!("The settings are those of {name}."));
+            }
+            return Ok(());
+        }
+        let job: JobFile = serde_json::from_value(value).map_err(wrong)?;
+        let mut contents = Vec::new();
+        for source in job.files() {
+            let model = &source.name;
+            let content = models.iter().find(|file| file.name == *model);
+            let content = content.ok_or_else(|| {
+                format!("Open {name} together with its models: {model} is missing.")
+            })?;
+            contents.push(Arc::clone(&content.content));
+        }
+        let files = job.files().into_iter().zip(contents.iter().cloned());
+        let files = files.collect();
+        let request = OpenJob {
+            job,
+            files: contents
+                .iter()
+                .map(|content| Bytes(content.to_vec()))
+                .collect(),
+        };
+        let opened = self.session.run(&request, &());
+        opened.map_err(|error| Trouble::from(error).in_file(name))?;
+        // The history starts again, so older files are not needed any more.
+        self.models = files;
+        self.selected = None;
+        self.refresh();
+        self.say(format!("The job {name} is open."));
+        Ok(())
+    }
+
+    /// Takes the draft of the settings into the document, if it is valid.
+    pub fn commit_draft(&mut self) {
+        self.problems.clear();
+        let settings = self.draft;
+        match self.session.run(&ChangeSettings { settings }, &()) {
+            Ok(_) => self.changed(),
+            Err(OperationError::Settings(problems)) => {
+                self.complain("Some settings cannot be used. They are marked in red.");
+                self.problems = problems;
+            }
+            Err(error) => self.complain(error.to_string()),
+        }
+    }
+
+    /// Uses other settings.
+    pub fn use_settings(&mut self, settings: FdmSettings) {
+        self.draft = settings;
+        self.commit_draft();
+    }
+
+    /// The name of the file from which settings were just read, once.
+    pub fn take_settings_name(&mut self) -> Option<String> {
+        self.settings_name.take()
+    }
+
+    /// Gives the selected part another name.
+    pub fn rename(&mut self, name: &str) {
+        if let Some(object) = self.object() {
+            let name = name.to_owned();
+            self.change(&RenameObject { object, name });
+        }
+    }
+
+    /// The name and content of a file with one part or all of them, for other programs.
+    pub fn export(
+        &mut self,
+        part: Option<ObjectId>,
+        format: ModelFormat,
+    ) -> Option<(String, Vec<u8>)> {
+        let objects = part.into_iter().collect();
+        match self.session.run(&ExportModel { objects, format }, &()) {
+            Ok(written) => {
+                let mut parts = self.parts.iter();
+                let part = parts.find(|found| Some(found.summary.object) == part);
+                let name = part.map_or_else(|| self.base_name(), |part| base(&part.summary.name));
+                Some((format!("{name}.{}", format.extension()), written.content.0))
+            }
+            Err(error) => {
+                self.complain(error.to_string());
+                None
+            }
+        }
+    }
+
+    /// Moves, turns and scales the selected part.
+    pub fn place(&mut self, placement: Placement) {
+        if let Some(object) = self.object() {
+            self.change(&PlaceObject { object, placement });
+        }
+    }
+
+    /// Turns the selected part so that a direction points to the bed.
+    pub fn lay(&mut self, down: Vec3) {
+        if let Some(object) = self.object() {
+            let down = [down.x, down.y, down.z];
+            self.change(&LayObject { object, down });
+        }
+    }
+
+    /// Moves all parts next to each other.
+    pub fn arrange(&mut self) {
+        self.change(&ArrangeObjects::default());
+    }
+
+    /// Takes the selected part away.
+    pub fn remove(&mut self) {
+        if let Some(object) = self.object() {
+            self.change(&RemoveObject { object });
+        }
+    }
+
+    /// Puts a new part on the bed, whose dimensions can be changed.
+    pub fn create(&mut self, name: &str, recipe: Recipe) {
+        let name = name.to_owned();
+        let made = self.session.run(&CreateObject { name, recipe }, &());
+        match made {
+            Ok(made) => {
+                self.selected = Some(made.object);
+                self.changed();
+                self.say("The new part is on the bed. Change its dimensions on the left.");
+            }
+            Err(error) => self.complain(error.to_string()),
+        }
+    }
+
+    /// How the selected part is made, if it has dimensions with a name.
+    pub fn recipe(&mut self) -> Option<Recipe> {
+        let object = self.object()?;
+        let found = self.session.run(&GetRecipe { object }, &()).ok()?;
+        (!found.recipe.parameters.is_empty()).then_some(found.recipe)
+    }
+
+    /// Changes a dimension of the selected part.
+    pub fn resize(&mut self, name: &str, value: f64) {
+        if let Some(object) = self.object() {
+            self.resize_object(object, name.to_owned(), value);
+        }
+    }
+
+    fn resize_object(&mut self, object: ObjectId, name: String, value: f64) {
+        let request = EditObject {
+            object,
+            name: None,
+            parameters: [(name.clone(), Some(value.into()))].into(),
+            steps: Vec::new(),
+        };
+        match self.session.run(&request, &()) {
+            Ok(_) => self.changed(),
+            Err(error) => {
+                let next = Action::Resize {
+                    object,
+                    name,
+                    value,
+                };
+                self.handle(error.into(), next);
+            }
+        }
+    }
+
+    /// Goes back to before the last change.
+    pub fn undo(&mut self) {
+        self.change(&UndoChange {});
+    }
+
+    /// Repeats what was undone.
+    pub fn redo(&mut self) {
+        self.change(&RedoChange {});
+    }
+
+    /// Why the parts cannot be sliced now, or `None` if they can.
+    pub fn obstacle(&self) -> Option<&'static str> {
+        let mut parts = self.parts.iter();
+        if self.is_scanning() {
+            Some("The surface of a scan is being calculated.")
+        } else if self.parts.is_empty() {
+            Some("Open a model first.")
+        } else if !self.problems.is_empty() {
+            Some("Some settings cannot be used.")
+        } else if !parts.all(|part| part.measurements.is_inside_machine) {
+            Some("Not all parts are entirely inside the printer.")
+        } else {
+            None
+        }
+    }
+
+    /// Whether the surface of a scan is being calculated.
+    fn is_scanning(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| run.next.is_some())
+    }
+
+    /// Uses a tool for the assistant. The user hears about every change, and can undo it. There is
+    /// no answer yet if the surface of a scan is needed first.
+    pub fn assist(&mut self, tool: &str, request: Value) -> Option<Answer> {
+        // Kept in case that it has to be repeated.
+        let next = Action::Assist {
+            tool: tool.to_owned(),
+            request: request.clone(),
+        };
+        let answer = match self.session.call(tool, request, &()) {
+            Ok(answer) => answer,
+            Err(CallError::Operation(OperationError::NeedsScan(scan))) => {
+                if self.run.is_some() {
+                    let reason = "another calculation is running; try again later";
+                    return Some(Err(reason.to_owned()));
+                }
+                self.handle(Trouble::Scan(scan), next);
+                return None;
+            }
+            Err(error) => return Some(Err(error.to_string())),
+        };
+        if !assistant::is_read_only(tool) {
+            self.changed();
+            self.draft = *self.session.settings();
+            self.problems.clear();
+            let what = tool.replace('_', " ");
+            self.say(format!(
+                "The assistant changed the document ({what}). You can undo it."
+            ));
+        }
+        Some(Ok(answer))
+    }
+
+    /// Takes the surface that a run has calculated and goes on with what needed it. Returns the
+    /// answer if this was a tool of the assistant.
+    pub fn resume(&mut self, id: RunId, surface: &[u8]) -> Option<Answer> {
+        let run = self.run.take_if(|run| run.id == id)?;
+        if let Err(error) = self.session.add_scan(surface) {
+            self.complain(error.to_string());
+            return Some(Err(error.to_string()));
+        }
+        match run.next? {
+            Action::Open(files) => self.open(files),
+            Action::Photos => self.use_photos(),
+            Action::Resize {
+                object,
+                name,
+                value,
+            } => {
+                self.say("The part has its new size.");
+                self.resize_object(object, name, value);
+            }
+            Action::Assist { tool, request } => return self.assist(&tool, request),
+        }
+        None
+    }
+
+    /// Prepares a run of the document as it is now.
+    pub fn start(&mut self) -> Option<Job> {
+        if self.obstacle().is_some() {
+            return None;
+        }
+        self.prepare(Task::Slice, "Slicing…")
+    }
+
+    /// Prepares a run that finds something out for the assistant.
+    pub fn investigate(&mut self, question: Question) -> Option<Job> {
+        self.prepare(Task::Ask(question), "The assistant compares alternatives…")
+    }
+
+    fn prepare(&mut self, task: Task, news: &str) -> Option<Job> {
+        let file = self.job_file()?;
+        let models = file.files().into_iter();
+        let models = models.map(|model| self.models.get(&model).cloned());
+        let models = models.collect::<Option<Vec<_>>>()?;
+        let surfaces = self.session.scan_surfaces().ok()?;
+        let surfaces = surfaces.into_iter().map(Arc::from).collect();
+        Some(self.begin(file, models, surfaces, task, None, news))
+    }
+
+    fn begin(
+        &mut self,
+        file: JobFile,
+        models: Vec<Arc<[u8]>>,
+        surfaces: Vec<Arc<[u8]>>,
+        task: Task,
+        next: Option<Action>,
+        news: &str,
+    ) -> Job {
+        self.runs = self.runs.wrapping_add(1);
+        self.run = Some(Run {
+            id: self.runs,
+            job: file.clone(),
+            progress: 0.0,
+            next,
+        });
+        self.say(news);
+        Job {
+            run: self.runs,
+            file,
+            models,
+            surfaces,
+            task,
+        }
+    }
+
+    /// Forgets the run.
+    pub fn cancel(&mut self) {
+        self.job = None;
+        if let Some(run) = self.run.take() {
+            self.say(match run.next {
+                Some(_) => "The calculation was cancelled. Nothing has changed.",
+                None => "Slicing was cancelled.",
+            });
+        }
+    }
+
+    /// Whether a run is the current one.
+    pub fn is_running(&self, id: RunId) -> bool {
+        self.run.as_ref().is_some_and(|run| run.id == id)
+    }
+
+    /// Takes what a run says, unless it was cancelled. Returns whether there is a new result.
+    pub fn listen(&mut self, id: RunId, event: JobEvent) -> bool {
+        let Some(run) = self.run.as_mut().filter(|run| run.id == id) else {
+            return false;
+        };
+        match event {
+            JobEvent::Progress(share) => run.progress = share,
+            JobEvent::Failed(error) => {
+                self.run = None;
+                self.complain(error);
+            }
+            // The app gives it to `resume`.
+            JobEvent::Scanned(_) => {}
+            JobEvent::Answered(_) => {
+                self.run = None;
+                self.say("The assistant has its answer.");
+            }
+            JobEvent::Done(sliced) => {
+                let job = run.job.clone();
+                self.run = None;
+                let sliced = Arc::<Sliced>::from(sliced);
+                self.result = Some(SlicedJob { job, sliced });
+                self.say("The G-code is ready.");
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The document as a job, for the command line.
+    pub fn job_file(&mut self) -> Option<JobFile> {
+        self.session.run(&SaveJob {}, &()).ok()
+    }
+
+    /// The name of the only part or of the first file, without extension, for the files made from
+    /// it.
+    pub fn base_name(&self) -> String {
+        let name = match &self.parts[..] {
+            [] => "slicerin",
+            [part] => &part.summary.name,
+            [first, ..] => first.summary.file.as_ref().unwrap_or(&first.summary.name),
+        };
+        base(name)
+    }
+
+    fn object(&self) -> Option<ObjectId> {
+        self.part().map(|part| part.summary.object)
+    }
+
+    fn change<O: Operation<Response = Done>>(&mut self, operation: &O) {
+        match self.session.run(operation, &()) {
+            Ok(_) => {
+                self.changed();
+                self.draft = *self.session.settings();
+                self.problems.clear();
+            }
+            Err(error) => self.complain(error.to_string()),
+        }
+    }
+
+    fn changed(&mut self) {
+        if self.status.is_error {
+            self.say("");
+        }
+        self.refresh();
+    }
+
+    /// Reads the parts again after a change of the document.
+    fn refresh(&mut self) {
+        if let Err(error) = self.try_refresh() {
+            self.parts.clear();
+            self.complain(error.to_string());
+        }
+        self.keep_selection();
+    }
+
+    /// Selects the latest part if the selected one is gone.
+    fn keep_selection(&mut self) {
+        if self.part().is_none() {
+            self.selected = self.parts.last().map(|part| part.summary.object);
+        }
+    }
+
+    fn try_refresh(&mut self) -> Result<(), OperationError> {
+        let shape = |summary: &ObjectSummary| {
+            let placement = summary.placement;
+            (summary.object, placement.rotation, placement.scale)
+        };
+        let old = std::mem::take(&mut self.parts);
+        for summary in self.session.run(&ListObjects {}, &())?.objects {
+            let object = summary.object;
+            // Moving it does not change its shape.
+            let mut same = old.iter();
+            let form = self.session.form(object)?;
+            let same = same.find(|old| shape(&old.summary) == shape(&summary) && old.form == form);
+            let triangles = match same {
+                Some(old) => Arc::clone(&old.triangles),
+                None => Arc::new(self.session.triangles(object)?),
+            };
+            self.parts.push(Part {
+                measurements: self.session.run(&InspectObject { object }, &())?,
+                summary,
+                form,
+                triangles,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A name that can be that of a file, without the extension of a model.
+fn base(name: &str) -> String {
+    const EXTENSIONS: [&str; 5] = ["stl", "3mf", "ply", "xyz", "json"];
+    let is_file = EXTENSIONS.iter().any(|end| has_extension(name, end));
+    let split = name.rsplit_once('.').filter(|_| is_file);
+    let name = split.map_or(name, |(base, _)| base);
+    // Some systems do not allow these.
+    let is_strange = |c: char| c.is_control() || "/\\:*?\"<>|".contains(c);
+    let name = name.replace(is_strange, "-");
+    match name.trim_matches([' ', '.']) {
+        "" => "part".to_owned(),
+        name => name.to_owned(),
+    }
+}
+
+fn has_extension(name: &str, extension: &str) -> bool {
+    let found = name.rsplit_once('.').map(|(_, found)| found);
+    found.is_some_and(|found| found.eq_ignore_ascii_case(extension))
+}

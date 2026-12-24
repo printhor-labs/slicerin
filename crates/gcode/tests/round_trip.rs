@@ -1,0 +1,414 @@
+//! The G-code describes the same path and material as the program.
+
+#![allow(clippy::unwrap_used)] // Also in the helpers, which clippy does not see as tests.
+
+use std::f64::consts::TAU;
+
+use proptest::{collection::vec, prelude::*};
+use slicerin_gcode::{Command, Dialect, Move, Retraction, Settings, WriteError, parse, write};
+use slicerin_kernel::{
+    Arc2, Arc3, Bezier, Bounds3, Curve, Curve2, Curve3, Frame, Line, MotionLimits, Nurbs, Point2,
+    Point3, Rotation3, Tolerance, Vec3,
+};
+use slicerin_motion::{
+    Engagement, Event, Heater, Machine, Profile, Program, Role, Step, Travel, Work, verify,
+};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+const DIAMETER: f64 = 1.75;
+
+fn machine() -> Machine {
+    let corners = [Point3::ORIGIN, Point3::new(400.0, 400.0, 400.0)];
+    Machine {
+        work_area: Bounds3::from_points(corners).unwrap(),
+        motion: MotionLimits {
+            speed: Vec3::new(200.0, 200.0, 10.0),
+            acceleration: Vec3::new(1000.0, 1000.0, 100.0),
+            deviation: 0.01,
+        },
+        deposit_temperature: 180.0,
+        retraction_time: 0.0,
+    }
+}
+
+fn settings(arcs: bool) -> Settings {
+    Settings {
+        dialect: Dialect::Marlin,
+        filament_diameter: DIAMETER,
+        arcs,
+        retraction: Retraction {
+            length: 1.0,
+            speed: 30.0,
+        },
+    }
+}
+
+fn hot() -> Step {
+    Step::Event(Event::Temperature {
+        heater: Heater::Nozzle,
+        celsius: 210.0,
+        wait: true,
+    })
+}
+
+fn wall(curve: Curve3, width: Profile) -> Step {
+    Step::Work(Work {
+        curve,
+        speed: 40.0,
+        engagement: Engagement::Deposit { width, height: 0.2 },
+        role: Role::OuterWall,
+    })
+}
+
+fn to_text(program: &Program, arcs: bool, tolerance: &Tolerance) -> String {
+    let verified = verify(program, &machine(), tolerance).unwrap();
+    write(&verified, &settings(arcs), tolerance).unwrap()
+}
+
+fn moves(text: &str) -> Vec<Move> {
+    let commands = parse(text, DIAMETER).unwrap();
+    let moves = commands.into_iter().filter_map(|command| match command {
+        Command::Move(found) => Some(found),
+        Command::Event(_) => None,
+    });
+    moves.collect()
+}
+
+/// Points of a curve, including both ends.
+fn samples(curve: &Curve3, count: u32) -> impl Iterator<Item = Point3> {
+    (0..=count).map(move |i| curve.point(f64::from(i) / f64::from(count)))
+}
+
+/// Largest distance from points of one path to another one.
+fn largest_distance<'a>(from: impl Iterator<Item = &'a Curve3>, count: u32, to: &[&Curve3]) -> f64 {
+    let points = from.flat_map(|curve| samples(curve, count));
+    let distances = points.map(|point| {
+        let distance = |curve: &&Curve3| point.distance(curve.closest(point, 1e-5).point);
+        to.iter().map(distance).fold(f64::INFINITY, f64::min)
+    });
+    distances.fold(0.0, f64::max)
+}
+
+/// Checks path, length and volume of a program with a single curve.
+fn check(curve: &Curve3, width: Profile, settings: &Settings, output: f64) {
+    let tolerance = Tolerance {
+        output,
+        ..Tolerance::default()
+    };
+    let program = Program {
+        steps: vec![hot(), wall(curve.clone(), width)],
+    };
+    let verified = verify(&program, &machine(), &tolerance).unwrap();
+    let moves = moves(&write(&verified, settings, &tolerance).unwrap());
+    let paths: Vec<_> = moves.iter().map(|m| &m.curve).collect();
+
+    let there = largest_distance([curve].into_iter(), 40, &paths);
+    let back = largest_distance(paths.iter().copied(), 3, &[curve]);
+    assert!(
+        there <= output + 1e-5 && back <= output + 1e-5,
+        "{there} {back}"
+    );
+
+    let length = curve.length(1e-6);
+    let written: f64 = paths.iter().map(|path| path.length(1e-6)).sum();
+    assert!(
+        (written - length).abs() <= 0.02 * length + 4.0 * output,
+        "{written} {length}"
+    );
+
+    let expected = Engagement::Deposit { width, height: 0.2 }.volume(length, 0.0, 1.0);
+    let volume: f64 = moves.iter().map(|m| m.volume).sum();
+    // The filament is rounded once, to 1e-5 mm.
+    assert!((volume - expected).abs() < 1e-4, "{volume} {expected}");
+}
+
+prop_compose! {
+    fn point()(x in 150.0..250.0, y in 150.0..250.0) -> Point2 {
+        Point2::new(x, y)
+    }
+}
+
+fn curve() -> impl Strategy<Value = Curve3> {
+    let line = (point(), point()).prop_map(|(a, b)| Curve2::from(Line::new(a, b)));
+    let arc = (point(), 0.05..100.0, -TAU..TAU, 0.001..=TAU, any::<bool>()).prop_map(
+        |(center, radius, start, size, clockwise)| {
+            let sweep = if clockwise { -size } else { size };
+            Curve2::from(Arc2::new(center, radius, start, sweep).unwrap())
+        },
+    );
+    let bezier = vec(point(), 4).prop_map(|p| Curve2::from(Bezier::new([p[0], p[1], p[2], p[3]])));
+    let nurbs = (vec(point(), 5), vec(0.5..2.0, 5)).prop_map(|(points, weights)| {
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0];
+        Curve2::from(Nurbs::new(3, knots, points, weights).unwrap())
+    });
+    let flat = prop_oneof![line, arc, bezier, nurbs];
+    (flat, 0.2..50.0, 0.0..30.0, any::<bool>()).prop_map(|(curve, z, rise, tilted)| {
+        let mut frame = Frame {
+            origin: Point3::new(0.0, 0.0, z),
+            rotation: Rotation3::IDENTITY,
+        };
+        match curve {
+            Curve2::Arc(arc) if !tilted => Arc3::new(arc, frame, rise).unwrap().into(),
+            _ => {
+                if tilted {
+                    frame.rotation = Rotation3::from_axis_angle(Vec3::X, 0.3).unwrap();
+                }
+                curve.lifted(&frame)
+            }
+        }
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: ProptestConfig::default().cases / 2, ..ProptestConfig::default() })]
+
+    #[test]
+    fn any_curve_survives(
+        curve in curve(), start in 0.3..0.8_f64, end in 0.3..0.8_f64, output in 0.004..0.1_f64,
+    ) {
+        let printhor = Settings { dialect: Dialect::Printhor, ..settings(true) };
+        for settings in [settings(false), settings(true), printhor] {
+            check(&curve, Profile::constant(start), &settings, output);
+            check(&curve, Profile { start, end }, &settings, output);
+        }
+    }
+}
+
+/// Two layers of a ring with a hole, with travels and events.
+fn ring() -> Program {
+    let mut steps = vec![hot()];
+    let mut last: Option<Point3> = None;
+    for z in [0.2, 0.4] {
+        let frame = Frame {
+            origin: Point3::new(100.0, 100.0, z),
+            ..Frame::WORLD
+        };
+        for radius in [20.0, 10.0] {
+            let circle = Arc2::circle(Point2::ORIGIN, radius).unwrap();
+            let circle = Curve2::from(circle).lifted(&frame);
+            if let Some(last) = last {
+                let curve = Line::new(last, circle.start()).into();
+                steps.push(Step::Travel(Travel {
+                    curve,
+                    speed: 150.0,
+                }));
+            }
+            last = Some(circle.end());
+            steps.push(wall(circle, Profile::constant(0.45)));
+        }
+        steps.push(Step::Event(Event::Fan(1.0)));
+    }
+    steps.push(Step::Event(Event::Dwell(0.5)));
+    Program { steps }
+}
+
+#[test]
+fn a_program_is_written_in_order() {
+    let expected = "\
+; Generated by Slicerin for Marlin.
+; Home the machine before running it.
+G21 ; millimetres
+G90 ; absolute coordinates
+M83 ; relative filament
+M109 R210
+G0 X120 Y100 Z0.2 F2400
+G3 X80 Y100 I-20 J0 E2.12678
+G3 X120 Y100 I20 J0 E2.12679
+G0 X110 F9000
+G3 X90 Y100 I-10 J0 E1.06339 F2400
+G3 X110 Y100 I10 J0 E1.06339
+M106 S255
+G0 X120 Z0.4 F9000
+G3 X80 Y100 I-20 J0 E2.12678 F2400
+G3 X120 Y100 I20 J0 E2.12679
+G0 X110 F9000
+G3 X90 Y100 I-10 J0 E1.06339 F2400
+G3 X110 Y100 I10 J0 E1.06339
+M106 S255
+G4 P500
+";
+    assert_eq!(to_text(&ring(), true, &Tolerance::default()), expected);
+}
+
+#[test]
+fn klipper_waits_without_a_range() {
+    let program = ring();
+    let tolerance = Tolerance::default();
+    let verified = verify(&program, &machine(), &tolerance).unwrap();
+    let written = |dialect: Dialect| {
+        let settings = Settings {
+            dialect,
+            ..settings(false)
+        };
+        write(&verified, &settings, &tolerance).unwrap()
+    };
+    let (marlin, klipper) = (written(Dialect::Marlin), written(Dialect::Klipper));
+    let expected = marlin.replace("M109 R", "M109 S");
+    assert_eq!(klipper, expected.replace("for Marlin", "for Klipper"));
+    assert_ne!(klipper, marlin);
+    let read = |text: &str| parse(text, DIAMETER).unwrap();
+    assert_eq!(read(&klipper), read(&marlin));
+}
+
+#[test]
+fn printhor_gets_splines() {
+    let points = [(50.0, 50.0), (60.0, 65.0), (70.0, 65.0), (80.0, 50.0)];
+    let spline = Bezier::new(points.map(|(x, y)| Point3::new(x, y, 0.2)));
+    let program = Program {
+        steps: vec![hot(), wall(spline.into(), Profile::constant(0.45))],
+    };
+    let tolerance = Tolerance::default();
+    let verified = verify(&program, &machine(), &tolerance).unwrap();
+    let written = |dialect, arcs| {
+        let settings = Settings {
+            dialect,
+            ..settings(arcs)
+        };
+        write(&verified, &settings, &tolerance).unwrap()
+    };
+    let text = written(Dialect::Printhor, true);
+    assert!(text.contains("\nG5 X"), "{text}");
+    assert!(!text.contains("\nG1"));
+    assert!(text.contains(" P") && text.contains(" Q"));
+    let volume = |text: &str| moves(text).iter().map(|m| m.volume).sum::<f64>();
+    let marlin = written(Dialect::Marlin, true);
+    assert!((volume(&text) - volume(&marlin)).abs() < 1e-4);
+    assert!(!marlin.contains("G5"));
+    assert!(!written(Dialect::Printhor, false).contains("G5"));
+}
+
+#[test]
+fn filament_and_origin_are_written() {
+    let line = |a: f64, b: f64| {
+        let point = |x| Point3::new(x, 100.0, 0.2);
+        Line::new(point(a), point(b)).into()
+    };
+    let events = [Event::Home, Event::Retract, Event::Prime];
+    let steps = vec![
+        Step::Event(Event::Home),
+        hot(),
+        wall(line(10.0, 20.0), Profile::constant(0.4)),
+        Step::Event(Event::Retract),
+        Step::Travel(Travel {
+            curve: line(20.0, 30.0),
+            speed: 40.0,
+        }),
+        Step::Event(Event::Prime),
+        wall(line(30.0, 40.0), Profile::constant(0.4)),
+    ];
+    let text = to_text(&Program { steps }, true, &Tolerance::default());
+    let expected = "\
+; Generated by Slicerin for Marlin.
+G21 ; millimetres
+G90 ; absolute coordinates
+M83 ; relative filament
+G28
+M109 R210
+G0 X10 Y100 Z0.2 F2400
+G1 X20 E0.29691
+G1 E-1 F1800
+G0 X30 F2400
+G1 E1 F1800
+G1 X40 E0.29692 F2400
+";
+    assert_eq!(text, expected);
+    let commands = parse(&text, DIAMETER).unwrap();
+    let found = commands.iter().filter_map(|command| match command {
+        Command::Event(event @ (Event::Home | Event::Retract | Event::Prime)) => Some(*event),
+        _ => None,
+    });
+    assert!(found.eq(events));
+}
+
+#[test]
+fn a_program_keeps_its_path_and_volume() {
+    let program = ring();
+    let tolerance = Tolerance::default();
+    let verified = verify(&program, &machine(), &tolerance).unwrap();
+    let expected = verified.statistics().total().volume;
+    for arcs in [false, true] {
+        let moves = moves(&write(&verified, &settings(arcs), &tolerance).unwrap());
+        let volume: f64 = moves.iter().map(|m| m.volume).sum();
+        assert!((volume - expected).abs() < 1e-4, "{volume} {expected}");
+        let motions = program.steps.iter().filter_map(Step::motion);
+        let original: Vec<_> = motions.map(|(curve, _)| curve).collect();
+        let written: Vec<_> = moves.iter().map(|m| &m.curve).collect();
+        assert!(largest_distance(original.iter().copied(), 50, &written) <= tolerance.output);
+        assert!(largest_distance(written.iter().copied(), 3, &original) <= tolerance.output);
+    }
+}
+
+/// Prints the time for a large program: `cargo test --release -p slicerin-gcode --test
+/// round_trip speed -- --ignored --nocapture`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "a measurement, not a check"]
+fn speed() {
+    let point = |i: i32| {
+        let along = f64::from(i % 400);
+        let x = if i / 400 % 2 == 0 {
+            along
+        } else {
+            400.0 - along
+        };
+        Point3::new(x, 50.0 + f64::from(i % 2), 0.2)
+    };
+    let line = |i| Line::new(point(i), point(i + 1)).into();
+    let mut steps = vec![hot()];
+    steps.extend((0..1_000_000).map(|i| wall(line(i), Profile::constant(0.4))));
+    let program = Program { steps };
+    let tolerance = Tolerance::default();
+    let start = std::time::Instant::now();
+    let verified = verify(&program, &machine(), &tolerance).unwrap();
+    let checked = start.elapsed();
+    let text = write(&verified, &settings(true), &tolerance).unwrap();
+    let written = start.elapsed() - checked;
+    eprintln!(
+        "verify {checked:?}, write {written:?}, {} bytes",
+        text.len()
+    );
+}
+
+#[test]
+fn rounding_does_not_add_up() {
+    // Each of the 10000 lines needs 0.00033 mm of filament more than what can be written.
+    let point = |i: i32| Point3::new(100.0 + 0.011 * f64::from(i), 100.0, 0.2);
+    let line = |i| Line::new(point(i), point(i + 1)).into();
+    let mut steps = vec![hot()];
+    steps.extend((0..10_000).map(|i| wall(line(i), Profile::constant(0.4))));
+    let program = Program { steps };
+    let tolerance = Tolerance::default();
+    let verified = verify(&program, &machine(), &tolerance).unwrap();
+    let text = write(&verified, &settings(false), &tolerance).unwrap();
+    let volume: f64 = moves(&text).iter().map(|m| m.volume).sum();
+    assert!((volume - verified.statistics().total().volume).abs() < 1e-4);
+}
+
+#[test]
+fn impossible_settings_are_rejected() {
+    let program = Program::default();
+    let tolerance = Tolerance::default();
+    let verified = verify(&program, &machine(), &tolerance).unwrap();
+    let thin = Settings {
+        filament_diameter: 0.0,
+        ..settings(true)
+    };
+    let error = write(&verified, &thin, &tolerance).unwrap_err();
+    assert_eq!(error, WriteError::FilamentDiameter { diameter: 0.0 });
+    let backwards = Settings {
+        retraction: Retraction {
+            length: -1.0,
+            speed: 30.0,
+        },
+        ..settings(true)
+    };
+    let error = write(&verified, &backwards, &tolerance).unwrap_err();
+    assert!(matches!(error, WriteError::Retraction { .. }));
+    let fine = Tolerance {
+        output: 0.002,
+        ..tolerance
+    };
+    let error = write(&verified, &settings(true), &fine).unwrap_err();
+    assert_eq!(error, WriteError::ToleranceTooFine { output: 0.002 });
+}

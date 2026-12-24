@@ -1,0 +1,51 @@
+[package]
+name = "slicerin-app"
+description = "Graphical host for Slicerin, native and in the browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anthropic.workspace = true
+bytemuck.workspace = true
+eframe.workspace = true
+futures-util.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slicerin-engine.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# TLS in Rust, so that no library of the system is needed.
+anthropic = { workspace = true, features = ["rustls"] }
+rfd.workspace = true
+# The language of the system.
+sys-locale.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Uses `fetch`.
+anthropic = { workspace = true, features = ["reqwest"] }
+js-sys.workspace = true
+tracing-web.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = [
+    "AbortController", "AbortSignal", "Blob", "BlobPropertyBag", "DedicatedWorkerGlobalScope", "Document", "Element", "ErrorEvent",
+    "File", "FileList", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlElement",
+    "HtmlInputElement", "HtmlLinkElement", "Location", "MessageEvent", "Navigator", "Url", "Window", "Worker",
+    "WorkerOptions", "WorkerType",
+] }
+
+[dev-dependencies]
+anthropic = { workspace = true, features = ["test-util"] }
+egui_kittest.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
+[lints]
+workspace = true

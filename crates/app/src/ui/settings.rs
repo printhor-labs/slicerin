@@ -1,0 +1,415 @@
+//! The editor of the settings.
+//!
+//! It is made from the JSON Schema of the operation that changes them, so a new setting
+//! appears here with its description without writing anything else.
+
+use eframe::egui::{self, DragValue, RichText, Ui};
+use serde_json::Value;
+use slicerin_engine::{ChangeSettings, FdmSettings, InvalidSetting, Operation as _, catalogue};
+
+use super::card;
+use crate::language::tr;
+use crate::studio::Studio;
+use crate::theme;
+
+/// All settings, in the order of their types.
+#[derive(Debug, Clone, Default)]
+pub struct Editor {
+    fields: Vec<Field>,
+}
+
+/// One setting.
+#[derive(Debug, Clone, PartialEq)]
+struct Field {
+    /// `machine`, `material` or `process`.
+    section: &'static str,
+    /// Its name in the settings.
+    name: String,
+    label: String,
+    unit: &'static str,
+    description: String,
+    kind: Kind,
+    /// The values of a choice, with their descriptions.
+    options: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Flag,
+    Count,
+    Number,
+    /// A part of something, from 0 to 1, shown in percent.
+    Share,
+    /// One of some names.
+    Choice,
+}
+
+/// The ends of names that tell the unit. The longest come first.
+const UNITS: [(&str, &str); 8] = [
+    ("_mm3_s", "mm³/s"),
+    ("_mm_s2", "mm/s²"),
+    ("_mm_s", "mm/s"),
+    ("_mm", "mm"),
+    ("_c", "°C"),
+    ("_deg", "°"),
+    ("_s", "s"),
+    ("", ""),
+];
+
+/// The parts of the settings and the types that describe them.
+const SECTIONS: [(&str, &str); 3] = [
+    ("machine", "MachineSettings"),
+    ("material", "MaterialSettings"),
+    ("process", "ProcessSettings"),
+];
+
+impl Editor {
+    /// Reads the schema.
+    pub fn new() -> Self {
+        let all = catalogue();
+        let change = all.iter().find(|entry| entry.name == ChangeSettings::NAME);
+        let schema = change.map(|entry| entry.request.as_value());
+        let fields = SECTIONS.iter().flat_map(|&(section, definition)| {
+            let path = format!("/$defs/{definition}/properties");
+            let properties = schema.and_then(|schema| schema.pointer(&path)?.as_object());
+            let properties = properties.into_iter().flatten();
+            properties.map(move |(name, property)| {
+                // The type of a choice is defined apart.
+                let reference = property.get("$ref").and_then(Value::as_str);
+                let path = reference.and_then(|name| name.strip_prefix('#'));
+                let definition = path.and_then(|path| schema?.pointer(path));
+                Field::new(section, name, property, definition)
+            })
+        });
+        Self {
+            fields: fields.collect(),
+        }
+    }
+
+    /// Shows one part of the settings. Returns whether the user finished a change.
+    pub fn show(&self, ui: &mut Ui, section: &str, studio: &mut Studio) -> bool {
+        let fields = self.fields.iter().filter(|field| field.section == section);
+        let (motion, shape): (Vec<_>, Vec<_>) = fields.partition(|field| field.is_motion());
+        let title = match section {
+            "machine" => "Printer",
+            "material" => "Filament",
+            _ => "Layers and lines",
+        };
+        let mut is_done = false;
+        for (title, fields) in [(title, shape), ("Speeds and accelerations", motion)] {
+            if fields.is_empty() {
+                continue;
+            }
+            card(ui, title, |ui| {
+                for field in fields {
+                    let problem = studio.problems().iter().find(|problem| {
+                        let name = problem.name.split_once('.');
+                        name == Some((section, field.name.as_str()))
+                    });
+                    let problem = problem.copied();
+                    is_done |= field.show(ui, &mut studio.draft, problem);
+                }
+            });
+        }
+        is_done
+    }
+}
+
+impl Field {
+    fn new(
+        section: &'static str,
+        name: &str,
+        property: &Value,
+        definition: Option<&Value>,
+    ) -> Self {
+        let options = definition.and_then(|definition| definition.get("oneOf")?.as_array());
+        let options = options.into_iter().flatten().filter_map(|option| {
+            let text = |key: &str| option.get(key).and_then(Value::as_str).map(str::to_owned);
+            Some((
+                text("const")?,
+                one_line(&text("description").unwrap_or_default()),
+            ))
+        });
+        let options: Vec<_> = options.collect();
+        let has_type = |expected: &str| property.get("type").is_some_and(|t| t == expected);
+        let units = UNITS.iter().find(|(suffix, _)| name.ends_with(suffix));
+        let (suffix, unit) = units.copied().unwrap_or(("", ""));
+        let kind = if !options.is_empty() {
+            Kind::Choice
+        } else if has_type("boolean") {
+            Kind::Flag
+        } else if has_type("integer") {
+            Kind::Count
+        } else if unit.is_empty() {
+            Kind::Share
+        } else {
+            Kind::Number
+        };
+        let words = name.strip_suffix(suffix).unwrap_or(name).replace('_', " ");
+        let words = words.replace(" xy", " X, Y").replace(" z", " Z");
+        let description = property.get("description").and_then(Value::as_str);
+        Self {
+            section,
+            name: name.to_owned(),
+            label: capitalized(&words),
+            unit: if kind == Kind::Share { "%" } else { unit },
+            description: one_line(description.unwrap_or_default()),
+            kind,
+            options,
+        }
+    }
+
+    fn is_motion(&self) -> bool {
+        ["mm/s", "mm/s²"].contains(&self.unit) && self.section != "material"
+    }
+
+    /// Factor from the value in the settings to the visible one.
+    fn factor(&self) -> f64 {
+        if self.kind == Kind::Share { 100.0 } else { 1.0 }
+    }
+
+    /// Returns whether the user finished a change.
+    fn show(&self, ui: &mut Ui, draft: &mut FdmSettings, problem: Option<InvalidSetting>) -> bool {
+        let path = format!("/{}/{}", self.section, self.name);
+        let read = |settings: &FdmSettings| {
+            let value = serde_json::to_value(settings).ok()?;
+            value.pointer(&path).cloned()
+        };
+        let (Some(before), Some(usual)) = (read(draft), read(&FdmSettings::default())) else {
+            return false;
+        };
+        let description = tr(&self.description);
+        let mut after = before.clone();
+        let mut is_done = false;
+        ui.horizontal(|ui| {
+            let color = if problem.is_some() {
+                theme::ERROR
+            } else {
+                theme::MUTED
+            };
+            // Long names take two lines, so that they leave room for the rest.
+            let size = egui::vec2((ui.available_width() - 182.0).max(90.0), 30.0);
+            let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+            let label = ui.allocate_ui_with_layout(size, layout, |ui| {
+                ui.set_min_width(size.x);
+                let name = RichText::new(tr(&self.label)).color(color);
+                ui.add(egui::Label::new(name).wrap().sense(egui::Sense::click()))
+            });
+            let label = label.inner.on_hover_text(&description);
+            // A touch screen has no pointer that rests on something.
+            let label = label.on_hover_cursor(egui::CursorIcon::Help);
+            egui::Popup::from_toggle_button_response(&label)
+                .width(300.0)
+                .show(|ui| ui.add(egui::Label::new(&description).wrap()));
+            let layout = egui::Layout::right_to_left(egui::Align::Center);
+            ui.with_layout(layout, |ui| {
+                // The place of the button is always kept, so that nothing jumps.
+                let is_usual = before == usual;
+                let reset = ui.add_visible(!is_usual, egui::Button::new(tr("Reset")).small());
+                if reset
+                    .on_hover_text(tr(&format!("Back to {}", self.write(&usual))))
+                    .accessible_name(format!("{}: {}", tr("Reset"), tr(&self.label)))
+                    .clicked()
+                {
+                    after = usual.clone();
+                    is_done = true;
+                }
+                let edited = self.edit(ui, &mut after, problem.is_some());
+                let edited = edited.labelled_by(label.id).on_hover_text(&description);
+                // While the pointer drags the value, the change has not ended.
+                is_done |= edited.changed() && !edited.dragged() || edited.drag_stopped();
+            });
+        });
+        if let Some(InvalidSetting { min, max, .. }) = problem {
+            let (min, max) = (min * self.factor(), max * self.factor());
+            let text = format!("It must be from {min} to {max} {}", self.unit);
+            ui.label(
+                RichText::new(tr(text.trim_end()))
+                    .small()
+                    .color(theme::ERROR),
+            );
+        }
+        if after != before
+            && let Ok(mut settings) = serde_json::to_value(*draft)
+            && let Some(place) = settings.pointer_mut(&path)
+        {
+            *place = after;
+            if let Ok(settings) = serde_json::from_value(settings) {
+                *draft = settings;
+            }
+        }
+        is_done
+    }
+
+    fn edit(&self, ui: &mut Ui, value: &mut Value, is_wrong: bool) -> egui::Response {
+        if self.kind == Kind::Choice {
+            return self.choose(ui, value);
+        }
+        if self.kind == Kind::Flag {
+            let mut flag = value.as_bool().unwrap_or_default();
+            let response = ui.checkbox(&mut flag, "");
+            *value = flag.into();
+            return response;
+        }
+        if is_wrong {
+            ui.visuals_mut().widgets.inactive.bg_stroke.color = theme::ERROR;
+        }
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = theme::INPUT;
+        let factor = self.factor();
+        let number = value.as_f64().unwrap_or_default();
+        let mut visible = tidy(number * factor);
+        let decimals = if self.kind == Kind::Count { 0 } else { 4 };
+        let speed = (visible.abs() / 200.0).max(if decimals == 0 { 0.05 } else { 0.005 });
+        let widget = DragValue::new(&mut visible)
+            .speed(speed)
+            .max_decimals(decimals)
+            .custom_formatter(|value, _| tidy(value).to_string())
+            .update_while_editing(false)
+            .suffix(if self.unit.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", self.unit)
+            });
+        let response = ui.add_sized([104.0, 30.0], widget);
+        if response.changed() {
+            *value = if self.kind == Kind::Count {
+                (visible.clamp(0.0, f64::from(u32::MAX)).round() as u32).into()
+            } else {
+                tidy(visible / factor).into()
+            };
+        }
+        response
+    }
+
+    fn choose(&self, ui: &mut Ui, value: &mut Value) -> egui::Response {
+        let current = value.as_str().unwrap_or_default().to_owned();
+        let mut chosen = None;
+        let choice = egui::ComboBox::from_id_salt(&self.name)
+            .width(104.0)
+            .selected_text(tr(&capitalized(&current)));
+        let shown = choice.show_ui(ui, |ui| {
+            for (name, description) in &self.options {
+                let option = ui.selectable_label(*name == current, tr(&capitalized(name)));
+                if option.on_hover_text(tr(description)).clicked() {
+                    chosen = Some(name.clone()).filter(|name| *name != current);
+                    // Only the pointer closes it by itself.
+                    ui.close();
+                }
+            }
+        });
+        let mut response = shown.response;
+        if let Some(name) = chosen {
+            *value = name.into();
+            response.mark_changed();
+        }
+        response
+    }
+
+    fn write(&self, value: &Value) -> String {
+        if let Some(name) = value.as_str() {
+            return capitalized(name);
+        }
+        match value.as_f64() {
+            Some(number) => format!("{} {}", tidy(number * self.factor()), self.unit),
+            None if value == &Value::Bool(true) => "on".to_owned(),
+            None => "off".to_owned(),
+        }
+    }
+}
+
+/// A comment of the code without its line breaks.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A name for the user: `the_name` becomes `The name`.
+fn capitalized(name: &str) -> String {
+    let words = name.replace('_', " ");
+    let mut letters = words.chars();
+    let first = letters.next().map(|letter| letter.to_ascii_uppercase());
+    first.into_iter().chain(letters).collect()
+}
+
+/// Everything that the editor shows, before it is translated.
+#[cfg(test)]
+pub(crate) fn texts() -> Vec<String> {
+    let mut texts = Vec::new();
+    for field in Editor::new().fields {
+        texts.extend([field.label, field.description]);
+        for (name, description) in field.options {
+            texts.extend([capitalized(&name), description]);
+        }
+    }
+    texts
+}
+
+/// Without the last digits, which come from rounding: 7 % is 0.07, and not 0.07000000000000001.
+pub(super) fn tidy(value: f64) -> f64 {
+    let rounded = (value * 1e9).round() / 1e9;
+    if rounded.is_finite() { rounded } else { value }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    use super::*;
+
+    #[test]
+    fn every_setting_has_a_field() {
+        let editor = Editor::new();
+        let settings = serde_json::to_value(FdmSettings::default()).unwrap();
+        let sections = settings.as_object().unwrap();
+        for (section, values) in sections {
+            for (name, value) in values.as_object().unwrap() {
+                let mut fields = editor.fields.iter();
+                let field = fields.find(|field| field.section == section && field.name == *name);
+                let field = field.unwrap_or_else(|| panic!("{section}.{name} is missing"));
+                assert!(!field.description.is_empty(), "{name}");
+                assert_eq!(field.kind == Kind::Flag, value.is_boolean(), "{name}");
+                assert_eq!(field.kind == Kind::Count, value.is_u64(), "{name}");
+                assert_eq!(field.kind == Kind::Choice, value.is_string(), "{name}");
+                if let Some(value) = value.as_str() {
+                    assert!(
+                        field
+                            .options
+                            .iter()
+                            .any(|(name, help)| name == value && !help.is_empty())
+                    );
+                }
+            }
+        }
+        let count: usize = sections
+            .values()
+            .map(|s| s.as_object().unwrap().len())
+            .sum();
+        assert_eq!(editor.fields.len(), count);
+        // As in the type, and not in alphabetical order.
+        assert_eq!(editor.fields[0].name, "bed_width_mm");
+    }
+
+    #[test]
+    fn names_become_labels_with_units() {
+        let editor = Editor::new();
+        let find = |name| {
+            editor
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap()
+        };
+        for (name, label, unit) in [
+            ("max_speed_xy_mm_s", "Max speed X, Y", "mm/s"),
+            ("max_acceleration_z_mm_s2", "Max acceleration Z", "mm/s²"),
+            ("nozzle_temperature_c", "Nozzle temperature", "°C"),
+            ("infill_density", "Infill density", "%"),
+            ("walls", "Walls", ""),
+            ("min_layer_time_s", "Min layer time", "s"),
+            ("support_angle_deg", "Support angle", "°"),
+            ("infill_pattern", "Infill pattern", ""),
+        ] {
+            assert_eq!((find(name).label.as_str(), find(name).unit), (label, unit));
+        }
+    }
+}

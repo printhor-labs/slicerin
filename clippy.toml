@@ -1,0 +1,19 @@
+allow-unwrap-in-tests = true
+
+# These may give different results natively and in wasm. Output must not.
+disallowed-methods = [
+    { path = "f64::sin", replacement = "libm::sin" },
+    { path = "f64::cos", replacement = "libm::cos" },
+    { path = "f64::sin_cos", replacement = "libm::sincos" },
+    { path = "f64::tan", replacement = "libm::tan" },
+    { path = "f64::asin", replacement = "libm::asin" },
+    { path = "f64::acos", replacement = "libm::acos" },
+    { path = "f64::atan", replacement = "libm::atan" },
+    { path = "f64::atan2", replacement = "libm::atan2" },
+    { path = "f64::hypot", replacement = "libm::hypot" },
+    { path = "f64::cbrt", replacement = "libm::cbrt" },
+    { path = "f64::exp", replacement = "libm::exp" },
+    { path = "f64::ln", replacement = "libm::log" },
+    { path = "f64::powf", replacement = "libm::pow" },
+    { path = "f64::powi", reason = "its precision is unspecified; multiply instead" },
+]

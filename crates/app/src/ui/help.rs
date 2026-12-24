@@ -1,0 +1,152 @@
+//! Cards with an icon that opens longer instructions.
+
+use eframe::egui::{self, Popup, PopupCloseBehavior, Response, RichText, Sense, Ui, vec2};
+
+use crate::language::tr;
+use crate::theme;
+
+/// The instructions of a card, by its title.
+const HELP: [(&str, &str); 11] = [
+    (
+        "Choose a model",
+        "1. Choose one or more 3MF, STL or PLY files, or drop them on the window. STL files have no \
+         units, so they are read as millimetres.\n\
+         2. Several files, or a 3MF file with several parts, are placed next to each other.\n\
+         3. The points of a 3D scanner (PLY or XYZ) become a closed part. Open the scans from \
+         several sides together, in the order in which they were taken and with at most 45° between \
+         neighbours, and they are joined.\n\
+         4. A job file (JSON) repeats an earlier print. Open it together with its models.\n\
+         Nothing is sent to a server: the files stay on your computer.",
+    ),
+    (
+        "Copy an object from photos",
+        "1. Save the sheet and print it on white, matt A4 paper in actual size (100 %). Check that \
+         its line is 100 mm long.\n\
+         2. Lay it flat, put the object in the middle and do not move either of them any more.\n\
+         3. Take 20 to 40 sharp JPEG photos around it: one ring from about 30° above the table and \
+         one from about 60°, with 10° to 20° between neighbours. Do not zoom. The object should fill \
+         a third to half of each photo, with many marks around it.\n\
+         4. Add the photos here and make the part. This takes from some seconds to minutes.\n\
+         Even light without flash is best. The surface needs a texture: on a plain one, make spots \
+         with a pen, tape or chalk. Shiny and transparent objects need a matt powder.",
+    ),
+    (
+        "Make a part",
+        "1. Press a shape to put it on the bed.\n\
+         2. Change its dimensions in the card that appears.\n\
+         For anything else, such as holes, threads, text or round edges, open the chat and tell \
+         Claude what you need. Every change can be undone.",
+    ),
+    (
+        "Photos of an object",
+        "Photos are kept here until you make the part. With fewer than 20 there are usually gaps. \
+         If the result is not good, the photos stay here, so you can add others from the sides that \
+         are missing and try again.",
+    ),
+    (
+        "Position and size",
+        "X and Y are the distance from the middle of the bed to the middle of the part. Drag a \
+         number, or click on it to write another one.\n\
+         The scale changes all sides alike: 200 % is twice as large in each direction.",
+    ),
+    (
+        "Orientation",
+        "The side that lies on the bed decides the strength, the time and the supports.\n\
+         X, Y and Z turn the part about that axis by the angle that you write.\n\
+         “Lay on a face” waits for a click on the part, and puts that face on the bed. Choose a large \
+         and flat one.",
+    ),
+    (
+        "Dimensions",
+        "These are the measures with which the part was made, in millimetres. Change one, and the \
+         part is made again with all its holes and details in place. Those with “=” are calculated \
+         from others.",
+    ),
+    (
+        "G-code",
+        "1. Slice the parts. This calculates the path of the nozzle.\n\
+         2. Look at the layers below the scene, and read the warnings if there are any.\n\
+         3. Download the G-code and take it to the printer.\n\
+         “Save job” keeps the parts, their places and the settings in a file, to repeat the print \
+         another day.",
+    ),
+    (
+        "Printer",
+        "Write what the manual of your printer says. The size of the bed and the firmware matter \
+         most: with wrong values the nozzle could hit something.\n\
+         Click on the name of a setting to read what it does.",
+    ),
+    (
+        "Filament",
+        "The temperatures are on the label of the spool. If the lines do not stick to each other, \
+         use a higher one; if there are threads between parts, a lower one.\n\
+         Click on the name of a setting to read what it does.",
+    ),
+    (
+        "Layers and lines",
+        "Thin layers look better and take longer. More walls make a part stronger than more infill.\n\
+         Turn the supports on if something hangs in the air.\n\
+         Click on the name of a setting to read what it does.",
+    ),
+];
+
+/// Something to read, with a title of the program, and an icon with instructions if there are any.
+pub fn card<R>(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let help = HELP.iter().find(|(card, _)| *card == title);
+    let name = tr(title);
+    theme::card_with(
+        ui,
+        &name,
+        |ui| {
+            if let Some((_, text)) = help {
+                show(ui, &name, &tr(text));
+            }
+        },
+        content,
+    )
+}
+
+/// The icon, and the instructions while it is open.
+fn show(ui: &mut Ui, title: &str, text: &str) {
+    let icon = icon(ui).on_hover_text(tr("Instructions"));
+    icon.widget_info(|| {
+        let name = format!("{}: {title}", tr("Instructions"));
+        egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+    });
+    Popup::from_toggle_button_response(&icon)
+        .close_behavior(PopupCloseBehavior::CloseOnClick)
+        .width(340.0)
+        .show(|ui| {
+            ui.set_max_width(340.0);
+            for paragraph in text.lines() {
+                ui.add(egui::Label::new(paragraph).wrap());
+            }
+        });
+}
+
+/// An “i” in a circle.
+fn icon(ui: &mut Ui) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+    let is_active = response.hovered() || response.has_focus();
+    let color = if is_active {
+        theme::ACCENT_STRONG
+    } else {
+        theme::MUTED
+    };
+    let painter = ui.painter();
+    painter.circle_stroke(rect.center(), 9.0, egui::Stroke::new(1.5, color));
+    let font = egui::FontId::proportional(13.0);
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "i", font, color);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Less important text.
+pub fn muted(ui: &mut Ui, text: &str) {
+    let text = RichText::new(tr(text)).color(theme::MUTED);
+    ui.add(egui::Label::new(text).wrap());
+}
+
+#[cfg(test)]
+pub(crate) fn texts() -> impl Iterator<Item = &'static str> {
+    HELP.into_iter().flat_map(|(title, text)| [title, text])
+}

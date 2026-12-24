@@ -1,0 +1,444 @@
+//! Solids and models.
+
+use thiserror::Error;
+
+use crate::geometry::Path2;
+use crate::primitives::{Affine3, Bounds3, InvalidTolerance, Point3, Tolerance};
+use crate::spatial::weld;
+use crate::topology::{DefectKind, TriangleEdges, ends};
+
+/// What an object is made of. Import, creation and reconstruction all produce one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Model {
+    /// A body in space.
+    Solid(Solid),
+    /// Curves in the plane.
+    Drawing(Vec<Path2>),
+}
+
+impl From<Solid> for Model {
+    fn from(solid: Solid) -> Self {
+        Self::Solid(solid)
+    }
+}
+
+/// A body in space, given by its surface. It may have several parts and cavities.
+///
+/// The surface is a [`Mesh`] whose triangles run counter-clockwise when seen from
+/// outside. It may have [defects](Self::defects) if the source had them.
+///
+/// ```
+/// use slicerin_kernel::{Point3, Solid, Tolerance};
+///
+/// let [o, x, y, z] = [[0.0; 3], [6.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 6.0]]
+///     .map(|[x, y, z]| Point3::new(x, y, z));
+/// let triangles = [[o, y, x], [o, x, z], [x, y, z], [y, o, z]];
+/// let solid = Solid::from_triangles(&triangles, &Tolerance::default()).unwrap().solid;
+/// assert!(solid.is_closed());
+/// assert_eq!(solid.volume(), 36.0);
+/// ```
+///
+/// # References
+///
+/// - [Boundary representation](https://en.wikipedia.org/wiki/Boundary_representation)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Solid {
+    mesh: Mesh,
+}
+
+/// Triangles that share their vertices.
+///
+/// # References
+///
+/// - [Triangle mesh](https://en.wikipedia.org/wiki/Triangle_mesh)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mesh {
+    vertices: Vec<Point3>,
+    triangles: Vec<[u32; 3]>,
+    edges: TriangleEdges,
+}
+
+/// A solid made from separate triangles, with what had to be changed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assembled {
+    /// The solid.
+    pub solid: Solid,
+    /// The changes.
+    pub repairs: Repairs,
+}
+
+/// Changes made to separate triangles to turn them into a solid.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Repairs {
+    /// How many vertices at the border of a gap were moved to close it.
+    pub moved_vertices: usize,
+    /// How many triangles without area were left out, because their corners became
+    /// the same point.
+    pub dropped_triangles: usize,
+    /// Whether all triangles were turned, because the surface was inside out.
+    pub turned: bool,
+    /// The largest distance that a vertex was moved, in mm.
+    pub error: f64,
+}
+
+/// A place where the surface of a solid is not as it should be.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Defect {
+    /// What is wrong.
+    pub kind: DefectKind,
+    /// The vertex, or the middle of the edge.
+    pub position: Point3,
+}
+
+/// Why triangles cannot become a solid.
+#[derive(Debug, Clone, Copy, PartialEq, Error)]
+pub enum SolidError {
+    /// The tolerance is not valid.
+    #[error(transparent)]
+    Tolerance(#[from] InvalidTolerance),
+    /// There is no triangle with area.
+    #[error("there are no triangles with area")]
+    Empty,
+    /// The surface has gaps, so it does not tell what is inside.
+    #[error("the surface is not closed")]
+    Open,
+    /// No edge was chosen, or there is none that is sharp.
+    #[error("there is no sharp edge there")]
+    NoEdges,
+    /// The faces next to an edge are too small for the radius, or the faces curve too much.
+    #[error("the size is too large for the faces at the edge near ({:.2}, {:.2}, {:.2})", at.x, at.y, at.z)]
+    RadiusTooLarge {
+        /// A point of the edge.
+        at: Point3,
+    },
+    /// The edges at a corner need a common shape that is not known.
+    #[error("the edges that meet near ({:.2}, {:.2}, {:.2}) cannot be finished together: choose fewer of them", at.x, at.y, at.z)]
+    Corner {
+        /// The corner.
+        at: Point3,
+    },
+    /// A path bends more tightly than the area that moves along it allows.
+    #[error("the path bends too tightly near ({:.2}, {:.2}, {:.2}) for the size of the outline", at.x, at.y, at.z)]
+    TightBend {
+        /// Where.
+        at: Point3,
+    },
+    /// The surface around a detail is not flat enough to close it.
+    #[error(
+        "the surface around the detail is not flat, or there is no detail that is entirely inside"
+    )]
+    Detail,
+    /// The lattice cannot be made.
+    #[error(
+        "a lattice needs a density between 0 and 1, and a cell and an accuracy larger than the grid"
+    )]
+    Lattice,
+    /// The result would need too much memory.
+    #[error("this needs too many triangles: use a larger cell or a coarser accuracy")]
+    TooFine,
+    /// Vertices are numbered with 32 bits.
+    #[error(
+        "{count} triangles are too many: the maximum is {}",
+        Solid::MAX_TRIANGLES
+    )]
+    TooManyTriangles {
+        /// Number of triangles.
+        count: usize,
+    },
+    /// A coordinate is infinite or NaN.
+    #[error("triangle {index} has a coordinate that is not a finite number")]
+    NotFinite {
+        /// Position of the triangle in the list, starting with zero.
+        index: usize,
+    },
+    /// The coordinates are too large to tell points apart that are a grid step away.
+    #[error("coordinates up to {size} mm are too large for a grid of {grid} mm")]
+    TooLarge {
+        /// The largest absolute coordinate, in mm.
+        size: f64,
+        /// The grid step, in mm.
+        grid: f64,
+    },
+}
+
+impl Solid {
+    /// The largest number of triangles.
+    pub const MAX_TRIANGLES: usize = (u32::MAX / 3) as usize - 1;
+
+    /// Creates a solid from triangles that do not know their neighbours, as in STL
+    /// files. Their corners run counter-clockwise when seen from outside.
+    ///
+    /// Corners at most `grid` apart become one vertex. If gaps remain, the vertices at
+    /// their borders are joined with others at most `fit` away, unless this does not
+    /// close anything. If the volume is negative, the surface is turned. Defects that
+    /// remain are not an error; see [`defects`](Self::defects).
+    ///
+    /// # References
+    ///
+    /// - G. Barequet and M. Sharir (1995), *Filling gaps in the boundary of a
+    ///   polyhedron*,
+    ///   [doi:10.1016/0167-8396(94)00011-G](https://doi.org/10.1016/0167-8396(94)00011-G)
+    /// - A. Guéziec et al. (2001), *Cutting and stitching: converting sets of polygons
+    ///   to manifold surfaces*,
+    ///   [doi:10.1109/2945.928166](https://doi.org/10.1109/2945.928166)
+    pub fn from_triangles(
+        triangles: &[[Point3; 3]],
+        tolerance: &Tolerance,
+    ) -> Result<Assembled, SolidError> {
+        tolerance.validate()?;
+        check_coordinates(triangles, tolerance.grid)?;
+
+        let corners = triangles.as_flattened();
+        let joined = weld(corners, tolerance.grid);
+        let mut error = largest_move(corners, &joined);
+        let numbered: Vec<[u32; 3]> = joined.as_chunks().0.to_vec();
+        let mut mesh = Mesh::new(corners, &numbered);
+
+        let mut moved_vertices = 0;
+        if let Some((closed, moved, distance)) = mesh.with_closed_gaps(tolerance.fit) {
+            mesh = closed;
+            moved_vertices = moved;
+            error += distance;
+        }
+        if mesh.triangles.is_empty() {
+            return Err(SolidError::Empty);
+        }
+        let turned = mesh.volume() < 0.0;
+        if turned {
+            mesh.turn();
+        }
+        let repairs = Repairs {
+            moved_vertices,
+            dropped_triangles: triangles.len() - mesh.triangles.len(),
+            turned,
+            error,
+        };
+        let solid = Self { mesh };
+        Ok(Assembled { solid, repairs })
+    }
+
+    /// The solid after a transform, which may also mirror it.
+    ///
+    /// The vertices are rounded again, so those that end up at most `grid` apart become
+    /// one, as in [`from_triangles`](Self::from_triangles).
+    ///
+    /// # References
+    ///
+    /// - [Affine transformation](https://en.wikipedia.org/wiki/Affine_transformation)
+    pub fn transformed(
+        &self,
+        transform: Affine3,
+        tolerance: &Tolerance,
+    ) -> Result<Self, SolidError> {
+        let is_mirrored = transform.determinant() < 0.0;
+        let moved = self.mesh.corners().map(|corners| {
+            let [a, b, c] = corners.map(|corner| transform * corner);
+            if is_mirrored { [a, c, b] } else { [a, b, c] }
+        });
+        let triangles: Vec<_> = moved.collect();
+        Ok(Self::from_triangles(&triangles, tolerance)?.solid)
+    }
+
+    /// The surface.
+    pub fn mesh(&self) -> &Mesh {
+        &self.mesh
+    }
+
+    /// The smallest box around the solid.
+    pub fn bounds(&self) -> Bounds3 {
+        self.mesh.bounds()
+    }
+
+    /// Volume in mm³. It has no meaning if the solid is not closed. Where parts
+    /// overlap, their common volume counts several times.
+    ///
+    /// It is the sum of the signed volumes of the tetrahedra between each triangle and
+    /// a common point: `a · (b × c) / 6`.
+    ///
+    /// # References
+    ///
+    /// - [Divergence theorem](https://en.wikipedia.org/wiki/Divergence_theorem)
+    /// - C. Zhang and T. Chen (2001), *Efficient feature extraction for 2D/3D objects in
+    ///   mesh representation*,
+    ///   [doi:10.1109/ICIP.2001.958278](https://doi.org/10.1109/ICIP.2001.958278)
+    pub fn volume(&self) -> f64 {
+        self.mesh.volume()
+    }
+
+    /// Area of the surface in mm².
+    pub fn surface_area(&self) -> f64 {
+        let areas = self.mesh.corners().map(|[a, b, c]| (b - a).cross(c - a));
+        areas.map(|double| double.norm() / 2.0).sum()
+    }
+
+    /// Number of closed surfaces that are not connected. A cavity is one of them.
+    pub fn shells(&self) -> usize {
+        self.mesh.edges.components()
+    }
+
+    /// Whether the surface separates the inside from the outside: every triangle has a
+    /// neighbour with the same orientation at each edge.
+    ///
+    /// Whether the surface crosses itself is not checked. Sections resolve it.
+    pub fn is_closed(&self) -> bool {
+        self.mesh.edges.unpaired().next().is_none()
+    }
+
+    /// The places where the surface is not a closed manifold. Usually empty.
+    ///
+    /// # References
+    ///
+    /// - [Manifold](https://en.wikipedia.org/wiki/Manifold)
+    pub fn defects(&self) -> Vec<Defect> {
+        let Mesh {
+            vertices,
+            triangles,
+            edges,
+        } = &self.mesh;
+        let at_edges = edges.edge_defects().iter().map(|&(kind, half_edge)| {
+            let [a, b] = ends(triangles, half_edge).map(|vertex| vertices[vertex as usize]);
+            Defect {
+                kind,
+                position: a.midpoint(b),
+            }
+        });
+        let pinched = edges.pinched_vertices(triangles, vertices.len());
+        let at_vertices = pinched.into_iter().map(|vertex| Defect {
+            kind: DefectKind::PinchedVertex,
+            position: vertices[vertex as usize],
+        });
+        at_edges.chain(at_vertices).collect()
+    }
+}
+
+impl Mesh {
+    /// Keeps the vertices that are used, and the triangles with three different ones.
+    fn new(points: &[Point3], triangles: &[[u32; 3]]) -> Self {
+        const UNUSED: u32 = u32::MAX;
+        let mut numbers = vec![UNUSED; points.len()];
+        let mut vertices = Vec::new();
+        let is_flat = |[a, b, c]: &[u32; 3]| a == b || b == c || c == a;
+        let kept = triangles.iter().filter(|triangle| !is_flat(triangle));
+        let triangles: Vec<[u32; 3]> = kept
+            .map(|triangle| {
+                triangle.map(|point| {
+                    let number = &mut numbers[point as usize];
+                    if *number == UNUSED {
+                        *number = vertices.len() as u32;
+                        vertices.push(points[point as usize]);
+                    }
+                    *number
+                })
+            })
+            .collect();
+        Self {
+            edges: TriangleEdges::new(&triangles),
+            vertices,
+            triangles,
+        }
+    }
+
+    /// The mesh after joining border vertices at most `distance` apart, how many moved
+    /// and how far, or `None` if there are no gaps or none of them gets smaller.
+    fn with_closed_gaps(&self, distance: f64) -> Option<(Self, usize, f64)> {
+        let unpaired = self.edges.unpaired();
+        let mut border: Vec<u32> = unpaired.flat_map(|h| ends(&self.triangles, h)).collect();
+        border.sort_unstable();
+        border.dedup();
+        let points: Vec<Point3> = border.iter().map(|&v| self.vertices[v as usize]).collect();
+        let joined = weld(&points, distance);
+        let mut numbers: Vec<u32> = (0..self.vertices.len() as u32).collect();
+        let mut moved = 0;
+        for (index, &replacement) in joined.iter().enumerate() {
+            if replacement as usize != index {
+                numbers[border[index] as usize] = border[replacement as usize];
+                moved += 1;
+            }
+        }
+        if moved == 0 {
+            return None;
+        }
+        let triangles: Vec<[u32; 3]> = self
+            .triangles
+            .iter()
+            .map(|triangle| triangle.map(|vertex| numbers[vertex as usize]))
+            .collect();
+        let closed = Self::new(&self.vertices, &triangles);
+        let is_better = closed.edges.unpaired().count() < self.edges.unpaired().count();
+        is_better.then(|| (closed, moved, largest_move(&points, &joined)))
+    }
+
+    /// The vertices.
+    pub fn vertices(&self) -> &[Point3] {
+        &self.vertices
+    }
+
+    /// The triangles, as positions in [`vertices`](Self::vertices).
+    pub fn triangles(&self) -> &[[u32; 3]] {
+        &self.triangles
+    }
+
+    pub(crate) fn edges(&self) -> &TriangleEdges {
+        &self.edges
+    }
+
+    /// The corners of each triangle.
+    pub fn corners(&self) -> impl Iterator<Item = [Point3; 3]> {
+        let point = |vertex: u32| self.vertices[vertex as usize];
+        self.triangles
+            .iter()
+            .map(move |triangle| triangle.map(point))
+    }
+
+    fn bounds(&self) -> Bounds3 {
+        let bounds = Bounds3::from_points(self.vertices.iter().copied());
+        bounds.expect("a solid has triangles")
+    }
+
+    fn volume(&self) -> f64 {
+        // Near the surface, the tetrahedra and their rounding errors are small.
+        let center = self.bounds().center();
+        let products = self.corners().map(|corners| {
+            let [a, b, c] = corners.map(|corner| corner - center);
+            a.dot(b.cross(c))
+        });
+        products.sum::<f64>() / 6.0
+    }
+
+    fn turn(&mut self) {
+        for triangle in &mut self.triangles {
+            triangle.swap(1, 2);
+        }
+        self.edges = TriangleEdges::new(&self.triangles);
+    }
+}
+
+fn check_coordinates(triangles: &[[Point3; 3]], grid: f64) -> Result<(), SolidError> {
+    if triangles.len() > Solid::MAX_TRIANGLES {
+        let count = triangles.len();
+        return Err(SolidError::TooManyTriangles { count });
+    }
+    let mut size = 0.0_f64;
+    for (index, corners) in triangles.iter().enumerate() {
+        for coordinate in corners.iter().flat_map(|point| [point.x, point.y, point.z]) {
+            if !coordinate.is_finite() {
+                return Err(SolidError::NotFinite { index });
+            }
+            size = size.max(coordinate.abs());
+        }
+    }
+    // The same limit as the grid of the booleans: whole steps must be exact.
+    if size / grid < (1_u64 << 51) as f64 {
+        Ok(())
+    } else {
+        Err(SolidError::TooLarge { size, grid })
+    }
+}
+
+/// The largest distance between a point and the one that replaces it.
+fn largest_move(points: &[Point3], replacements: &[u32]) -> f64 {
+    let pairs = points.iter().zip(replacements);
+    pairs
+        .map(|(point, &other)| point.distance(points[other as usize]))
+        .fold(0.0, f64::max)
+}

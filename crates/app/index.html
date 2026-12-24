@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Slicerin</title>
+    <meta name="description" content="Turns 3D models into G-code for printers, entirely in the browser." />
+    <meta name="theme-color" content="#0e131c" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="icons/slicerin-icon.svg" />
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
+    <!-- No integrity: the names of the files already have a hash, and Chrome warns about it. -->
+    <link data-trunk rel="rust" data-bin="slicerin-app" data-integrity="none" />
+    <link data-trunk rel="copy-dir" href="assets/icons" />
+    <link data-trunk rel="copy-file" href="web/manifest.webmanifest" />
+    <link data-trunk rel="copy-file" href="web/worker.js" />
+    <link data-trunk rel="copy-file" href="web/sw.js" />
+    <link data-trunk rel="copy-file" href="web/update.js" />
+    <link data-trunk rel="copy-file" href="web/text-view.js" />
+    <link data-trunk rel="copy-file" href="web/install.js" />
+    <style>
+      html { height: 100%; background: #0b0f16; color: #e6ebf3; }
+      body { margin: 0; min-height: 100%; font: 100%/1.5 system-ui, sans-serif; }
+      #drawn { position: fixed; inset: 0; }
+      #app { position: absolute; display: block; width: 100%; height: 100%; }
+      #start { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 1rem; }
+      #error { position: fixed; inset: 0 0 auto; z-index: 3; padding: 1rem; color: #fff; background: #910f0f; }
+      #error:empty { display: none; }
+      /* Only for screen readers. */
+      #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+      /* Visible when the keyboard gets there. */
+      #to-text { position: fixed; z-index: 2; inset: .5rem auto auto .5rem; padding: .6rem 1rem; background: #0b0f16; color: #ffc66b; }
+      #to-text:not(:focus) { clip-path: inset(50%); }
+      [hidden] { display: none !important; }
+      :focus-visible { outline: 3px solid #ffc66b; outline-offset: 2px; }
+
+      html[data-view="text"] #drawn, html[data-view="text"] #start { visibility: hidden; }
+      #text { --ink: #e6ebf3; --paper: #0b0f16; --link: #ffc66b; --line: #8a97ad; position: relative; z-index: 1; box-sizing: border-box;
+        min-height: 100vh; padding: 1rem; color: var(--ink); background: var(--paper); }
+      #text.own-colours { --link: var(--ink); --line: var(--ink); }
+      #text.own-colours :focus-visible { outline-color: var(--ink); }
+      #text > * { max-width: 70rem; margin-inline: auto; }
+      #text h1, #text h2, #text h3 { line-height: 1.5; margin: 1.5em 0 .75em; }
+      #text h1 { margin-top: 0; font-size: 1.75rem; } #text h2 { font-size: 1.4rem; } #text h3 { font-size: 1.15rem; }
+      #text p, #text dd { max-width: 70ch; margin: 0 0 2.25em; overflow-wrap: anywhere; text-align: start; }
+      #text .group > p, #text .control > p { margin-bottom: .5em; }
+      #text dt { font-weight: bold; } #text dd { margin-inline-start: 1rem; }
+      #text a { display: inline-block; min-height: 44px; min-width: 44px; line-height: 44px; color: var(--link); }
+      #text .group { display: flex; flex-wrap: wrap; align-items: start; gap: .75rem 1rem; margin-bottom: 1rem; }
+      #text nav .content, #text .content > .control, #text section > .control { margin-bottom: 1rem; }
+      #text nav .content { display: flex; flex-wrap: wrap; gap: .75rem; }
+      #text label { display: block; margin-bottom: .25rem; }
+      #text button, #text input, #text textarea, #text summary { box-sizing: border-box; min-height: 44px; min-width: 44px; padding: .5rem 1rem;
+        font: inherit; color: var(--ink); background: var(--paper); border: 1px solid var(--line); border-radius: .5rem; max-width: 100%; }
+      #text textarea { width: min(100%, 40rem); min-height: 6rem; }
+      #text button { cursor: pointer; }
+      #text button:disabled, #text input:disabled { border-style: dashed; cursor: not-allowed; }
+      #text button[aria-pressed="true"], #text button[aria-current] { border-width: 3px; font-weight: bold; text-decoration: underline; }
+      #text .check { display: grid; grid-template-columns: 44px 1fr; gap: 0 .5rem; align-items: center; }
+      #text .check input { width: 44px; height: 44px; } #text .check label { margin: 0; min-height: 44px; align-content: center; } #text .check p { grid-column: 1 / -1; }
+      #text:not(.own-colours) input { color-scheme: dark; }
+      #text input[type="color"] { width: 5rem; padding: .25rem; }
+      #text .dialog { border: 2px solid var(--line); border-radius: .5rem; padding: 1rem; margin-bottom: 1rem; }
+      #text details { margin-top: 1rem; } #text summary { display: list-item; list-style-position: inside; cursor: pointer; }
+    </style>
+    <script>
+      // The app translates everything else. These texts appear before it starts, or if it cannot.
+      const SPANISH = {
+        "Loading Slicerin…": "Cargando Slicerin…",
+        "Accessible version": "Versión accesible",
+        "Slicerin as a drawing. A screen reader needs the accessible version. The key F6 goes to its link.":
+          "Slicerin como dibujo. Un lector de pantalla necesita la versión accesible. La tecla F6 lleva a su enlace.",
+        "Slicerin needs JavaScript and WebAssembly.": "Slicerin necesita JavaScript y WebAssembly.",
+        "Slicerin could not start. The browser console has the details.":
+          "Slicerin no se pudo iniciar. La consola del navegador tiene los detalles.",
+      };
+      let language = navigator.language;
+      try {
+        language = localStorage.getItem("slicerin.language") ?? language;
+      } catch {
+        // The browser keeps nothing.
+      }
+      // The address and then the last visit decide which version appears.
+      let view = new URLSearchParams(location.search).get("view");
+      try {
+        view ??= localStorage.getItem("slicerin.view");
+      } catch {
+        // The browser keeps nothing.
+      }
+      document.documentElement.dataset.view = view === "text" ? "text" : "drawn";
+      const isSpanish = /^es\b/i.test(language);
+      const translated = (text) => (isSpanish && SPANISH[text]) || text;
+      if (isSpanish) document.documentElement.lang = "es";
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.register("sw.js").catch((error) => console.warn("no offline mode:", error));
+      }
+      addEventListener("TrunkApplicationStartupFailed", () => {
+        document.getElementById("error").textContent =
+          translated("Slicerin could not start. The browser console has the details.");
+      });
+    </script>
+  </head>
+  <body>
+    <a id="to-text" href="?view=text">Accessible version</a>
+    <div id="start"><img src="icons/slicerin-icon.svg" width="96" height="96" alt="" /><span id="loading">Loading Slicerin…</span></div>
+    <div id="drawn">
+      <canvas id="app" role="application" aria-label="Slicerin as a drawing. A screen reader needs the accessible version. The key F6 goes to its link."></canvas>
+    </div>
+    <div id="text" hidden>
+      <header>
+        <h1 id="text-title" tabindex="-1">Slicerin</h1>
+        <a id="to-drawn" href="?view=drawn" data-text="drawn">Version with graphics</a>
+      </header>
+      <div id="interface"></div>
+      <footer>
+        <details>
+          <summary data-text="reading">Colours of the page</summary>
+          <div class="group">
+            <div><label for="ink" data-text="ink">Colour of the text</label><input id="ink" type="color" value="#e6ebf3" /></div>
+            <div><label for="paper" data-text="paper">Colour of the background</label><input id="paper" type="color" value="#0b0f16" /></div>
+            <button id="reset-colours" type="button" data-text="reset">Reset the colours</button>
+          </div>
+        </details>
+        <details>
+          <summary data-text="glossary">What the words mean</summary>
+          <dl id="glossary"><dt>G-code</dt><dd>The list of movements that the printer follows.</dd></dl>
+        </details>
+      </footer>
+    </div>
+    <div id="status" role="status"></div>
+    <div id="error" role="alert"></div>
+    <noscript>Slicerin needs JavaScript and WebAssembly.</noscript>
+    <script>
+      for (const id of ["loading", "to-text"]) {
+        const element = document.getElementById(id);
+        element.textContent = translated(element.textContent);
+      }
+      const app = document.getElementById("app");
+      app.setAttribute("aria-label", translated(app.getAttribute("aria-label")));
+      const isText = document.documentElement.dataset.view === "text";
+      document.getElementById("text").hidden = !isText;
+      document.getElementById("to-text").hidden = isText;
+      document.getElementById("drawn").inert = isText;
+    </script>
+    <script src="install.js"></script>
+    <script src="text-view.js"></script>
+    <script type="module" src="update.js"></script>
+  </body>
+</html>

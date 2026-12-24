@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5efad92de29172b0394d5c7ee2cbb36bbca0b8fd522c175b5a912f773672751e # shrinks to corners = [[(2, 4), (1, 4), (10, 3), (6, 9), (11, 1), (0, 5), (10, 3)]], cuts = []

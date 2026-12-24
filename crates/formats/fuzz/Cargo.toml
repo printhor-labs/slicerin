@@ -1,0 +1,44 @@
+[package]
+name = "slicerin-formats-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+slicerin-formats.path = ".."
+slicerin-kernel.path = "../../kernel"
+
+[[bin]]
+name = "three_mf"
+path = "fuzz_targets/three_mf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stl"
+path = "fuzz_targets/stl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cloud"
+path = "fuzz_targets/cloud.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "photo"
+path = "fuzz_targets/photo.rs"
+test = false
+doc = false
+bench = false
+
+# Not part of the main workspace, because it needs a sanitizer.
+[workspace]

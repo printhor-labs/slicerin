@@ -1,0 +1,1285 @@
+//! Drives the interface without a window. The same tests run natively and in
+//! wasm.
+
+#![allow(clippy::unwrap_used)] // Also in the helpers, which clippy does not see as tests.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use anthropic::types::beta::messages::{BetaMessage, BetaToolUseBlockParam};
+use eframe::egui::{DroppedFileHandle, Key, Modifiers, vec2};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT as _, Queryable as _},
+};
+use slicerin_app::accessible::{Act, Element, Entry, Mirror};
+use slicerin_app::{
+    Access, Answer, Call, Heard, Host, Job, JobEvent, JobRunner, Message, OpenedFile, Outbox,
+    RequestId, SlicerinApp, Task, Tool, investigate, slice, work,
+};
+use slicerin_engine::{FdmSettings, InfillPattern, JobFile};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+const STEP: &[u8] = include_bytes!("../../../fixtures/step.stl");
+const STEP_TRIANGLES: usize = 20;
+const PLATE: &[u8] = include_bytes!("../../../fixtures/plate.stl");
+const TRIO: &[u8] = include_bytes!("../../../fixtures/trio.3mf");
+
+/// What the interface asked for.
+#[derive(Default)]
+struct Asked {
+    choices: usize,
+    settings: usize,
+    language: Option<String>,
+    reloads: usize,
+    is_guarded: bool,
+    saved: Vec<(String, Vec<u8>)>,
+    jobs: Vec<Job>,
+    cancelled: usize,
+    announced: Vec<String>,
+    offered: Vec<Tool>,
+    answers: Vec<(RequestId, Answer)>,
+    calls: Vec<Call>,
+    stopped: usize,
+}
+
+/// A host that only takes notes.
+struct Notes(Rc<RefCell<Asked>>);
+
+impl JobRunner for Notes {
+    fn start(&mut self, job: Job) {
+        self.0.borrow_mut().jobs.push(job);
+    }
+    fn cancel(&mut self) {
+        self.0.borrow_mut().cancelled += 1;
+    }
+}
+
+impl Host for Notes {
+    fn choose_files(&mut self) {
+        self.0.borrow_mut().choices += 1;
+    }
+    fn choose_settings(&mut self) {
+        self.0.borrow_mut().settings += 1;
+    }
+    fn read_dropped(&mut self, _: Vec<DroppedFileHandle>) {}
+    fn save_file(&mut self, name: &str, content: &[u8]) {
+        let file = (name.to_owned(), content.to_vec());
+        self.0.borrow_mut().saved.push(file);
+    }
+    fn announce(&mut self, status: &str) {
+        self.0.borrow_mut().announced.push(status.to_owned());
+    }
+    fn language(&self) -> Option<String> {
+        self.0.borrow().language.clone()
+    }
+    fn guard(&mut self, has_work: bool) {
+        self.0.borrow_mut().is_guarded = has_work;
+    }
+    fn has_accessible_version(&self) -> bool {
+        true
+    }
+    fn reload(&mut self) {
+        self.0.borrow_mut().reloads += 1;
+    }
+    fn has_assistant(&self) -> bool {
+        true
+    }
+    fn offer(&mut self, tools: &[Tool]) {
+        self.0.borrow_mut().offered = tools.to_vec();
+    }
+    fn answer(&mut self, id: RequestId, answer: Answer) {
+        self.0.borrow_mut().answers.push((id, answer));
+    }
+    fn call_claude(&mut self, call: Call) {
+        self.0.borrow_mut().calls.push(call);
+    }
+    fn stop_claude(&mut self) {
+        self.0.borrow_mut().stopped += 1;
+    }
+}
+
+/// The interface with someone who uses it.
+struct User {
+    harness: Harness<'static, Option<SlicerinApp>>,
+    outbox: Rc<RefCell<Option<Outbox>>>,
+    asked: Rc<RefCell<Asked>>,
+}
+
+impl User {
+    fn new() -> Self {
+        Self::with_language("en-US")
+    }
+
+    fn with_language(tag: &str) -> Self {
+        let outbox = Rc::<RefCell<Option<Outbox>>>::default();
+        let asked = Rc::<RefCell<Asked>>::default();
+        asked.borrow_mut().language = Some(tag.to_owned());
+        let (slot, notes) = (Rc::clone(&outbox), Rc::clone(&asked));
+        let show = move |ui: &mut eframe::egui::Ui, app: &mut Option<SlicerinApp>| {
+            let app = app.get_or_insert_with(|| {
+                let (outbox, inbox) = Outbox::new(ui.ctx().clone());
+                *slot.borrow_mut() = Some(outbox);
+                let host = Box::new(Notes(Rc::clone(&notes)));
+                SlicerinApp::new(ui.ctx(), None, FdmSettings::default(), host, inbox)
+            });
+            app.show(ui);
+        };
+        let builder = Harness::builder()
+            .with_size(vec2(1200.0, 1000.0))
+            .with_step_dt(FRAME);
+        let mut harness = builder.build_ui_state(show, None);
+        harness.run();
+        Self {
+            harness,
+            outbox,
+            asked,
+        }
+    }
+
+    fn hear(&mut self, message: Message) {
+        self.outbox.borrow().as_ref().unwrap().send(message);
+        self.harness.run();
+    }
+
+    fn open(&mut self, files: &[(&str, &[u8])]) {
+        let files = files.iter().map(|(name, content)| OpenedFile {
+            name: (*name).to_owned(),
+            content: Arc::from(*content),
+        });
+        let files = files.collect();
+        self.hear(Message::Opened(files));
+    }
+
+    fn click(&mut self, label: &str) {
+        self.harness.get_by_label(label).click();
+        self.harness.run();
+    }
+
+    fn sees(&self, text: &str) -> bool {
+        self.harness
+            .query_all_by_label_contains(text)
+            .next()
+            .is_some()
+    }
+
+    /// Writes a number into a field.
+    fn write(&mut self, label: &str, text: &str) {
+        // The label itself has the same name as the field that it describes.
+        let field = |harness: &Harness<'_, Option<SlicerinApp>>| {
+            let role = eframe::egui::accesskit::Role::SpinButton;
+            harness.get_by_role_and_label(role, label).click();
+        };
+        field(&self.harness);
+        self.harness.run();
+        self.harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        self.harness
+            .event(eframe::egui::Event::Text(text.to_owned()));
+        self.harness.key_press(Key::Enter);
+        self.harness.run();
+    }
+
+    /// The assistant uses a tool. Returns the answer, if there is one already.
+    fn assistant_asks(&mut self, tool: &str, request: serde_json::Value) -> Option<Answer> {
+        let id = 1 + self.asked.borrow().answers.len() as RequestId;
+        let tool = tool.to_owned();
+        self.hear(Message::Asked { id, tool, request });
+        self.assistant_hears(id)
+    }
+
+    fn assistant_hears(&self, id: RequestId) -> Option<Answer> {
+        let asked = self.asked.borrow();
+        let found = asked.answers.iter().find(|(answered, _)| *answered == id);
+        found.map(|(_, answer)| answer.clone())
+    }
+
+    /// Does the last job, as a runner would.
+    fn finish_job(&mut self) {
+        let job = self.asked.borrow().jobs.last().unwrap().clone();
+        let sliced = slice(&job, &()).unwrap();
+        let event = JobEvent::Done(Box::new(sliced));
+        self.hear(Message::Job(job.run, event));
+    }
+
+    /// Writes text into a field and presses the key that ends it.
+    fn enter(&mut self, role: eframe::egui::accesskit::Role, label: &str, text: &str) {
+        self.harness.get_by_role_and_label(role, label).click();
+        self.harness.run();
+        self.harness
+            .event(eframe::egui::Event::Text(text.to_owned()));
+        self.harness.run();
+        self.harness.key_press(Key::Enter);
+        self.harness.run_steps(3);
+    }
+
+    /// The latest request to Claude.
+    fn claude_is_asked(&self) -> (Call, serde_json::Value) {
+        let call = self.asked.borrow().calls.last().unwrap().clone();
+        let request = serde_json::to_value(&call.request).unwrap();
+        (call, request)
+    }
+
+    /// Claude answers, with text or with a request for a tool.
+    fn claude_says(&mut self, message: BetaMessage) {
+        let id = self.claude_is_asked().0.id;
+        for tool in message.tool_uses() {
+            self.hear_claude(id, Heard::Preparing(tool.name.clone()));
+        }
+        self.hear_claude(id, Heard::Done(Box::new(message)));
+    }
+
+    /// The chat has something that turns while it waits, so the interface never comes to rest.
+    fn hear_claude(&mut self, id: u32, heard: Heard) {
+        let message = Message::Claude(id, heard);
+        self.outbox.borrow().as_ref().unwrap().send(message);
+        self.harness.run_steps(4);
+    }
+
+    fn saved(&self) -> (String, String) {
+        let (name, content) = self.asked.borrow().saved.last().unwrap().clone();
+        (name, String::from_utf8(content).unwrap())
+    }
+}
+
+#[test]
+fn shows_name_and_version() {
+    let user = User::new();
+    user.harness.get_by_label("Slicerin");
+    let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+    user.harness.get_by_label(&version);
+}
+
+#[test]
+fn a_model_becomes_gcode() {
+    let mut user = User::new();
+    user.click("Choose files…");
+    assert_eq!(user.asked.borrow().choices, 1);
+    user.open(&[("step.stl", STEP)]);
+    assert!(user.sees("12.00 × 8.00 × 4.80 mm"));
+
+    user.click("Slice");
+    assert!(user.asked.borrow().jobs.is_empty()); // It only changed the page.
+    user.harness
+        .get_all_by_label("Slice")
+        .last()
+        .unwrap()
+        .click();
+    user.harness.run();
+    let run = user.asked.borrow().jobs[0].run;
+    user.hear(Message::Job(run, JobEvent::Progress(0.42)));
+    assert!(user.sees("42 %"));
+    user.finish_job();
+    assert!(user.sees("of 24"));
+    let announced = user.asked.borrow().announced.last().unwrap().clone();
+    assert_eq!(announced, "The G-code is ready.");
+
+    user.click("Download G-code");
+    let (name, gcode) = user.saved();
+    assert_eq!(name, "step.gcode");
+    assert!(gcode.contains("\nG28"));
+
+    // The job file repeats it.
+    user.click("Save job");
+    let (name, text) = user.saved();
+    assert_eq!(name, "step.json");
+    let file: JobFile = serde_json::from_str(&text).unwrap();
+    let job = Job {
+        run: 0,
+        file,
+        models: vec![Arc::from(STEP)],
+        surfaces: Vec::new(),
+        task: Task::Slice,
+    };
+    assert_eq!(slice(&job, &()).unwrap().gcode, gcode.into_bytes());
+}
+
+/// Seconds between two frames, as on a usual screen.
+const FRAME: f32 = 1.0 / 60.0;
+
+/// Slices a model and follows the path of the nozzle.
+fn follow() -> User {
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    user.harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    user.harness.run();
+    user.finish_job();
+    user.click("Path");
+    user
+}
+
+#[test]
+fn the_path_advances_segment_by_segment() {
+    let mut user = follow();
+    user.click("By segment");
+    // The nozzle comes from above with the filament pulled back, or at least without printing.
+    assert!(user.sees("Travel, without printing"));
+    assert!(user.sees("Average speed") && user.sees("Layer fan"));
+    let number = |count: usize| format!("{count} of ");
+    assert!(user.sees(&number(1)));
+    user.click("Next");
+    user.harness.key_press(Key::ArrowRight);
+    user.harness.run();
+    assert!(user.sees(&number(3)));
+    user.click("Back");
+    assert!(user.sees(&number(2)));
+    // The skirt comes first.
+    for _ in 0..3 {
+        user.click("Next");
+    }
+    assert!(user.sees("Skirt"));
+
+    // In the first layer the fan is off, and it starts with the second one.
+    assert!(!user.sees("100 %"));
+    user.write("Layer", "2");
+    assert!(user.sees("100 %"));
+    user.click("Whole layers");
+    assert!(!user.sees("Average speed"));
+}
+
+#[test]
+fn the_path_plays_in_time() {
+    let mut user = follow();
+    assert!(user.sees("0:00.0 of "));
+    user.harness.key_press(Key::Space);
+    for _ in 0..30 {
+        user.harness.step();
+    }
+    assert!(user.sees("Pause") && !user.sees("0:00.0 of "));
+    user.harness.key_press(Key::Space);
+    user.harness.run();
+    assert!(user.sees("Play"));
+    user.write("Time", "1.5");
+    assert!(user.sees("0:01.5 of "));
+    user.click("Next");
+    assert!(user.sees("0:01.6 of "));
+}
+
+#[test]
+fn a_cancelled_job_says_nothing_more() {
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    let slice = |user: &mut User| {
+        user.harness
+            .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+        user.harness.run();
+    };
+    slice(&mut user);
+    user.click("Cancel");
+    assert_eq!(user.asked.borrow().cancelled, 1);
+    user.finish_job();
+    assert!(!user.sees("Download G-code"));
+    slice(&mut user);
+    user.harness.key_press(Key::Escape);
+    user.harness.run();
+    assert_eq!(user.asked.borrow().cancelled, 2);
+    // An error of the next one is visible.
+    slice(&mut user);
+    let run = user.asked.borrow().jobs.last().unwrap().run;
+    let failed = JobEvent::Failed("out of filament".to_owned());
+    user.hear(Message::Job(run, failed));
+    assert!(user.sees("out of filament"));
+}
+
+#[test]
+fn a_change_makes_the_result_old() {
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    user.click("Slice");
+    user.harness
+        .get_all_by_label("Slice")
+        .last()
+        .unwrap()
+        .click();
+    user.harness.run();
+    user.finish_job();
+    user.click("Process");
+    user.write("Walls", "4");
+    user.click("Slice");
+    assert!(user.sees("Something changed after this result"));
+    assert!(!user.sees("Download G-code"));
+    user.click("Undo");
+    assert!(user.sees("Download G-code"));
+}
+
+#[test]
+fn wrong_settings_are_explained_and_not_used() {
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    user.click("Process");
+    user.write("Infill density", "250");
+    assert!(user.sees("It must be from 0 to 100 %"));
+    user.click("Slice");
+    assert!(user.sees("Some settings cannot be used."));
+    user.click("Process");
+    user.write("Infill density", "35");
+    assert!(!user.sees("It must be from"));
+    user.click("Settings");
+    user.click("Export");
+    let (name, text) = user.saved();
+    assert_eq!(name, "settings.json");
+    let settings: FdmSettings = serde_json::from_str(&text).unwrap();
+    assert_eq!(settings.process.infill_density, 0.35);
+
+    // They can be read again.
+    let mut other = User::new();
+    other.open(&[(&name, text.as_bytes())]);
+    other.click("Settings");
+    other.click("Export");
+    assert_eq!(other.saved().1, text);
+}
+
+#[test]
+fn settings_are_kept_under_a_name() {
+    let mut user = User::new();
+    user.click("Open settings…");
+    assert_eq!(user.asked.borrow().settings, 1);
+    let three = br#"{ "process": { "walls": 3 } }"#;
+    user.open(&[("Strong.json", three)]);
+    user.click("Settings");
+    assert!(user.sees("The settings in use have no name yet."));
+    // The name of the file is proposed.
+    user.click("Save");
+    assert!(user.sees("In use: “Strong”"));
+
+    user.click("Use the default settings");
+    assert!(user.sees("The settings in use have no name yet."));
+    user.click("Use Strong");
+    user.click("Export");
+    let (name, text) = user.saved();
+    assert_eq!(name, "Strong.json");
+    let settings: FdmSettings = serde_json::from_str(&text).unwrap();
+    assert_eq!(settings.process.walls, 3);
+
+    // Nothing is deleted with only one click.
+    user.click("Delete Strong");
+    assert!(user.harness.query_by_label("Use Strong").is_some());
+    user.click("Delete Strong");
+    assert!(user.harness.query_by_label("Use Strong").is_none());
+    user.click("Close");
+    assert!(!user.sees("Your settings"));
+}
+
+#[test]
+fn the_interface_speaks_spanish() {
+    let mut user = User::with_language("es-ES");
+    assert_eq!(
+        user.asked.borrow().announced.last().unwrap(),
+        "Abre o suelta un modelo o un escaneo para empezar."
+    );
+    user.click("Instrucciones: Copia un objeto con fotos");
+    assert!(user.sees("Guarda la hoja e imprímela"));
+    user.open(&[("step.stl", STEP)]);
+    assert!(user.sees("1 pieza en la cama"));
+    for page in ["Impresora", "Filamento", "Proceso", "Laminar", "Modelo"] {
+        user.click(page);
+    }
+    user.click("Proceso");
+    assert!(user.sees("Patrón de relleno"));
+    user.open(&[("bad.stl", b"no")]);
+    assert!(user.sees("bad.stl: no se puede leer el archivo STL"));
+}
+
+#[test]
+fn a_new_version_does_not_take_the_work_away() {
+    let mut user = User::new();
+    assert!(!user.asked.borrow().is_guarded);
+    user.open(&[("step.stl", STEP)]);
+    assert!(
+        user.asked.borrow().is_guarded,
+        "the browser asks before it closes the page"
+    );
+    user.hear(Message::Updated);
+    assert!(user.sees("A new version of Slicerin is ready."));
+    assert!(user.sees("save your work first"));
+    user.click("Save job");
+    assert!(user.saved().0.ends_with(".json"));
+    user.click("Later");
+    assert!(!user.sees("A new version"));
+    user.hear(Message::Updated);
+    user.click("Reload and lose changes");
+    assert_eq!(user.asked.borrow().reloads, 1);
+}
+
+#[test]
+fn a_choice_is_a_menu() {
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    user.click("Process");
+    let menu = eframe::egui::accesskit::Role::ComboBox;
+    let pattern = user.harness.get_by_role_and_label(menu, "Infill pattern");
+    pattern.scroll_to_me();
+    user.harness.run();
+    let pattern = user.harness.get_by_role_and_label(menu, "Infill pattern");
+    pattern.click();
+    user.harness.run();
+    user.click("Gyroid");
+    user.click("Settings");
+    user.click("Export");
+    let settings: FdmSettings = serde_json::from_str(&user.saved().1).unwrap();
+    assert_eq!(settings.process.infill_pattern, InfillPattern::Gyroid);
+}
+
+#[test]
+fn a_part_is_moved_turned_and_scaled() {
+    let mut user = User::new();
+    user.open(&[("plate.stl", PLATE)]);
+    assert!(user.sees("40.00 × 20.00 × 10.00 mm"));
+    user.click("Turn X");
+    assert!(user.sees("40.00 × 10.00 × 20.00 mm"));
+    user.write("Scale", "50");
+    assert!(user.sees("20.00 × 5.00 × 10.00 mm"));
+    user.write("X", "105");
+    assert!(user.sees("not entirely inside the printer"));
+    for expected in ["20.00 × 5.00", "40.00 × 10.00", "40.00 × 20.00"] {
+        user.click("Undo");
+        assert!(user.sees(expected), "{expected}");
+    }
+    user.click("Undo");
+    assert!(user.sees("Choose a model"));
+    user.click("Redo");
+    assert!(user.sees("40.00 × 20.00"));
+}
+
+#[test]
+fn several_parts_are_printed_together() {
+    let mut user = User::new();
+    user.open(&[("trio.3mf", TRIO)]);
+    assert!(user.sees("3 parts on the bed") && user.sees("The 3 parts of trio.3mf"));
+    // The page is about the selected one.
+    assert!(user.sees("8.00 × 6.00 × 2.00 mm"));
+    user.click("2. Disc");
+    assert!(user.sees("8.00 × 8.00 × 3.00 mm"));
+    user.write("Scale", "200");
+    assert!(user.sees("16.00 × 16.00 × 6.00 mm"));
+    user.click("Remove");
+    assert!(user.sees("2 parts on the bed") && !user.sees("Disc"));
+    user.click("Undo");
+    user.open(&[("a.stl", STEP), ("b.stl", STEP)]);
+    assert!(user.sees("5 parts on the bed") && user.sees("12.00 × 8.00 × 4.80 mm"));
+    user.click("Arrange");
+
+    user.harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    user.harness.run();
+    let job = user.asked.borrow().jobs[0].clone();
+    // Each different file goes to the worker once.
+    assert_eq!((job.file.objects.len(), job.models.len()), (5, 3));
+    user.finish_job();
+    assert!(user.sees("of 30"));
+    user.click("Save job");
+    let (name, text) = user.saved();
+    assert_eq!(name, "trio.json");
+    let mut other = User::new();
+    let files: [(&str, &[u8]); 4] = [
+        ("b.stl", STEP),
+        ("trio.json", text.as_bytes()),
+        ("a.stl", STEP),
+        ("trio.3mf", TRIO),
+    ];
+    other.open(&files);
+    assert!(other.sees("5 parts on the bed"));
+
+    // One part outside is enough to stop.
+    other.write("X", "500");
+    other
+        .harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    other.harness.run();
+    assert!(other.sees("Not all parts are entirely inside"));
+}
+
+#[test]
+fn a_click_selects_a_part() {
+    let mut user = User::new();
+    user.open(&[("trio.3mf", TRIO)]);
+    user.click("Top");
+    assert!(user.sees("8.00 × 6.00 × 2.00 mm"));
+    // The disc is almost in the middle, and seen from above the scene shows about 45 mm.
+    let at = middle(&user);
+    user.harness.hover_at(at);
+    user.harness.run();
+    user.harness.drag_at(at);
+    user.harness.drop_at(at);
+    user.harness.run();
+    assert!(user.sees("8.00 × 8.00 × 3.00 mm"));
+}
+
+/// The middle of the picture of the scene.
+fn middle(user: &User) -> eframe::egui::Pos2 {
+    let scene = user.harness.get_by_label("Scene of the printer");
+    scene.rect().center()
+}
+
+#[test]
+fn a_part_is_dragged_over_the_bed() {
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    user.click("Top");
+    let start = middle(&user);
+    user.harness.drag_at(start);
+    user.harness.run();
+    for step in 1..=5 {
+        user.harness
+            .hover_at(start + vec2(20.0, -10.0) * step as f32);
+        user.harness.run();
+    }
+    user.harness.drop_at(start + vec2(100.0, -50.0));
+    user.harness.run();
+    user.click("Slice");
+    user.click("Save job");
+    let placement = |user: &User| {
+        let job: JobFile = serde_json::from_str(&user.saved().1).unwrap();
+        job.objects[0].placement
+    };
+    let [x, y] = placement(&user).offset_mm;
+    assert!(x > 1.0 && y > 0.5, "{x} {y}");
+    assert!((x - 2.0 * y).abs() < 0.2, "{x} {y}");
+    // The whole movement is one change.
+    user.click("Undo");
+    user.click("Save job");
+    assert!(placement(&user).is_default());
+}
+
+#[test]
+fn a_part_seen_from_the_side_only_moves_sideways() {
+    let mut user = User::new();
+    user.open(&[("plate.stl", PLATE)]);
+    user.click("Front");
+    let start = middle(&user);
+    user.harness.drag_at(start);
+    user.harness.run();
+    user.harness.hover_at(start + vec2(50.0, -30.0));
+    user.harness.run();
+    user.harness.drop_at(start + vec2(50.0, -30.0));
+    user.harness.run();
+    user.click("Slice");
+    user.click("Save job");
+    let job: JobFile = serde_json::from_str(&user.saved().1).unwrap();
+    let [x, y] = job.objects[0].placement.offset_mm;
+    assert!((1.0..20.0).contains(&x) && y == 0.0, "{x} {y}");
+}
+
+#[test]
+fn a_narrow_window_has_everything() {
+    let mut user = User::new();
+    user.harness.set_size(vec2(390.0, 800.0));
+    user.open(&[("step.stl", STEP)]);
+    let scene = user.harness.get_by_label("Scene of the printer").rect();
+    let size = user.harness.get_by_label_contains("12.00 × 8.00").rect();
+    assert!(scene.width() > 360.0 && scene.height() > 100.0, "{scene}");
+    assert!(size.left() > 0.0 && size.right() < 390.0 && size.top() > scene.bottom());
+}
+
+#[test]
+fn a_part_lies_on_the_face_that_was_clicked() {
+    let mut user = User::new();
+    user.open(&[("plate.stl", PLATE)]);
+    user.click("Front");
+    user.click("Lay on a face");
+    assert!(user.sees("Click the face"));
+    let at = middle(&user);
+    user.harness.hover_at(at);
+    user.harness.run();
+    user.harness.drag_at(at);
+    user.harness.drop_at(at);
+    user.harness.run();
+    assert!(user.sees("40.00 × 10.00 × 20.00 mm"));
+    assert!(!user.sees("Click the face"));
+}
+
+#[test]
+fn files_that_cannot_be_used_are_explained() {
+    let mut user = User::new();
+    user.open(&[("bad.stl", b"solid nothing")]);
+    assert!(user.sees("bad.stl:"));
+    user.open(&[("wrong.json", b"{\"machine\": 3}")]);
+    assert!(user.sees("wrong.json:"));
+
+    // A job needs its model.
+    user.open(&[("step.stl", STEP)]);
+    user.click("Turn Z");
+    user.click("Slice");
+    user.click("Save job");
+    let (_, job) = user.saved();
+    let mut other = User::new();
+    other.open(&[("part.json", job.as_bytes())]);
+    assert!(other.sees("together with its models: step.stl is missing"));
+    other.open(&[("step.stl", PLATE), ("part.json", job.as_bytes())]);
+    assert!(other.sees("not the same as when the job was saved"));
+    other.open(&[("step.stl", STEP), ("part.json", job.as_bytes())]);
+    assert!(other.sees("8.00 × 12.00 × 4.80 mm"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_thread_does_the_jobs() {
+    use std::time::Duration;
+
+    let mut user = User::new();
+    user.open(&[("plate.stl", PLATE)]);
+    user.harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    user.harness.run();
+    let job = user.asked.borrow().jobs[0].clone();
+    let (outbox, inbox) = Outbox::new(eframe::egui::Context::default());
+    let mut runner = slicerin_app::ThreadRunner::new(outbox);
+    // The first one is cancelled by the second one.
+    runner.start(job.clone());
+    runner.start(Job {
+        run: job.run + 1,
+        ..job.clone()
+    });
+    let mut progress = 0.0;
+    loop {
+        let message = inbox.recv_timeout(Duration::from_secs(60)).unwrap();
+        match message {
+            Message::Job(run, JobEvent::Progress(share)) if run == job.run + 1 => {
+                assert!(share > progress);
+                progress = share;
+            }
+            Message::Job(run, JobEvent::Done(sliced)) if run == job.run + 1 => {
+                assert_eq!(*sliced, slice(&job, &()).unwrap());
+                break;
+            }
+            Message::Job(run, JobEvent::Progress(_)) if run == job.run => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(progress > 0.5);
+}
+
+#[test]
+fn the_assistant_needs_the_permission_of_the_user() {
+    use serde_json::json;
+
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    let refused = user.assistant_asks("list_objects", json!({})).unwrap();
+    assert!(refused.unwrap_err().contains("does not let"));
+    assert!(user.asked.borrow().offered.is_empty());
+
+    user.click("Assistant");
+    assert!(!user.asked.borrow().offered.is_empty());
+    let list = user.assistant_asks("list_objects", json!({})).unwrap();
+    assert_eq!(list.unwrap()["objects"][0]["name"], "step.stl");
+    let destructive = user.assistant_asks("create_document", json!({})).unwrap();
+    assert!(destructive.unwrap_err().contains("no such tool"));
+    let wrong = user.assistant_asks("remove_object", json!({ "object": 9 }));
+    assert!(wrong.unwrap().unwrap_err().contains("the document has 1"));
+
+    // The user hears about a change and undoes it.
+    let turn = json!({ "object": 1, "axis": [1, 0, 0], "angle_rad": std::f64::consts::FRAC_PI_2 });
+    user.assistant_asks("turn_object", turn).unwrap().unwrap();
+    assert!(user.sees("12.00 × 4.80 × 8.00 mm"));
+    assert!(user.sees("The assistant changed the document"));
+    user.click("Undo");
+    assert!(user.sees("12.00 × 8.00 × 4.80 mm"));
+
+    user.click("Assistant");
+    assert!(user.asked.borrow().offered.is_empty());
+    let refused = user.assistant_asks("list_objects", json!({})).unwrap();
+    assert!(refused.is_err());
+}
+
+#[test]
+fn the_assistant_waits_for_long_work() {
+    use serde_json::json;
+
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    user.click("Assistant");
+    let thick = json!({ "process": { "layer_height_mm": 0.3 } });
+    let request =
+        json!({ "alternatives": [{ "name": "now" }, { "name": "thick", "settings": thick }] });
+    assert_eq!(
+        user.assistant_asks("compare_alternatives", request.clone()),
+        None
+    );
+    let job = user.asked.borrow().jobs.last().unwrap().clone();
+    let Task::Ask(question) = &job.task else {
+        panic!("not a question")
+    };
+    let answer = investigate(&job, question, &()).unwrap();
+    user.hear(Message::Job(job.run, JobEvent::Answered(answer)));
+    let compared = user.assistant_hears(1).unwrap().unwrap();
+    let time = |index: usize| {
+        let needs = &compared["alternatives"][index]["needs"];
+        needs["duration_s"].as_f64().unwrap()
+    };
+    assert!(time(1) < time(0));
+
+    assert_eq!(user.assistant_asks("slice_objects", json!({})), None);
+    let busy = Message::Asked {
+        id: 7,
+        tool: "slice_objects".to_owned(),
+        request: json!({}),
+    };
+    user.hear(busy);
+    assert!(user.assistant_hears(7).unwrap().is_err());
+    user.finish_job();
+    let sliced = user.assistant_hears(2).unwrap().unwrap();
+    assert_eq!(sliced["plan"]["layers"], 24);
+    assert!(user.sees("of 24"));
+
+    // The user, and the assistant itself, can stop it.
+    let cancelled = user.asked.borrow().cancelled;
+    assert_eq!(
+        user.assistant_asks("compare_alternatives", request.clone()),
+        None
+    );
+    user.harness.key_press(Key::Escape);
+    user.harness.run();
+    assert!(user.assistant_hears(4).unwrap().is_err());
+    assert_eq!(user.assistant_asks("compare_alternatives", request), None);
+    user.hear(Message::Withdrawn(5));
+    assert_eq!(user.asked.borrow().cancelled, cancelled + 2);
+}
+
+#[test]
+fn a_part_is_made_and_its_dimensions_change() {
+    let mut user = User::new();
+    user.click("Cylinder");
+    assert!(user.sees("20.00 × 20.00 × 20.00 mm"));
+    user.write("height", "7.5");
+    assert!(user.sees("20.00 × 20.00 × 7.50 mm"));
+    // An assistant goes on from there.
+    let hole = serde_json::json!({ "name": "hole", "do": { "remove": {
+        "shape": { "cylinder": { "radius_mm": 3, "height_mm": "height + 2" } },
+        "at_mm": [0, 0, -1]
+    } } });
+    let request = serde_json::json!({ "object": 1, "steps": [{ "put": { "step": hole } }] });
+    user.click("Assistant");
+    let answer = user
+        .assistant_asks("edit_object", request)
+        .unwrap()
+        .unwrap();
+    assert!(answer["steps"][1]["volume_change_mm3"].as_f64().unwrap() < -200.0);
+    user.write("height", "-3");
+    assert!(user.sees("must be from"));
+    assert!(user.sees("20.00 × 20.00 × 7.50 mm"));
+
+    user.harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    user.harness.run();
+    user.finish_job();
+    user.click("Download G-code");
+    assert_eq!(user.saved().0, "Cylinder.gcode");
+}
+
+fn uses(tool: &str, request: serde_json::Value) -> BetaMessage {
+    let call = BetaToolUseBlockParam::builder().id(tool).name(tool);
+    BetaMessage::mock([call.input(request).build()])
+}
+
+/// Connects the chat and says something.
+fn chat(user: &mut User, text: &str) {
+    use eframe::egui::accesskit::Role;
+    user.click("Chat");
+    user.enter(Role::PasswordInput, "API key", " sk-test ");
+    user.enter(Role::MultilineTextInput, "Message to Claude", text);
+}
+
+#[test]
+fn claude_makes_a_part_in_the_chat_and_looks_at_it() {
+    let mut user = User::new();
+    chat(&mut user, "Make a plate");
+    let (call, request) = user.claude_is_asked();
+    assert_eq!(call.access, Access::Key("sk-test".to_owned()));
+    let first = request["messages"][0].to_string();
+    assert!(first.contains("Make a plate"), "{first}");
+    assert!(!request.to_string().contains("sk-test"));
+
+    let shape = serde_json::json!({ "box": { "size_mm": ["width", 20, 3] } });
+    let step = serde_json::json!({ "name": "plate", "do": { "add": { "shape": shape } } });
+    let recipe = serde_json::json!({ "parameters": { "width": 40 }, "steps": [step] });
+    let made = serde_json::json!({ "name": "Plate", "recipe": recipe });
+    user.claude_says(uses("create_object", made));
+    assert!(user.sees("40.00 × 20.00 × 3.00 mm"));
+    assert!(user.sees("create object: done"));
+
+    user.claude_says(uses("draw_objects", serde_json::json!({ "size": 64 })));
+    let (_, request) = user.claude_is_asked();
+    let picture = &request["messages"][4]["content"][0]["content"][0];
+    assert_eq!(picture["source"]["media_type"], "image/png");
+
+    // Nothing that throws work away is offered, even if Claude asks for it.
+    user.claude_says(uses("create_document", serde_json::json!({})));
+    let (_, request) = user.claude_is_asked();
+    assert_eq!(request["messages"][6]["content"][0]["is_error"], true);
+    let id = user.claude_is_asked().0.id;
+    // The fonts do not have all symbols.
+    user.hear_claude(id, Heard::Text("**Ready** → 40 mm \u{1f389}".to_owned()));
+    user.claude_says(BetaMessage::mock("Ready"));
+    assert!(user.sees("Ready -> 40 mm"));
+    // The user goes on from there.
+    user.write("width", "45");
+    assert!(user.sees("45.00 × 20.00 × 3.00 mm"));
+    user.click("Undo");
+    user.click("Undo");
+    assert!(!user.sees("40.00 × 20.00 × 3.00 mm"));
+
+    user.click("Disconnect");
+    assert!(user.sees("API key"));
+}
+
+#[test]
+fn claude_slices_and_sees_a_layer_and_the_user_can_stop_it() {
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    chat(&mut user, "Slice it");
+    user.claude_says(uses("slice_objects", serde_json::json!({})));
+    let job = user.asked.borrow().jobs.last().unwrap().clone();
+    let done = JobEvent::Done(Box::new(slice(&job, &()).unwrap()));
+    let send = |user: &mut User, message| {
+        user.outbox.borrow().as_ref().unwrap().send(message);
+        user.harness.run_steps(4);
+    };
+    send(&mut user, Message::Job(job.run, done));
+    let (_, request) = user.claude_is_asked();
+    let result = request["messages"][2].to_string();
+    assert!(result.contains("duration_s"), "{result}");
+
+    user.claude_says(uses("draw_layer", serde_json::json!({ "layer": 2 })));
+    let job = user.asked.borrow().jobs.last().unwrap().clone();
+    let Task::Ask(question) = &job.task else {
+        panic!("not a question")
+    };
+    let answer = investigate(&job, question, &()).unwrap();
+    send(&mut user, Message::Job(job.run, JobEvent::Answered(answer)));
+    let (_, request) = user.claude_is_asked();
+    let picture = &request["messages"][4]["content"][0]["content"][0];
+    assert_eq!(picture["type"], "image");
+
+    user.claude_says(uses("draw_layer", serde_json::json!({ "layer": 3 })));
+    let calls = user.asked.borrow().calls.len();
+    user.click("Stop");
+    assert!(user.sees("You stopped Claude."));
+    let asked = user.asked.borrow();
+    assert_eq!((asked.cancelled, asked.stopped), (1, 1));
+    assert_eq!(asked.calls.len(), calls, "nothing goes on by itself");
+}
+
+#[test]
+fn a_part_gets_another_name_and_is_saved_for_other_programs() {
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    user.harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    user.harness.run();
+    user.finish_job();
+    user.click("Model");
+    let role = eframe::egui::accesskit::Role::TextInput;
+    user.harness.get_by_role_and_label(role, "Name").click();
+    user.harness.run();
+    user.harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    let name = "Tope: puerta".to_owned();
+    user.harness.event(eframe::egui::Event::Text(name));
+    user.harness.key_press(Key::Enter);
+    user.harness.run();
+    let name = |user: &mut User| {
+        user.click("Save job");
+        let job: JobFile = serde_json::from_str(&user.saved().1).unwrap();
+        job.objects[0].title.clone()
+    };
+    // The G-code does not depend on the name, so it is still current.
+    user.click("Slice");
+    assert!(user.sees("Download G-code"));
+    assert_eq!(name(&mut user).as_deref(), Some("Tope: puerta"));
+    user.click("Model");
+    user.click("Save 3MF");
+    // Some systems do not allow a colon.
+    let (file, content) = user.asked.borrow().saved.last().unwrap().clone();
+    assert_eq!(file, "Tope- puerta.3mf");
+    let mut other = User::new();
+    other.open(&[(&file, &content)]);
+    assert!(other.sees("12.00 × 8.00 × 4.80 mm") && other.sees("Tope: puerta"));
+    user.click("Save STL");
+    let (file, content) = user.asked.borrow().saved.last().unwrap().clone();
+    assert_eq!(file, "Tope- puerta.stl");
+    assert_eq!(content.len(), 84 + 50 * STEP_TRIANGLES);
+    user.click("Undo");
+    user.click("Slice");
+    assert_eq!(name(&mut user), None);
+
+    // With several parts, all of them go into one file too.
+    let mut user = User::new();
+    user.open(&[("trio.3mf", TRIO)]);
+    user.click("Save 3MF of all");
+    let (file, content) = user.asked.borrow().saved.last().unwrap().clone();
+    let mut other = User::new();
+    other.open(&[(&file, &content)]);
+    assert!(other.sees("3 parts on the bed"));
+}
+
+/// Points on a ball with a radius of 10 units.
+#[allow(clippy::disallowed_methods)] // The last digits do not matter here.
+fn ball(scale: f64) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for index in 0..1500 {
+        let z = 1.0 - (2.0 * f64::from(index) + 1.0) / 1500.0;
+        let (sin, cos) = (2.399_963_229_728_653 * f64::from(index)).sin_cos();
+        let round = (1.0 - z * z).sqrt();
+        let [x, y, z] = [round * cos, round * sin, z].map(|side| 10.0 * scale * side);
+        writeln!(text, "{x} {y} {z}").unwrap();
+    }
+    text.into_bytes()
+}
+
+impl User {
+    /// Does the last job, whatever it is.
+    fn work(&mut self) {
+        let job = self.asked.borrow().jobs.last().unwrap().clone();
+        let event = work(&job, &());
+        self.hear(Message::Job(job.run, event));
+    }
+}
+
+#[test]
+fn a_scan_is_calculated_away_from_the_page() {
+    let mut user = User::new();
+    let ball = ball(1.0);
+    user.open(&[("step.stl", STEP), ("ball.xyz", &ball)]);
+    // The model is there, and the scan has to wait.
+    assert!(user.sees("12.00 × 8.00 × 4.80 mm"));
+    assert!(user.sees("Calculating the surface of the scan"));
+    assert_eq!(user.asked.borrow().jobs.len(), 1);
+    user.harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    user.harness.run();
+    assert_eq!(user.asked.borrow().jobs.len(), 1);
+    assert!(user.sees("is being calculated"));
+    user.work();
+    assert!(user.sees("ball.xyz is on the bed") && user.sees("2 parts on the bed"));
+    assert!(user.sees("1500 points"));
+
+    // Slicing gets the surface, so it does not calculate it again.
+    user.harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    user.harness.run();
+    let job = user.asked.borrow().jobs.last().unwrap().clone();
+    assert_eq!((job.models.len(), job.surfaces.len()), (2, 1));
+    user.finish_job();
+    assert!(user.sees("The G-code is ready"));
+
+    // A cancelled one changes nothing.
+    let mut half = ball.iter().take(ball.len() / 2);
+    let end = half.rposition(|&byte| byte == b'\n').unwrap();
+    let count = user.asked.borrow().jobs.len();
+    user.open(&[("other.xyz", &ball[..end])]);
+    assert_eq!(user.asked.borrow().jobs.len(), count + 1);
+    user.harness.key_press(Key::Escape);
+    user.harness.run();
+    user.work();
+    user.click("Model");
+    assert!(user.sees("2 parts on the bed"));
+}
+
+#[test]
+fn photos_are_collected_and_then_used() {
+    let mut user = User::new();
+    user.click("Copy an object from photos");
+    user.click("Save the sheet with marks");
+    {
+        let asked = user.asked.borrow();
+        let (name, content) = asked.saved.last().unwrap();
+        assert!(name == "photo-sheet.pdf" && content.starts_with(b"%PDF"));
+    }
+    // A phone calls all of them the same. One that comes twice is kept once.
+    let photos: [&[u8]; 2] = [
+        include_bytes!("../../../fixtures/photos/00.jpg"),
+        include_bytes!("../../../fixtures/photos/01.jpg"),
+    ];
+    user.click("Process");
+    user.open(&[("image.jpg", photos[0])]);
+    user.open(&[("image.jpg", photos[1]), ("image.jpg", photos[0])]);
+    assert!(user.sees("2 photos. From 20 to 40"));
+    assert!(user.asked.borrow().jobs.is_empty());
+    user.click("Make the part");
+    let job = user.asked.borrow().jobs.last().unwrap().clone();
+    assert_eq!(job.models.len(), 2);
+    user.work();
+    // They stay, so that others can be added.
+    assert!(user.sees("only 2 of 2 photos"));
+    assert!(user.sees("2 photos. From 20 to 40"));
+    user.click("Discard them");
+    assert!(!user.sees("2 photos. From 20 to 40"));
+}
+
+#[test]
+fn the_assistant_changes_a_scan() {
+    use serde_json::json;
+
+    let mut user = User::new();
+    user.open(&[("ball.xyz", &ball(1.0))]);
+    user.work();
+    user.click("Assistant");
+    let recipe = user.assistant_asks("get_recipe", json!({ "object": 1 }));
+    let mut step = recipe.unwrap().unwrap()["recipe"]["steps"][0].take();
+    step["do"]["add"]["shape"]["scan"]["scale"] = json!({ "unit": 2 });
+    let request = json!({ "object": 1, "steps": [{ "put": { "step": step } }] });
+    let id = user.asked.borrow().answers.len() as RequestId + 1;
+    assert_eq!(user.assistant_asks("edit_object", request.clone()), None);
+    user.work();
+    let made = user.assistant_hears(id).unwrap().unwrap();
+    let size = made["measurements"]["size_mm"][0].as_f64().unwrap();
+    assert!((size - 40.0).abs() < 0.5, "{size}");
+    assert!(user.sees("The assistant changed the document"));
+
+    // If the user stops it, the assistant hears that.
+    let mut step = request["steps"][0]["put"]["step"].clone();
+    step["do"]["add"]["shape"]["scan"]["detail_mm"] = json!(3);
+    let request = json!({ "object": 1, "steps": [{ "put": { "step": step } }] });
+    let id = id + 1;
+    assert_eq!(user.assistant_asks("edit_object", request), None);
+    user.click("Cancel");
+    let refused = user.assistant_hears(id).unwrap().unwrap_err();
+    assert!(refused.contains("cancelled"), "{refused}");
+}
+
+#[test]
+fn it_says_that_it_is_a_beta() {
+    let user = User::new();
+    user.harness.get_by_label("BETA");
+    assert!(user.sees("Beta: this version can still fail while it runs"));
+}
+
+fn all<'a>(elements: &'a [Element], found: &mut Vec<&'a Element>) {
+    for element in elements {
+        found.push(element);
+        all(&element.children, found);
+    }
+}
+
+#[test]
+fn every_page_can_be_read_and_used_without_seeing_it() {
+    use slicerin_app::accessible::Kind;
+    thread_local! {
+        static SHOWN: RefCell<Vec<Element>> = const { RefCell::new(Vec::new()) };
+        static ACTS: RefCell<Vec<Act>> = const { RefCell::new(Vec::new()) };
+    }
+    let mut user = User::new();
+    user.harness.ctx.add_plugin(Mirror {
+        take: || ACTS.take(),
+        draw: |elements| {
+            SHOWN.replace(elements.to_vec());
+        },
+    });
+    user.open(&[("step.stl", STEP)]);
+    // The first page is open already.
+    for page in ["Model", "Process", "Printer", "Filament"] {
+        if page != "Model" {
+            user.click(page);
+        }
+        let elements = SHOWN.with_borrow(Clone::clone);
+        let mut found = Vec::new();
+        all(&elements, &mut found);
+        let keys: std::collections::HashSet<_> = found.iter().map(|element| &element.key).collect();
+        assert_eq!(keys.len(), found.len(), "{page}: each key is unique");
+        for element in &found {
+            let is_control = matches!(
+                element.kind,
+                Kind::Button { .. }
+                    | Kind::CheckBox { .. }
+                    | Kind::Number { .. }
+                    | Kind::Field { .. }
+                    | Kind::Choice { .. }
+                    | Kind::Link
+                    | Kind::Heading
+                    | Kind::Image
+            );
+            assert!(
+                !is_control || !element.text.is_empty(),
+                "{page}: no name for {element:?}"
+            );
+        }
+        for role in ["banner", "navigation", "main", "region", "contentinfo"] {
+            let has = |element: &&Element| element.kind == Kind::Region { role };
+            assert!(found.iter().any(has), "{page}: there is no {role}");
+        }
+        assert!(
+            found.iter().any(|element| element.kind == Kind::Heading),
+            "{page} has headings"
+        );
+        let scene = found
+            .iter()
+            .find(|element| element.text == "Scene of the printer");
+        let scene = &scene.expect("the scene has a description").description;
+        assert!(
+            scene.contains("step.stl is 12.0 mm wide"),
+            "{page}: {scene}"
+        );
+    }
+
+    // A number of the settings changes, and buttons are pressed.
+    let mut act = |name: &str, value: Option<Entry>| {
+        let elements = SHOWN.with_borrow(Clone::clone);
+        let mut found = Vec::new();
+        all(&elements, &mut found);
+        let element = found.iter().find(|element| {
+            element.text == name && !matches!(element.kind, Kind::Region { .. } | Kind::Heading)
+        });
+        let element = element.unwrap_or_else(|| panic!("there is no {name}"));
+        let key = element.key.parse().unwrap();
+        ACTS.with_borrow_mut(|acts| acts.push(Act { key, value }));
+        user.harness.run();
+    };
+    act("Process", None);
+    act("Layer height", Some(Entry::Number(0.3)));
+    act("Printer", None);
+    act("Process", None);
+    // A choice opens its list below it.
+    act("Seam", None);
+    let elements = SHOWN.with_borrow(Clone::clone);
+    let mut found = Vec::new();
+    all(&elements, &mut found);
+    let list = found.iter().position(|element| element.kind == Kind::List);
+    let list = list.expect("the list is open");
+    assert!(
+        matches!(found[list - 1].kind, Kind::Choice { is_open: true, .. }),
+        "{:?}",
+        &found[list - 1..]
+    );
+    act("Language:", None);
+    act("Español", None);
+    act("Idioma:", None);
+    act("English", None);
+    let elements = SHOWN.with_borrow(Clone::clone);
+    let mut found = Vec::new();
+    all(&elements, &mut found);
+    let height = found.iter().find(|element| {
+        element.text == "Layer height" && matches!(element.kind, Kind::Number { .. })
+    });
+    let kind = &height.expect("the setting is there").kind;
+    assert!(
+        matches!(kind, Kind::Number { value, unit, .. } if *value == 0.3 && unit == "mm"),
+        "{kind:?}"
+    );
+}
+
+#[test]
+fn the_path_advances_in_real_time() {
+    // A usual screen has many more frames in a second than the slider has steps.
+    let mut user = follow();
+    user.click("×1");
+    let place = |user: &User| {
+        let role = eframe::egui::accesskit::Role::Slider;
+        let slider = user.harness.get_by_role_and_label(role, "Time");
+        slider.accesskit_node().numeric_value().unwrap()
+    };
+    let start = place(&user);
+    user.harness.get_by_label("Play").click();
+    const FRAMES: usize = 120;
+    for _ in 0..FRAMES {
+        user.harness.step();
+    }
+    let seconds = FRAMES as f64 * f64::from(FRAME);
+    let advanced = place(&user) - start;
+    assert!(
+        (advanced - seconds).abs() < 0.15,
+        "{advanced} s in {seconds} s"
+    );
+}

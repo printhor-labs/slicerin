@@ -1,0 +1,405 @@
+//! Browser host: a canvas, with logs on the developer console.
+
+use std::sync::Arc;
+
+use eframe::egui;
+use eframe::wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
+use eframe::web_sys::{self, Blob, BlobPropertyBag, HtmlAnchorElement, HtmlInputElement, Url};
+use js_sys::{Array, Uint8Array};
+use slicerin_app::{
+    Answer, Call, Caller, Host, Job, JobRunner, Language, Message, OpenedFile, Outbox, RequestId,
+    SlicerinApp, Tool, tr,
+};
+use tracing_subscriber::{EnvFilter, prelude::*};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+
+use crate::page_tools::PageTools;
+use crate::text_view;
+use crate::worker::WorkerRunner;
+
+/// Id of the canvas in `index.html`.
+const CANVAS_ID: &str = "app";
+/// Id of the element in `index.html` that shows fatal errors.
+const ERROR_ID: &str = "error";
+/// Id of the element in `index.html` for screen readers.
+const STATUS_ID: &str = "status";
+/// Id of the hidden element that chooses files. It only exists after the first use.
+const FILES_ID: &str = "files";
+
+/// Starts the app and returns immediately; the browser then drives it.
+pub fn run() {
+    init_logging();
+    init_panic_hook();
+    tracing::info!("starting web app");
+    spawn_local(async {
+        if let Err(error) = start().await {
+            tracing::error!(?error, "the app could not start");
+            show(
+                ERROR_ID,
+                &tr(
+                    "Slicerin could not start. It needs WebGPU or WebGL 2. The browser console has the details.",
+                ),
+            );
+        }
+    });
+}
+
+async fn start() -> Result<(), JsValue> {
+    let canvas = element(CANVAS_ID)
+        .ok_or("canvas element not found")?
+        .dyn_into::<web_sys::HtmlCanvasElement>()?;
+    eframe::WebRunner::new()
+        .start(
+            canvas,
+            eframe::WebOptions::default(),
+            Box::new(|context| {
+                let make_host = |outbox| Box::new(Browser::new(outbox)) as Box<dyn Host>;
+                let app = SlicerinApp::with_context(context, make_host);
+                text_view::start(&context.egui_ctx);
+                name_text_agent();
+                if let Some(start) = element("start") {
+                    start.remove();
+                }
+                Ok(Box::new(app))
+            }),
+        )
+        .await
+}
+
+/// What the user can choose in the dialog of the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    /// Models, scans, photos and jobs.
+    Files,
+    /// A file with settings.
+    Settings,
+    /// A photo of the camera.
+    Photo,
+}
+
+/// Files through the browser and jobs in a worker.
+struct Browser {
+    outbox: Outbox,
+    claude: Caller,
+    runner: WorkerRunner,
+    /// The way to an AI assistant, if this browser has one.
+    tools: Option<PageTools>,
+}
+
+impl Browser {
+    fn new(outbox: Outbox) -> Self {
+        let runner = WorkerRunner::new(outbox.clone());
+        let claude = Caller::new(outbox.clone());
+        let tools = PageTools::find(outbox.clone());
+        listen_for_updates(outbox.clone());
+        listen_for_installs(outbox.clone());
+        Self {
+            outbox,
+            claude,
+            runner,
+            tools,
+        }
+    }
+
+    /// Reports an error of the browser.
+    fn check(&self, result: Result<(), JsValue>) {
+        if let Err(error) = result {
+            tracing::error!(?error, "the browser refused");
+            let text = "The browser refused it. Its console has the details.".to_owned();
+            self.outbox.send(Message::Failed(text));
+        }
+    }
+
+    /// Opens the dialog of the browser through a hidden element of the page. On phones, it can be
+    /// the camera instead.
+    fn click_input(&self, wanted: Wanted) -> Result<(), JsValue> {
+        let document = document().ok_or("there is no document")?;
+        if let Some(old) = element(FILES_ID) {
+            old.remove();
+        }
+        let input: HtmlInputElement = document.create_element("input")?.dyn_into()?;
+        input.set_id(FILES_ID);
+        input.set_type("file");
+        match wanted {
+            Wanted::Photo => {
+                // With `image/*`, some phones would give formats that cannot be read.
+                input.set_accept("image/jpeg");
+                input.set_attribute("capture", "environment")?;
+            }
+            Wanted::Settings => input.set_accept(".json,application/json"),
+            Wanted::Files => {
+                input.set_accept(
+                    ".stl,.3mf,.ply,.xyz,.xyzn,.pts,.asc,.txt,.csv,.json,image/jpeg,image/png",
+                );
+                input.set_multiple(true);
+            }
+        }
+        input.set_hidden(true);
+        input.set_attribute("aria-hidden", "true")?;
+        let (outbox, source) = (self.outbox.clone(), input.clone());
+        let changed = Closure::<dyn FnMut()>::new(move || {
+            let files = source.files();
+            let files = files.map(|list| (0..list.length()).filter_map(|i| list.get(i)).collect());
+            let files: Vec<web_sys::File> = files.unwrap_or_default();
+            let outbox = outbox.clone();
+            spawn_local(async move {
+                let mut opened = Vec::new();
+                for file in files {
+                    let name = file.name();
+                    match JsFuture::from(file.array_buffer()).await {
+                        Ok(buffer) => opened.push(OpenedFile {
+                            name,
+                            content: Arc::from(Uint8Array::new(&buffer).to_vec()),
+                        }),
+                        Err(_) => {
+                            let text = format!("{name}: the browser cannot read it");
+                            return outbox.send(Message::Failed(text));
+                        }
+                    }
+                }
+                outbox.send(Message::Opened(opened));
+            });
+        });
+        input.set_onchange(Some(changed.as_ref().unchecked_ref()));
+        // The browser frees it together with the element.
+        drop(changed.into_js_value());
+        let body = document.body().ok_or("the document has no body")?;
+        body.append_child(&input)?;
+        input.click();
+        Ok(())
+    }
+}
+
+/// Gives a file to the user as a download.
+fn download(name: &str, content: &[u8]) -> Result<(), JsValue> {
+    let options = BlobPropertyBag::new();
+    options.set_type("application/octet-stream");
+    let parts = Array::of1(&Uint8Array::from(content));
+    let blob = Blob::new_with_u8_array_sequence_and_options(&parts, &options)?;
+    let url = Url::create_object_url_with_blob(&blob)?;
+    let document = document().ok_or("there is no document")?;
+    let link: HtmlAnchorElement = document.create_element("a")?.dyn_into()?;
+    link.set_href(&url);
+    link.set_download(name);
+    link.click();
+    // The browser reads the content after this function, so it must stay for a while.
+    let free = Closure::once_into_js(move || Url::revoke_object_url(&url));
+    let window = web_sys::window().ok_or("there is no window")?;
+    let minute = 60_000;
+    window.set_timeout_with_callback_and_timeout_and_arguments_0(free.unchecked_ref(), minute)?;
+    Ok(())
+}
+
+impl JobRunner for Browser {
+    fn start(&mut self, job: Job) {
+        self.runner.start(job);
+    }
+
+    fn cancel(&mut self) {
+        self.runner.cancel();
+    }
+}
+
+impl Host for Browser {
+    fn choose_files(&mut self) {
+        self.check(self.click_input(Wanted::Files));
+    }
+
+    fn choose_settings(&mut self) {
+        self.check(self.click_input(Wanted::Settings));
+    }
+
+    /// Only devices with a touch screen open the camera. Others show the dialog for files.
+    fn has_camera(&self) -> bool {
+        web_sys::window().is_some_and(|window| window.navigator().max_touch_points() > 0)
+    }
+
+    fn take_photo(&mut self) {
+        self.check(self.click_input(Wanted::Photo));
+    }
+
+    fn read_dropped(&mut self, files: Vec<egui::DroppedFileHandle>) {
+        let outbox = self.outbox.clone();
+        spawn_local(async move {
+            let mut opened = Vec::new();
+            for file in files {
+                let name = file.path().to_string_lossy().into_owned();
+                match file.bytes_async().await {
+                    Ok(content) => opened.push(OpenedFile {
+                        name,
+                        content: Arc::from(content),
+                    }),
+                    Err(error) => return outbox.send(Message::Failed(format!("{name}: {error}"))),
+                }
+            }
+            outbox.send(Message::Opened(opened));
+        });
+    }
+
+    fn save_file(&mut self, name: &str, content: &[u8]) {
+        self.check(download(name, content));
+    }
+
+    fn announce(&mut self, status: &str) {
+        show(STATUS_ID, status);
+    }
+
+    fn language(&self) -> Option<String> {
+        web_sys::window()?.navigator().language()
+    }
+
+    fn use_language(&mut self, language: Language) {
+        if let Some(page) = document().and_then(|document| document.document_element()) {
+            // Failing only affects how a screen reader pronounces the texts.
+            let _ = page.set_attribute("lang", language.code());
+        }
+        text_view::translate();
+    }
+
+    fn can_install(&self) -> bool {
+        installer().is_some()
+    }
+
+    fn install(&mut self) {
+        if let Some(install) = installer() {
+            self.check(install.call0(&JsValue::NULL).map(|_| ()));
+        }
+    }
+
+    fn has_accessible_version(&self) -> bool {
+        true
+    }
+
+    fn leave_canvas(&mut self) {
+        text_view::leave_canvas();
+    }
+
+    fn guard(&mut self, has_work: bool) {
+        // Read by `web/update.js`.
+        let window = web_sys::window().map(JsValue::from).unwrap_or_default();
+        let set = js_sys::Reflect::set(&window, &"slicerinHasWork".into(), &has_work.into());
+        self.check(set.map(|_| ()));
+    }
+
+    fn reload(&mut self) {
+        let reloaded = web_sys::window().map(|window| window.location().reload());
+        if let Some(Err(error)) = reloaded {
+            tracing::error!(?error, "the page cannot be loaded again");
+        }
+    }
+
+    fn has_assistant(&self) -> bool {
+        self.tools.is_some()
+    }
+
+    fn offer(&mut self, tools: &[Tool]) {
+        if let Some(page) = &mut self.tools {
+            let offered = page.offer(tools);
+            self.check(offered);
+        }
+    }
+
+    fn answer(&mut self, id: RequestId, answer: Answer) {
+        if let Some(page) = &self.tools {
+            let answered = page.answer(id, answer);
+            self.check(answered);
+        }
+    }
+
+    fn call_claude(&mut self, call: Call) {
+        self.claude.call(call);
+    }
+
+    fn stop_claude(&mut self) {
+        self.claude.stop();
+    }
+}
+
+/// Tells the app when `web/update.js` finds a newer version. It may have done so already.
+fn listen_for_updates(outbox: Outbox) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let is_outdated = js_sys::Reflect::get(&window, &"slicerinIsOutdated".into());
+    if is_outdated.is_ok_and(|value| value.is_truthy()) {
+        outbox.send(Message::Updated);
+        return;
+    }
+    let tell = Closure::<dyn FnMut()>::new(move || outbox.send(Message::Updated));
+    let listener = tell.as_ref().unchecked_ref();
+    if let Err(error) = window.add_event_listener_with_callback("slicerin-update", listener) {
+        tracing::warn!(?error, "updates will not be noticed");
+    }
+    // It is needed as long as the page exists.
+    tell.forget();
+}
+
+/// The function of `web/install.js`, while the browser offers to install the page.
+fn installer() -> Option<js_sys::Function> {
+    let install = js_sys::Reflect::get(&web_sys::window()?.into(), &"slicerinInstall".into());
+    install.ok()?.dyn_into().ok()
+}
+
+/// Draws the button to install the app when that becomes possible.
+fn listen_for_installs(outbox: Outbox) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let wake = Closure::<dyn FnMut()>::new(move || outbox.wake());
+    let listener = wake.as_ref().unchecked_ref();
+    if let Err(error) = window.add_event_listener_with_callback("slicerin-install", listener) {
+        tracing::warn!(?error, "the page cannot be installed from the app");
+    }
+    // It is needed as long as the page exists.
+    wake.forget();
+}
+
+/// Names the hidden element with which `eframe` reads text, for assistive technologies.
+fn name_text_agent() {
+    let agent = element("drawn").and_then(|drawn| drawn.query_selector("input").ok()?);
+    if let Some(agent) = agent {
+        // Failing only leaves it without a name.
+        let _ = agent.set_attribute("aria-label", "Slicerin");
+    }
+}
+
+/// Sends logs to the console of the browser.
+pub fn init_logging() {
+    let console = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        // The browser has no system clock that the default timer can read.
+        .without_time()
+        .with_writer(tracing_web::MakeWebConsoleWriter::new());
+    tracing_subscriber::registry()
+        .with(EnvFilter::new("warn,slicerin_app=info"))
+        .with(console)
+        .init();
+}
+
+/// Tells the user about a panic, which would otherwise just freeze the page.
+///
+/// `eframe::WebRunner` adds its own hook, which logs the message and the call
+/// stack to the console and then calls this one.
+fn init_panic_hook() {
+    std::panic::set_hook(Box::new(|_| {
+        show(
+            ERROR_ID,
+            &tr("Slicerin has crashed. The browser console has the details."),
+        );
+    }));
+}
+
+/// Writes into an element of the page.
+fn show(id: &str, message: &str) {
+    if let Some(element) = element(id) {
+        element.set_text_content(Some(message));
+    }
+}
+
+fn document() -> Option<web_sys::Document> {
+    web_sys::window()?.document()
+}
+
+fn element(id: &str) -> Option<web_sys::Element> {
+    document()?.get_element_by_id(id)
+}

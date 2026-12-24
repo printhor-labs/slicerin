@@ -1,0 +1,364 @@
+//! The scene: the printer, and either the parts or their layers.
+
+mod camera;
+mod render;
+
+use std::sync::Arc;
+
+use eframe::egui::{self, CursorIcon, PointerButton, Rect, Response, Sense, Ui, pos2, vec2};
+use eframe::egui_wgpu::RenderState;
+use slicerin_engine::{Bounds3, InfiniteLine, Intersection, MachineSettings, Point3, Vec3};
+
+use crate::job::Sliced;
+use crate::language::tr;
+use crate::studio::{Part, Studio};
+use crate::theme;
+use camera::Camera;
+pub use render::BeadOptions;
+use render::{Content, Renderer, Shape};
+
+/// The scene and how the user looks at it.
+pub struct View {
+    camera: Option<Camera>,
+    renderer: Option<Renderer>,
+    /// The selected part follows the pointer.
+    drag: Option<Drag>,
+    /// The next click chooses the face that goes to the bed.
+    pub is_choosing_face: bool,
+}
+
+/// A movement of the part that has not ended.
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    /// The point where it was taken.
+    grip: Point3,
+    /// The offset when it was taken.
+    start: [f64; 2],
+    offset: [f64; 2],
+}
+
+/// Which layers of a result are visible.
+#[derive(Debug, Clone, Copy)]
+pub struct Layers<'a> {
+    /// The result.
+    pub sliced: &'a Arc<Sliced>,
+    /// How it is shown.
+    pub options: BeadOptions,
+}
+
+impl View {
+    /// Creates a view that draws with a graphics card, if there is one.
+    pub fn new(state: Option<&RenderState>) -> Self {
+        Self {
+            camera: None,
+            renderer: state.map(Renderer::new),
+            drag: None,
+            is_choosing_face: false,
+        }
+    }
+
+    /// Sees all parts, or the bed if there is none.
+    pub fn fit(&mut self, studio: &Studio) {
+        let (center, radius) = room(studio);
+        match &mut self.camera {
+            Some(camera) => camera.fit(center, radius),
+            None => self.camera = Some(Camera::new(center, radius)),
+        }
+    }
+
+    /// Looks from another direction.
+    pub fn look(&mut self, from: Vec3) {
+        if let Some(camera) = &mut self.camera {
+            camera.look(from);
+        }
+    }
+
+    /// Draws the scene in all the space there is. Without layers it shows the parts, which
+    /// the user can move.
+    pub fn show(&mut self, ui: &mut Ui, studio: &mut Studio, layers: Option<Layers>) -> Rect {
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Image, true, tr("Scene of the printer"))
+        });
+        let is_drawn = layers.is_some();
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_description(describe(studio, layers));
+        });
+        if self.camera.is_none() {
+            self.fit(studio);
+        }
+        self.use_keys(ui, &response);
+        self.interact(ui, &response, studio, !is_drawn);
+        let machine = studio.settings().machine;
+        let content = match layers {
+            Some(Layers { sliced, options }) => Content::Beads {
+                preview: Arc::clone(sliced),
+                options,
+            },
+            None => Content::Parts(self.shapes(studio, &machine)),
+        };
+        if let (Some(renderer), Some(camera)) = (&mut self.renderer, &self.camera) {
+            let scale = ui.pixels_per_point();
+            let size = [rect.width(), rect.height()].map(|side| (side * scale).round() as u32);
+            let projection = camera.matrix(aspect(rect));
+            let picture = renderer.draw(size, projection, camera.light(), &machine, &content);
+            let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            let white = egui::Color32::WHITE;
+            ui.painter().image(picture, rect, whole, white);
+        }
+        if let (Some(Layers { sliced, options }), Some(camera)) = (layers, &self.camera)
+            && let Some(point) = options.moment.and_then(|at| sliced.preview.position(at))
+            && let Some([x, y]) = camera.project(point, aspect(rect))
+        {
+            // The tip of the nozzle, always of the same size.
+            let from_center = vec2(x as f32, -y as f32) * rect.size() / 2.0;
+            let tip = rect.center() + from_center;
+            let painter = ui.painter().with_clip_rect(rect);
+            painter.circle(tip, 5.0, theme::ACCENT_SOFT, (2.0, theme::TEXT));
+        }
+        if response.has_focus() {
+            let stroke = egui::Stroke::new(2.0, theme::ACCENT);
+            let inside = egui::StrokeKind::Inside;
+            ui.painter().rect_stroke(rect, 0.0, stroke, inside);
+        }
+        rect
+    }
+
+    /// Turns the scene with the arrows and zooms with plus and minus, while it has the focus.
+    fn use_keys(&mut self, ui: &Ui, response: &Response) {
+        if !response.has_focus() {
+            return;
+        }
+        // Otherwise the arrows would go to the next widget.
+        let arrows = egui::EventFilter {
+            horizontal_arrows: true,
+            vertical_arrows: true,
+            ..egui::EventFilter::default()
+        };
+        ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, arrows));
+        /// How far an arrow turns the scene, as a movement of the pointer in points.
+        const STEP: f64 = 24.0;
+        /// One press zooms by two to the power of this.
+        const CLOSER: f64 = 0.25;
+        let count = |key| {
+            let count = |input: &mut egui::InputState| {
+                input.count_and_consume_key(egui::Modifiers::NONE, key)
+            };
+            ui.input_mut(count) as f64
+        };
+        let right = count(egui::Key::ArrowRight) - count(egui::Key::ArrowLeft);
+        let down = count(egui::Key::ArrowDown) - count(egui::Key::ArrowUp);
+        let closer = count(egui::Key::Plus) + count(egui::Key::Equals) - count(egui::Key::Minus);
+        if let Some(camera) = &mut self.camera {
+            if right != 0.0 || down != 0.0 {
+                camera.orbit(right * STEP, down * STEP);
+            }
+            if closer != 0.0 {
+                camera.zoom((closer * CLOSER).exp2());
+            }
+        }
+    }
+
+    /// What is drawn of all parts.
+    fn shapes(&self, studio: &Studio, machine: &MachineSettings) -> Vec<Shape> {
+        let selected = studio.part().map(|part| part.summary.object);
+        let shapes = studio.parts().iter().map(|part| {
+            let is_selected = Some(part.summary.object) == selected;
+            Shape {
+                triangles: Arc::clone(&part.triangles),
+                place: self.place(part, is_selected, machine),
+                color: match (part.measurements.is_inside_machine, is_selected) {
+                    (false, _) => theme::ERROR,
+                    (true, true) => theme::ACCENT,
+                    (true, false) => theme::MUTED,
+                },
+            }
+        });
+        shapes.collect()
+    }
+
+    /// Where the origin of a part is, also while it is being moved.
+    fn place(&self, part: &Part, is_selected: bool, machine: &MachineSettings) -> Point3 {
+        let drag = self.drag.filter(|_| is_selected);
+        let [x, y] = drag.map_or(part.summary.placement.offset_mm, |drag| drag.offset);
+        Point3::new(
+            machine.bed_width_mm / 2.0 + x,
+            machine.bed_depth_mm / 2.0 + y,
+            0.0,
+        )
+    }
+
+    fn interact(&mut self, ui: &Ui, response: &Response, studio: &mut Studio, can_edit: bool) {
+        let rect = response.rect;
+        let Some(mut camera) = self.camera else {
+            return;
+        };
+        let pointer = response.interact_pointer_pos();
+        let hovered = response.hover_pos();
+        let ray = |at: egui::Pos2| {
+            let from_center = (at - rect.center()) / (rect.size() / 2.0);
+            let point = [f64::from(from_center.x), -f64::from(from_center.y)];
+            camera.ray(point, aspect(rect))
+        };
+        self.is_choosing_face &= can_edit && studio.part().is_some();
+        let machine = studio.settings().machine;
+        // The nearest part below the pointer.
+        let hit = |studio: &Studio, at| {
+            let ray = ray(at);
+            let hits = studio.parts().iter().filter_map(|part| {
+                let hit = pick(part, self.place(part, false, &machine), ray)?;
+                Some((part.summary.object, hit))
+            });
+            let (object, hit) = hits.min_by(|a, b| a.1.position.total_cmp(&b.1.position))?;
+            Some((object, hit))
+        };
+
+        if self.is_choosing_face {
+            // Only the selected part, because the page is about it.
+            let selected = studio.part().map(|part| part.summary.object);
+            if let Some((object, Hit { normal, .. })) = hovered.and_then(|at| hit(studio, at))
+                && Some(object) == selected
+            {
+                ui.set_cursor_icon(CursorIcon::PointingHand);
+                if response.clicked() {
+                    studio.lay(normal);
+                    self.is_choosing_face = false;
+                }
+            }
+        } else if can_edit {
+            if response.drag_started_by(PointerButton::Primary) {
+                let origin = ui.input(|input| input.pointer.press_origin());
+                let found = origin.or(pointer).and_then(|at| hit(studio, at));
+                if let Some((object, _)) = found {
+                    studio.select(object);
+                }
+                let grip = found.map(|(_, hit)| hit.point);
+                let start = studio.part().map(|part| part.summary.placement.offset_mm);
+                self.drag = grip.zip(start).map(|(grip, start)| Drag {
+                    grip,
+                    start,
+                    offset: start,
+                });
+            } else if let Some((object, _)) = hovered.and_then(|at| hit(studio, at)) {
+                ui.set_cursor_icon(CursorIcon::Grab);
+                if response.clicked() {
+                    studio.select(object);
+                }
+            }
+        }
+        if let (Some(drag), Some(at)) = (&mut self.drag, pointer) {
+            ui.set_cursor_icon(CursorIcon::Grabbing);
+            let plane = camera.sliding_plane(drag.grip);
+            let point = plane.map(|plane| plane.intersection(ray(at), 1e-9));
+            if let Some(Intersection::Point(point)) = point {
+                let shift = point - drag.grip;
+                // Whole tenths, because nobody needs more digits.
+                let round = |value: f64| (value * 10.0).round() / 10.0;
+                let [x, y] = drag.start;
+                let offset = [round(x + shift.x), round(y + shift.y)];
+                let is_near = |value: &f64| value.abs() < 5000.0;
+                if offset.iter().all(is_near) {
+                    drag.offset = offset;
+                }
+            }
+        }
+        if response.drag_stopped()
+            && let Some(drag) = self.drag.take()
+            && let Some(part) = studio.part()
+        {
+            let mut placement = part.summary.placement;
+            placement.offset_mm = drag.offset;
+            studio.place(placement);
+        }
+
+        let moved = response.drag_delta();
+        let (right, down) = (f64::from(moved.x), f64::from(moved.y));
+        if moved != vec2(0.0, 0.0) && self.drag.is_none() {
+            let shift = ui.input(|input| input.modifiers.shift);
+            if response.dragged_by(PointerButton::Primary) && !shift {
+                camera.orbit(right, down);
+            } else {
+                camera.pan(right, down, f64::from(rect.height()));
+            }
+        }
+        if response.hovered() {
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
+            camera.zoom(f64::from((scroll * 0.003).exp() * pinch));
+        }
+        self.camera = Some(camera);
+        if response.double_clicked() {
+            self.fit(studio);
+        }
+    }
+}
+
+/// The scene in words, for people who do not see it.
+fn describe(studio: &Studio, layers: Option<Layers>) -> String {
+    if let Some(Layers { sliced, options }) = layers {
+        let [first, last] = options.layers.map(|layer| layer + 1);
+        let count = sliced.preview.layers.len();
+        return tr(&format!("layers {first} to {last} of {count}"));
+    }
+    if studio.parts().is_empty() {
+        return tr("the empty bed of the printer");
+    }
+    let parts = studio.parts().iter().map(|part| {
+        let name = &part.summary.name;
+        let [width, depth, height] = part.measurements.size_mm;
+        let [x, y] = part.summary.placement.offset_mm;
+        let text = format!(
+            "{name} is {width:.1} mm wide, {depth:.1} mm deep and {height:.1} mm high, at X {x:.1} and Y {y:.1} mm"
+        );
+        tr(&text)
+    });
+    parts.collect::<Vec<_>>().join("; ")
+}
+
+fn aspect(rect: Rect) -> f64 {
+    f64::from((rect.width() / rect.height().max(1.0)).max(1e-3))
+}
+
+/// A ball around what matters: the parts, or the bed.
+fn room(studio: &Studio) -> (Point3, f64) {
+    let machine = studio.settings().machine;
+    let [x, y] = [machine.bed_width_mm / 2.0, machine.bed_depth_mm / 2.0];
+    let boxes = studio.parts().iter().map(|part| {
+        let [dx, dy] = part.summary.placement.offset_mm;
+        let [width, depth, height] = part.measurements.size_mm;
+        let low = Point3::new(x + dx - width / 2.0, y + dy - depth / 2.0, 0.0);
+        let high = low + Vec3::new(width, depth, height);
+        Bounds3::from_point(low).union(Bounds3::from_point(high))
+    });
+    match boxes.reduce(Bounds3::union) {
+        Some(all) => (all.center(), 0.7 * all.size().norm()),
+        None => (Point3::new(x, y, 0.0), 1.1 * x.max(y)),
+    }
+}
+
+/// Where a line meets a part.
+#[derive(Debug, Clone, Copy)]
+struct Hit {
+    /// Along the line.
+    position: f64,
+    point: Point3,
+    normal: Vec3,
+}
+
+/// The first triangle of the part that a line meets.
+///
+/// All triangles are tried. That takes about a millisecond for 100,000 of them.
+fn pick(part: &Part, place: Point3, ray: InfiniteLine<Point3>) -> Option<Hit> {
+    let shift = place - Point3::ORIGIN;
+    let line = InfiniteLine::new(ray.origin() - shift, ray.direction())?;
+    let hits = part.triangles.iter().filter_map(|corners| {
+        let position = line.triangle_crossing(*corners)?;
+        (position > 0.0).then_some((position, corners))
+    });
+    let (position, [a, b, c]) = hits.min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let normal = (*b - *a).cross(*c - *a).normalized()?;
+    Some(Hit {
+        position,
+        point: ray.point_at(position),
+        normal,
+    })
+}

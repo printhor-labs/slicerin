@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1053f9aa02c29d6769a932f1cd1b8e6c30e561cf6a3c1d8a387c70bbb09d6ed6 # shrinks to curve = Nurbs(Nurbs { degree: 2, knots: [0.0, 0.0, 0.0, 0.7272571195484216, 1.0, 1.0, 1.0], points: [Point2 { x: 251.4930219917323, y: -732.9876927109051 }, Point2 { x: -428.0134715924403, y: -36.069130804908426 }, Point2 { x: -446.6035344521449, y: 262.46772307539186 }, Point2 { x: 0.0, y: 0.0 }], weights: [1.752701513835064, 1.4127900747882611, 1.0213278122114247, 0.5] }), fraction = 0.7795690532708991

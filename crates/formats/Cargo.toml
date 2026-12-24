@@ -1,0 +1,24 @@
+[package]
+name = "slicerin-formats"
+description = "Reads and writes the file formats of Slicerin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+image.workspace = true
+kamadak-exif.workspace = true
+quick-xml.workspace = true
+slicerin-kernel.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
+[lints]
+workspace = true

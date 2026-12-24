@@ -1,0 +1,315 @@
+//! From the bytes of a model to G-code, natively and in wasm.
+
+#![allow(clippy::unwrap_used)] // Also in the helpers, which clippy does not see as tests.
+
+use slicerin_engine::{
+    Bytes, ChangeSettings, DiagnosticCode, FdmSettings, Firmware, Gcode, ImportModel,
+    InfillPattern, InspectObject, ObjectId, OpenJob, PlanObjects, Role, SaveJob, Seam, Session,
+    WriteGcode,
+};
+use slicerin_gcode::{Command, Move, parse};
+use slicerin_kernel::{Bounds3, Curve};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+const CUBE: &[u8] = include_bytes!("../fixtures/cube.stl");
+const PLATE: &[u8] = include_bytes!("../fixtures/plate.stl");
+const STEP: &[u8] = include_bytes!("../fixtures/step.stl");
+/// Two posts with a bar across.
+const GATE: &[u8] = include_bytes!("../fixtures/gate.stl");
+/// A tube with a wall of 0.6 mm, and a wedge that ends in an edge.
+const THIN: &[u8] = include_bytes!("../fixtures/thin.stl");
+
+/// Two blocks, one of them turned, and a disc between them.
+const TRIO: &[u8] = include_bytes!("../fixtures/trio.3mf");
+
+fn session(model: &[u8], settings: FdmSettings) -> (Session, ObjectId) {
+    let mut session = Session::default();
+    session.run(&ChangeSettings { settings }, &()).unwrap();
+    let request = ImportModel {
+        name: "model.stl".to_owned(),
+        content: Bytes(model.to_vec()),
+        ..ImportModel::default()
+    };
+    let object = session.run(&request, &()).unwrap().objects[0].object;
+    (session, object)
+}
+
+fn write(session: &mut Session, object: ObjectId) -> Gcode {
+    let planned = session
+        .run(
+            &PlanObjects {
+                objects: vec![object],
+            },
+            &(),
+        )
+        .unwrap();
+    // These parts are so small that some layers cannot cool. Nothing else may be wrong.
+    let codes = planned.diagnostics.iter().map(|group| group.code);
+    let others: Vec<_> = codes
+        .filter(|code| *code != DiagnosticCode::ShortLayer)
+        .collect();
+    assert_eq!(others, []);
+    let plan = planned.plan;
+    session.run(&WriteGcode { plan }, &()).unwrap()
+}
+
+fn sliced(model: &[u8], change: impl Fn(&mut FdmSettings)) -> Gcode {
+    let mut settings = FdmSettings::default();
+    change(&mut settings);
+    let (mut session, object) = session(model, settings);
+    write(&mut session, object)
+}
+
+fn moves(gcode: &Gcode) -> Vec<Move> {
+    let commands = parse(&gcode.text, 1.75).unwrap();
+    let moves = commands.into_iter().filter_map(|command| match command {
+        Command::Move(found) => Some(found),
+        Command::Event(_) => None,
+    });
+    moves.collect()
+}
+
+fn coarse(settings: &mut FdmSettings) {
+    settings.process.layer_height_mm = 0.3;
+    settings.process.first_layer_height_mm = 0.3;
+    settings.process.top_layers = 2;
+    settings.process.bottom_layers = 2;
+}
+
+/// Compares G-code with a file that was reviewed. Both platforms use the same file, so
+/// they also give the same result.
+///
+/// After changing the output on purpose, write the files again with
+/// `UPDATE_GOLDEN=1 cargo test -p slicerin-tests`, and review the difference.
+fn check(name: &str, expected: &str, gcode: &Gcode) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/golden/");
+        std::fs::write(format!("{path}{name}"), &gcode.text).unwrap();
+        return;
+    }
+    // Git may change the ends of the lines.
+    let mut lines = expected.lines().zip(gcode.text.lines()).enumerate();
+    if let Some((index, (old, new))) = lines.find(|(_, (old, new))| old != new) {
+        panic!("{name}, line {}: `{new}` instead of `{old}`", index + 1);
+    }
+    let (old, new) = (expected.lines().count(), gcode.text.lines().count());
+    assert_eq!(new, old, "number of lines of {name}");
+}
+
+#[test]
+fn a_step_matches_its_golden_file() {
+    let gcode = sliced(STEP, coarse);
+    check("step.gcode", include_str!("golden/step.gcode"), &gcode);
+}
+
+#[test]
+fn a_plate_with_arcs_matches_its_golden_file() {
+    let gcode = sliced(PLATE, |settings| {
+        coarse(settings);
+        settings.machine.arcs = true;
+        settings.process.layer_height_mm = 0.4;
+        settings.process.infill_density = 0.1;
+    });
+    check("plate.gcode", include_str!("golden/plate.gcode"), &gcode);
+}
+
+#[test]
+fn a_bridge_matches_its_golden_file() {
+    let gcode = sliced(GATE, |settings| {
+        coarse(settings);
+        settings.process.infill_pattern = InfillPattern::Grid;
+        settings.process.seam = Seam::Nearest;
+        settings.material.bridge_fan_speed = 0.7;
+    });
+    check("bridge.gcode", include_str!("golden/bridge.gcode"), &gcode);
+}
+
+#[test]
+fn supports_match_their_golden_file() {
+    let gcode = sliced(GATE, |settings| {
+        coarse(settings);
+        settings.machine.firmware = Firmware::Klipper;
+        settings.process.supports = true;
+        settings.process.brim_width_mm = 2.0;
+        settings.process.seam = Seam::Aligned;
+        settings.process.infill_pattern = InfillPattern::Gyroid;
+    });
+    check(
+        "supports.gcode",
+        include_str!("golden/supports.gcode"),
+        &gcode,
+    );
+}
+
+#[test]
+fn thin_walls_match_their_golden_file() {
+    let gcode = sliced(THIN, |settings| {
+        coarse(settings);
+        settings.machine.arcs = true;
+    });
+    check("thin.gcode", include_str!("golden/thin.gcode"), &gcode);
+}
+
+/// The margin that `slicerin_fdm::plan` documents: 3 % less, or 1 % more.
+#[test]
+fn dense_parts_get_their_volume() {
+    for (model, volume) in [
+        (CUBE, 8000.0),
+        (PLATE, 7000.0),
+        (STEP, 326.4),
+        (GATE, 640.0),
+        // Its outline of 112 mm is so long for its size that the round sides of the beads
+        // matter: they leave h² (1 - π / 4) / 2 free for each mm.
+        (THIN, 154.45 - 112.0 * 0.0043 * 15.0),
+    ] {
+        let gcode = sliced(model, |settings| {
+            settings.process.infill_density = 1.0;
+            settings.process.supports = true;
+            settings.process.brim_width_mm = 3.0;
+        });
+        let deposits = gcode.report.deposits.iter();
+        let part = deposits
+            .filter(|deposit| !matches!(deposit.role, Role::Skirt | Role::Brim | Role::Support));
+        let error = part.map(|deposit| deposit.volume_mm3).sum::<f64>() / volume - 1.0;
+        assert!((-0.03..0.01).contains(&error), "{volume}: {error}");
+    }
+}
+
+/// Supports get their density, in the space between the posts without the gaps.
+#[test]
+fn supports_and_patterns_get_their_volume() {
+    let deposited = |gcode: &Gcode, role: Role| {
+        let deposits = gcode
+            .report
+            .deposits
+            .iter()
+            .filter(|found| found.role == role);
+        deposits.map(|found| found.volume_mm3).sum::<f64>()
+    };
+    let gcode = sliced(GATE, |settings| {
+        settings.process.supports = true;
+        settings.process.support_density = 0.5;
+    });
+    // 0.7 mm to each post and beyond the front and the back, and one layer below the bar.
+    let expected = 0.5 * (10.0 - 1.4) * (8.0 + 1.4) * 3.8;
+    let error = deposited(&gcode, Role::Support) / expected - 1.0;
+    assert!(error.abs() < 0.15, "{error}");
+
+    // The inside of a cube of 20 mm, without walls and 9 layers without gaps.
+    for (pattern, directions) in [
+        (InfillPattern::Lines, 1.0),
+        (InfillPattern::Grid, 2.0),
+        (InfillPattern::Gyroid, 0.0),
+    ] {
+        let gcode = sliced(CUBE, |settings| settings.process.infill_pattern = pattern);
+        let settings = FdmSettings::default().process;
+        let side = 20.0 - 2.0 * f64::from(settings.walls) * settings.bead_width_mm;
+        let solid = f64::from(settings.top_layers + settings.bottom_layers);
+        let height = 20.0 - solid * settings.layer_height_mm;
+        // The lines are connected along the sides. At 45°, each direction covers half of the
+        // outline that way.
+        let spacing =
+            settings.bead_width_mm - settings.layer_height_mm * (1.0 - std::f64::consts::FRAC_PI_4);
+        let connections = directions * spacing * 2.0 * side;
+        let expected = (settings.infill_density * side * side + connections) * height;
+        let error = deposited(&gcode, Role::Infill) / expected - 1.0;
+        assert!(error.abs() < 0.1, "{pattern:?}: {error}");
+    }
+}
+
+#[test]
+fn the_text_has_the_material_of_the_report() {
+    let gcode = sliced(CUBE, |_| {});
+    let written: f64 = moves(&gcode).iter().map(|m| m.volume).sum();
+    let expected = gcode.report.volume_mm3;
+    assert!((written - expected).abs() < 1e-3, "{written} {expected}");
+}
+
+#[test]
+fn the_part_has_its_size_in_the_middle_of_the_bed() {
+    let gcode = sliced(CUBE, |settings| settings.process.skirt_loops = 0);
+    let moves = moves(&gcode);
+    let beads = moves.iter().filter(|m| m.volume > 0.0);
+    let ends = beads.flat_map(|m| [m.curve.start(), m.curve.end()]);
+    let bounds = Bounds3::from_points(ends).unwrap();
+    // The centre lines of the outer walls are half a bead inside.
+    let (min, max) = (bounds.min(), bounds.max());
+    let half = 0.225;
+    for (found, expected) in [
+        (min.x, 100.0 + half),
+        (min.y, 100.0 + half),
+        (min.z, 0.2),
+        (max.x, 120.0 - half),
+        (max.y, 120.0 - half),
+        (max.z, 20.0),
+    ] {
+        assert!((found - expected).abs() < 2e-3, "{found} {expected}");
+    }
+}
+
+#[test]
+fn the_objects_of_a_file_are_printed_together() {
+    let mut session = Session::default();
+    let request = ImportModel {
+        name: "trio.3mf".to_owned(),
+        content: Bytes(TRIO.to_vec()),
+        ..ImportModel::default()
+    };
+    let objects = session.run(&request, &()).unwrap().objects;
+    let names: Vec<_> = objects.iter().map(|object| object.name.as_str()).collect();
+    assert_eq!(names, ["Block", "Disc", "Turned block"]);
+    let mut settings = FdmSettings::default();
+    coarse(&mut settings);
+    settings.process.infill_density = 1.0;
+    session.run(&ChangeSettings { settings }, &()).unwrap();
+    let plan = session.run(&PlanObjects::default(), &()).unwrap();
+    // The disc is higher than the blocks: 2 mm need 7 layers, and 3 mm need 10.
+    assert_eq!(plan.layers, 10);
+    let gcode = session.run(&WriteGcode { plan: plan.plan }, &()).unwrap();
+    check("trio.gcode", include_str!("golden/trio.gcode"), &gcode);
+
+    // Together they have the same outer walls as one by one, each at its place.
+    let walls = |gcode: &Gcode| {
+        let deposits = gcode.report.deposits.iter();
+        let mut walls = deposits.filter(|deposit| deposit.role == Role::OuterWall);
+        walls.next().unwrap().volume_mm3
+    };
+    let alone = objects.iter().map(|object| {
+        let request = PlanObjects {
+            objects: vec![object.object],
+        };
+        let plan = session.run(&request, &()).unwrap().plan;
+        walls(&session.run(&WriteGcode { plan }, &()).unwrap())
+    });
+    let alone: f64 = alone.sum();
+    assert!((alone - walls(&gcode)).abs() < 1e-6 * alone);
+}
+
+#[test]
+fn a_saved_job_gives_the_same_text() {
+    let mut settings = FdmSettings::default();
+    coarse(&mut settings);
+    let (mut first, object) = session(STEP, settings);
+    let expected = write(&mut first, object);
+    let job = first.run(&SaveJob {}, &()).unwrap();
+
+    let text = serde_json::to_string(&OpenJob {
+        job,
+        files: vec![Bytes(STEP.to_vec())],
+    });
+    let request: OpenJob = serde_json::from_str(&text.unwrap()).unwrap();
+    let mut second = Session::default();
+    let objects = second.run(&request, &()).unwrap().objects;
+    assert_eq!(objects[0].object, object);
+    assert_eq!(write(&mut second, object), expected);
+}
+
+#[test]
+fn inspecting_does_not_change_the_result() {
+    let (mut session, object) = session(CUBE, FdmSettings::default());
+    let found = session.run(&InspectObject { object }, &()).unwrap();
+    assert_eq!((found.volume_mm3, found.triangles), (Some(8000.0), 12));
+    assert_eq!(session.run(&SaveJob {}, &()).unwrap().objects.len(), 1);
+}

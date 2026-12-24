@@ -1,0 +1,536 @@
+// Uses the web app in a headless Chrome as a person would, without a network:
+//
+// 1. loads the page from a local server, waits until it is stored in the browser, and changes the
+//    settings;
+// 2. stops the server and loads the page again, which must keep the settings;
+// 3. opens a model, slices it, downloads the G-code and compares it with that of the command line;
+//    It does the same with the points of a scan and with photos of an object;
+// 4. cancels a larger job, starts it again, and checks that the page answers in the meantime;
+// 5. lets an assistant use the page, through a stand-in for the interface that a browser with an
+//    assistant has (WebMCP);
+// 6. lets Claude make a part in the chat. The answers come from this script, not from Anthropic, and
+//    no key is needed.
+//
+// It presses buttons in the accessible version of the page, which is made of HTML elements, and
+// checks that version with axe-core if AXE is the path of its axe.min.js.
+//
+// Usage: node tests/browser/smoke.mjs <dist> <slicerin> [folder for screenshots]
+// It needs Node.js 22 or later and Chrome; CHROME is the path of the latter.
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { extname, join, normalize, resolve } from "node:path";
+
+const [dist, cli, pictures] = process.argv.slice(2).map((path) => resolve(path));
+if (!dist || !cli) {
+  console.error("usage: node tests/browser/smoke.mjs <dist> <slicerin> [folder for screenshots]");
+  process.exit(2);
+}
+const CHROME = process.env.CHROME ?? ["/usr/bin/google-chrome", "/usr/bin/chromium",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find(existsSync);
+const FIXTURES = resolve(import.meta.dirname, "../../fixtures");
+const TIMEOUT = 90_000;
+/// The longest time without a new frame while slicing, in ms. A blocked page takes seconds.
+const LONGEST_FRAME = 700;
+
+const folder = mkdtempSync(join(tmpdir(), "slicerin-smoke-"));
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/// Points on a ring, as text. The noise repeats, so the file is always the same.
+function scan(count) {
+  let state = 1;
+  const random = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+  const lines = Array.from({ length: count }, () => {
+    const [a, b] = [2 * Math.PI * random(), 2 * Math.PI * random()];
+    const tube = 6 + 0.1 * random();
+    const radius = 18 + tube * Math.cos(b);
+    return [radius * Math.cos(a), radius * Math.sin(a), tube * Math.sin(b)].map((v) => v.toFixed(4)).join(" ");
+  });
+  return Buffer.from(lines.join("\n") + "\n");
+}
+
+function check(condition, text) {
+  if (!condition) throw new Error(text);
+  console.log(`ok: ${text}`);
+}
+
+async function until(question, text) {
+  const start = Date.now();
+  for (;;) {
+    const answer = await question();
+    if (answer) return answer;
+    if (Date.now() - start > TIMEOUT) throw new Error(`too slow: ${text}`);
+    await sleep(50);
+  }
+}
+
+// A static site in a folder, as in GitHub Pages.
+function serve() {
+  const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm",
+    ".svg": "image/svg+xml", ".png": "image/png", ".webmanifest": "application/manifest+json" };
+  const server = createServer((request, response) => {
+    const url = new URL(request.url, "http://localhost");
+    const path = url.pathname.replace(/^\/site\//, "/");
+    const file = join(dist, normalize(path === "/" ? "/index.html" : path));
+    if (!file.startsWith(dist) || !existsSync(file)) return response.writeHead(404).end();
+    response.writeHead(200, { "content-type": types[extname(file)] ?? "text/plain" });
+    // What the page finds when it asks for a newer version.
+    const isNewer = server.isNewer && url.searchParams.has("version");
+    const newer = () => readFileSync(file, "utf8").replaceAll(/(slicerin-app-)[0-9a-f]/g, "$1x").replaceAll("-x", "-0a");
+    response.end(isNewer ? newer() : readFileSync(file));
+  });
+  return new Promise((done) => server.listen(0, "127.0.0.1", () => done(server)));
+}
+
+// The DevTools protocol: https://chromedevtools.github.io/devtools-protocol/
+async function connect(profile) {
+  const file = join(profile, "DevToolsActivePort");
+  await until(() => existsSync(file) && readFileSync(file, "utf8").includes("\n"), "Chrome starts");
+  const port = readFileSync(file, "utf8").split("\n")[0];
+  const pages = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
+  const socket = new WebSocket(pages.find((page) => page.type === "page").webSocketDebuggerUrl);
+  await new Promise((done, failed) => { socket.onopen = done; socket.onerror = failed; });
+  const waiting = new Map();
+  const errors = [];
+  const finished = { count: 0 };
+  /// How many times the browser asked before it closed the page. The answer is to stay.
+  const asked = { count: 0 };
+  /// What answers in the place of Claude.
+  const claude = { requests: [], answers: [] };
+  let count = 0;
+  socket.onmessage = ({ data }) => {
+    const { id, method, params, result, error } = JSON.parse(data);
+    if (id) {
+      const { done, failed } = waiting.get(id);
+      error ? failed(new Error(error.message)) : done(result);
+    } else if (method === "Runtime.exceptionThrown") {
+      const { text, exception } = params.exceptionDetails;
+      errors.push(exception?.description ?? text);
+    } else if (method === "Fetch.requestPaused") {
+      answerForClaude(params, claude, send).catch((error) => errors.push(error.message));
+    } else if (method === "Page.javascriptDialogOpening") {
+      asked.count += params.type === "beforeunload";
+      send("Page.handleJavaScriptDialog", { accept: false }).catch((error) => errors.push(error.message));
+    } else if (method === "Browser.downloadProgress" && params.state === "completed") {
+      finished.count += 1;
+    } else if (method === "Runtime.consoleAPICalled" && params.type === "error") {
+      errors.push(params.args.map((arg) => arg.value ?? arg.description).join(" "));
+    }
+  };
+  const send = (method, params = {}) => new Promise((done, failed) => {
+    waiting.set(++count, { done, failed });
+    // A promise of the page may never end, for example when the disk is too full to store the app.
+    setTimeout(() => failed(new Error(`no answer: ${method} ${params.expression ?? ""}`)), TIMEOUT);
+    socket.send(JSON.stringify({ id: count, method, params }));
+  });
+  const run = async (expression) => {
+    const options = { expression, awaitPromise: true, returnByValue: true };
+    const { result, exceptionDetails } = await send("Runtime.evaluate", options);
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description);
+    return result.value;
+  };
+  return { send, run, errors, finished, claude, asked };
+}
+
+// Answers a request to the Messages API with the next message, as a stream of events:
+// https://platform.claude.com/docs/en/build-with-claude/streaming
+async function answerForClaude({ requestId, request }, claude, send) {
+  const base64 = (text) => Buffer.from(text).toString("base64");
+  const answer = (responseCode, type, body) => send("Fetch.fulfillRequest", { requestId, responseCode,
+    responseHeaders: Object.entries({ "content-type": type, "access-control-allow-origin": "*",
+      "access-control-allow-headers": Object.keys(request.headers).join(",") + ",authorization,content-type,"
+        + (request.headers["Access-Control-Request-Headers"] ?? ""),
+    }).map(([name, value]) => ({ name, value })), body: base64(body) });
+  if (request.method === "OPTIONS") return answer(204, "text/plain", "");
+  const parts = request.postDataEntries.map(({ bytes }) => Buffer.from(bytes, "base64"));
+  const body = JSON.parse(Buffer.concat(parts).toString());
+  claude.requests.push({ url: request.url, headers: request.headers, body });
+  const block = claude.answers.shift();
+  const isTool = block.type === "tool_use";
+  const usage = { input_tokens: 10, output_tokens: 20 };
+  const message = { id: "msg", type: "message", role: "assistant", model: body.model, content: [],
+    stop_reason: null, stop_sequence: null, usage };
+  const start = isTool ? { ...block, input: {} } : { ...block, text: "" };
+  const delta = isTool ? { type: "input_json_delta", partial_json: JSON.stringify(block.input) }
+    : { type: "text_delta", text: block.text };
+  const events = [
+    { type: "message_start", message },
+    { type: "content_block_start", index: 0, content_block: start },
+    { type: "content_block_delta", index: 0, delta },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: isTool ? "tool_use" : "end_turn", stop_sequence: null }, usage },
+    { type: "message_stop" },
+  ];
+  const text = events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+  return answer(200, "text/event-stream", text.join(""));
+}
+
+// A ring of many triangles, which takes some seconds.
+function torus(around, across) {
+  const bytes = Buffer.alloc(84 + 50 * 2 * around * across);
+  bytes.writeUInt32LE(2 * around * across, 80);
+  const point = (i, j) => {
+    const [a, b] = [(2 * Math.PI * i) / around, (2 * Math.PI * j) / across];
+    const radius = 30 + 12 * Math.cos(b);
+    return [radius * Math.cos(a), radius * Math.sin(a), 12 * Math.sin(b)];
+  };
+  let at = 84;
+  for (let i = 0; i < around; i++) {
+    for (let j = 0; j < across; j++) {
+      const [a, b, c, d] = [point(i, j), point(i + 1, j), point(i + 1, j + 1), point(i, j + 1)];
+      for (const corners of [[a, b, c], [a, c, d]]) {
+        corners.flat().forEach((value, k) => bytes.writeFloatLE(value, at + 12 + 4 * k));
+        at += 50;
+      }
+    }
+  }
+  return bytes;
+}
+
+// What a browser with an assistant offers to a page: https://webmachinelearning.github.io/webmcp/
+const ASSISTANT = `window.toolManager = {
+  tools: new Map(),
+  registerTool(tool, { signal }) {
+    this.tools.set(tool.name, tool);
+    signal.addEventListener("abort", () => this.tools.delete(tool.name));
+    return Promise.resolve();
+  },
+  use(name, input) {
+    const options = { signal: new AbortController().signal };
+    return this.tools.get(name).execute(input, options);
+  },
+};`;
+
+async function main(browser, server) {
+  const { send, run, errors, finished, claude, asked: leaving } = browser;
+  const address = `http://127.0.0.1:${server.address().port}/site/`;
+  await Promise.all(["Page", "Runtime"].map((domain) => send(`${domain}.enable`)));
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: ASSISTANT });
+  await send("Page.addScriptToEvaluateOnNewDocument", {
+    source: `localStorage.getItem("slicerin.language") ?? localStorage.setItem("slicerin.language", "en")` });
+  const downloads = join(folder, "downloads");
+  mkdirSync(downloads);
+  await send("Browser.setDownloadBehavior", { eventsEnabled: true, behavior: "allow", downloadPath: downloads });
+
+  const status = () => run("document.getElementById('status')?.textContent ?? ''");
+  const says = (text) => until(async () => (await status()).includes(text), `"${text}"`);
+  const load = async () => {
+    await send("Page.navigate", { url: address });
+    await says("Open or drop a model or a scan");
+  };
+  const picture = async (name) => {
+    if (!pictures) return;
+    mkdirSync(pictures, { recursive: true });
+    await sleep(400);
+    const { data } = await send("Page.captureScreenshot", { format: "png" });
+    writeFileSync(join(pictures, `${name}.png`), Buffer.from(data, "base64"));
+  };
+  const drop = (name, bytes) => run(`(async () => {
+    const response = await fetch("data:application/octet-stream;base64,${bytes.toString("base64")}");
+    const data = new DataTransfer();
+    data.items.add(new File([await response.arrayBuffer()], ${JSON.stringify(name)}));
+    const event = new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true });
+    document.getElementById("app").dispatchEvent(event);
+  })()`);
+  // 2 is Ctrl, and 4 is the command key of macOS.
+  const command = process.platform === "darwin" ? 4 : 2;
+  const press = async (key, code, number, modifiers = command) => {
+    const event = { key, code, modifiers, windowsVirtualKeyCode: number };
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...event });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", ...event });
+  };
+  // The other version of the page, made of elements.
+  const showText = (isText) => run(`slicerinTextView.show(${isText})`);
+  const named = (name) => `[...document.querySelectorAll("#interface button, #interface a, #interface input, #interface textarea")]
+    .find((one) => (one.labels?.[0] ?? one).textContent === ${JSON.stringify(name)})`;
+  const useNamed = async (name) => {
+    await until(() => run(`Boolean(${named(name)}?.disabled === false)`), `"${name}" can be used`);
+    await run(`${named(name)}.focus()`);
+    await run(`${named(name)}.click()`);
+    await sleep(200);
+  };
+  const writeNamed = async (name, text) => {
+    await until(() => run(`Boolean(${named(name)})`), `there is "${name}"`);
+    await run(`${named(name)}.focus()`);
+    await send("Input.insertText", { text });
+    await run(`${named(name)}.dispatchEvent(new Event("change"))`);
+    await sleep(200);
+  };
+  const pressNamed = async (name) => {
+    await showText(true);
+    await useNamed(name);
+    await showText(false);
+  };
+  const problems = [];
+  let examined = 0;
+  const examine = async (what) => {
+    if (!process.env.AXE) return;
+    if (!(await run("Boolean(window.axe)"))) await run(readFileSync(process.env.AXE, "utf8") + ";true");
+    const found = await run(`axe.run(document, { runOnly: ["wcag2a", "wcag2aa", "wcag2aaa", "wcag21a", "wcag21aa",
+      "wcag22aa", "best-practice"], rules: { "target-size": { enabled: true } } }).then(({ violations }) =>
+        violations.map(({ id, nodes }) => id + ": " + nodes.map(({ html }) => html).slice(0, 5).join(" | ")))`);
+    problems.push(...found.map((text) => `${what}: ${text}`));
+    examined += 1;
+  };
+  let used = 0;
+  const downloaded = async (name) => {
+    const file = join(downloads, name);
+    // The file may exist before Chrome has written all of it.
+    await until(() => finished.count > used && existsSync(file), `the download of ${name}`);
+    used += 1;
+    return readFileSync(file);
+  };
+
+  // Reads and uses the accessible version of all pages.
+  const readable = async () => {
+    await showText(true);
+    await until(() => run(`document.querySelectorAll("#interface main h3").length > 0`), "the page has elements");
+    check((await run(`document.getElementById("text").innerText`)).includes("plate.stl is 40.0 mm wide"),
+      "the accessible version says what the scene shows");
+    for (const page of ["Printer", "Filament", "Process", "Model"]) {
+      await useNamed(page);
+      await until(() => run(`document.title === "${page} – Slicerin"`), `the page ${page}`);
+      check(await run(`document.activeElement.textContent === "${page}"`), `the focus stays on "${page}"`);
+      await examine(`the page "${page}"`);
+      await picture(`text-${page}`);
+    }
+    await useNamed("Settings");
+    await until(() => run(`Boolean(document.activeElement.closest("[aria-modal]"))`), "the window has the focus");
+    await examine("a window");
+    await picture("text-window");
+    await useNamed("Close");
+    check(await run(`document.activeElement.textContent === "Settings"`), "the focus returns from a window");
+    await showText(false);
+  };
+
+  await load();
+  await run("navigator.serviceWorker.ready.then(() => true)");
+  await until(() => run(`caches.keys().then(async (names) => {
+    for (const name of names) if (await (await caches.open(name)).match("./")) return true;
+    return false;
+  })`), "the page is stored");
+  const settings = join(folder, "settings.json");
+  writeFileSync(settings, JSON.stringify({ process: { layer_height_mm: 0.25, walls: 3 } }));
+  await drop("settings.json", readFileSync(settings));
+  await says("The settings are those of settings.json");
+  server.isNewer = true;
+  await run(`dispatchEvent(new Event("online"))`);
+  await says("A new version of Slicerin is ready");
+  await picture("update");
+  server.isNewer = false;
+  const { installabilityErrors } = await send("Page.getInstallabilityErrors");
+  check(installabilityErrors.length === 0, `Chrome can install the page ${JSON.stringify(installabilityErrors)}`);
+  server.closeAllConnections();
+  await new Promise((done) => server.close(done));
+  await load();
+  check(true, "the page starts without a network");
+  await picture("start");
+
+  const plate = readFileSync(join(FIXTURES, "plate.stl"));
+  await drop("plate.stl", plate);
+  await says("plate.stl is on the bed");
+  await run("document.getElementById('app').focus()");
+  await picture("model");
+  await press("F6", "F6", 117, 0);
+  await until(() => run(`document.activeElement.id === "to-text"`), "F6 leads out of the canvas");
+  await picture("link");
+  await readable();
+  // The browser asks before the work is lost.
+  send("Page.reload").catch(() => {});
+  await until(() => leaving.count === 1, "the browser asks before it loads the page again");
+  check((await status()).includes("plate.stl is on the bed"), "the work stays on the page");
+  await run("document.getElementById('app').focus()");
+  await press("Enter", "Enter", 13);
+  await says("The G-code is ready");
+  await picture("layers");
+  await press("s", "KeyS", 83);
+  const found = await downloaded("plate.gcode");
+  const expected = join(folder, "expected.gcode");
+  execFileSync(cli, ["slice", join(FIXTURES, "plate.stl"), "--settings", settings, "-o", expected]);
+  check(found.equals(readFileSync(expected)), "the G-code is that of the command line, with the settings kept");
+
+  await press("z", "KeyZ", 90);
+  await drop("trio.3mf", readFileSync(join(FIXTURES, "trio.3mf")));
+  await says("The 3 parts of trio.3mf are on the bed");
+  await picture("parts");
+  await press("Enter", "Enter", 13);
+  await says("The G-code is ready");
+  await picture("parts-layers");
+  await press("s", "KeyS", 83);
+  const together = await downloaded("trio.gcode");
+  execFileSync(cli, ["slice", join(FIXTURES, "trio.3mf"), "--settings", settings, "-o", expected]);
+  check(together.equals(readFileSync(expected)), "several parts of a 3MF file give the same G-code too");
+
+  await press("z", "KeyZ", 90);
+  await drop("ring.xyz", scan(20000));
+  await says("Calculating the surface of the scan");
+  await says("ring.xyz is on the bed");
+  await picture("scan");
+  await press("Enter", "Enter", 13);
+  await says("Slicing…");
+  await says("The G-code is ready");
+  await press("s", "KeyS", 83);
+  const scanned = await downloaded("ring.gcode");
+  const points = join(folder, "ring.xyz");
+  writeFileSync(points, scan(20000));
+  execFileSync(cli, ["slice", points, "--settings", settings, "-o", expected]);
+  check(scanned.equals(readFileSync(expected)), "a scan becomes the same G-code as with the command line");
+
+  await press("z", "KeyZ", 90);
+  const photos = Array.from({ length: 20 }, (_, i) => `${String(i).padStart(2, "0")}.jpg`);
+  for (const name of photos) await drop(name, readFileSync(join(FIXTURES, "photos", name)));
+  await says("20 photos are ready");
+  await picture("photos");
+  await pressNamed("Make the part");
+  await says("Calculating the surface");
+  await says("is on the bed");
+  await picture("photographed");
+  await press("Enter", "Enter", 13);
+  await says("Slicing…");
+  await says("The G-code is ready");
+  await press("s", "KeyS", 83);
+  const photographed = await downloaded("Photographed object.gcode");
+  execFileSync(cli, ["slice", ...photos.map((name) => join(FIXTURES, "photos", name)), "--settings", settings, "-o", expected]);
+  check(photographed.equals(readFileSync(expected)), "photos become the same G-code as with the command line");
+
+  await press("z", "KeyZ", 90);
+  await drop("torus.stl", torus(300, 60));
+  await says("torus.stl is on the bed");
+  await run(`(() => {
+    const frames = window.frames_seen = { last: performance.now(), longest: 0, count: 0 };
+    const next = (now) => {
+      frames.longest = Math.max(frames.longest, now - frames.last);
+      frames.last = now;
+      frames.count += 1;
+      requestAnimationFrame(next);
+    };
+    requestAnimationFrame(next);
+  })()`);
+  await press("Enter", "Enter", 13);
+  await says("Slicing");
+  await sleep(500);
+  await press("Escape", "Escape", 27, 0);
+  await says("Slicing was cancelled");
+  check(true, "a job can be cancelled");
+  await press("Enter", "Enter", 13);
+  await says("Slicing…");
+  const start = Date.now();
+  await says("The G-code is ready");
+  const { longest, count } = await run("window.frames_seen");
+  const seconds = ((Date.now() - start) / 1000).toFixed(1);
+  console.log(`   a ring of 36,000 triangles: ${seconds} s, ${count} frames, the longest ${longest.toFixed(0)} ms`);
+  check(longest < LONGEST_FRAME, "the page answers while it slices");
+  await picture("ring");
+
+  await press("z", "KeyZ", 90);
+  await drop("step.stl", readFileSync(join(FIXTURES, "step.stl")));
+  await says("step.stl is on the bed");
+  check(await run("toolManager.tools.size") === 0, "an assistant can do nothing without permission");
+  await pressNamed("Assistant");
+  await says("The assistant of your browser can use this page now");
+  const use = (name, input = {}) => run(`toolManager.use("${name}", ${JSON.stringify(input)})`);
+  const listed = await use("list_objects");
+  const { object } = listed.result.objects.at(-1);
+  const wrong = await use("remove_object", { object: 99 });
+  check(wrong.problem.includes("there is no object 99"), "an assistant hears what is wrong");
+  await use("adjust_settings", { changes: { process: { walls: 4 } } });
+  await says("The assistant changed the document");
+  const thick = { process: { layer_height_mm: 0.4 } };
+  const alternatives = [{ name: "now" }, { name: "thick", settings: thick }];
+  const compared = await use("compare_alternatives", { alternatives });
+  const times = compared.result.alternatives.map(({ needs }) => needs.duration_s);
+  check(object > 0 && times[1] < times[0], "an assistant compares alternatives in a worker");
+  const steps = [
+    { name: "plate", do: { add: { shape: { box: { size_mm: ["length", 20, 4] } } } } },
+    { name: "hole", do: { remove: { shape: { cylinder: { radius_mm: 3, height_mm: 6 } }, at_mm: [0, 0, -1] } } },
+  ];
+  const made = await use("create_object", { name: "plate", recipe: { parameters: { length: 40 }, steps } });
+  const part = made.result.object;
+  // Round corners, a threaded hole and letters, all made in the browser.
+  const finishes = [
+    { name: "corners", do: { round: { radius_mm: 2, edges: { along: [0, 0, 1], kind: "outer" } } } },
+    { name: "thread", do: { remove: {
+      shape: { thread: { diameter_mm: 6, length_mm: 30 } }, at_mm: [12, 0, -5] } } },
+    { name: "letters", do: { add: { shape: { extrusion: {
+      outline: { text: { text: "Ñ8", height_mm: 5 } }, height_mm: 2 } }, at_mm: [-10, 0, 3] } } },
+  ];
+  const better = await use("edit_object", { object: part, steps: finishes.map((step) => ({ put: { step } })) });
+  const [corners, thread, letters] = better.result.steps.slice(-3).map((step) => step.volume_change_mm3);
+  const { defects } = better.result.measurements;
+  check(corners < 0 && thread < 0 && letters > 0 && defects.length === 0, "it gets round corners, a thread and letters");
+  await use("undo_change", {});
+  const edited = await use("edit_object", { object: part, parameters: { length: 50 } });
+  const { size_mm: size, volume_mm3: volume } = edited.result.measurements;
+  check(size[0] === 50 && Math.abs(volume - 4000 + 36 * Math.PI) < 1, "an assistant makes a part and changes it");
+  await sleep(300);
+  await picture("made");
+  await use("remove_object", { object: part });
+  const sliced = await use("slice_objects");
+  check(sliced.result.report.duration_s === times[0], "an assistant slices, and gets the same time");
+  await picture("assistant");
+
+  await send("Fetch.enable", { patterns: [{ urlPattern: "https://api.anthropic.com/*" }] });
+  const recipe = { parameters: { width: 30 }, steps: [
+    { name: "block", do: { add: { shape: { box: { size_mm: ["width", 20, 10] } } } } }] };
+  claude.answers.push(
+    { type: "tool_use", id: "toolu_1", name: "create_object", input: { name: "Block", recipe } },
+    { type: "tool_use", id: "toolu_2", name: "draw_objects", input: {} },
+    { type: "text", text: "The block is 30 mm wide." });
+  await pressNamed("Chat");
+  await picture("chat-key");
+  await showText(true);
+  await writeNamed("API key", "sk-test");
+  await useNamed("Connect");
+  await writeNamed("Message to Claude", "Make a block");
+  await examine("the chat");
+  await useNamed("Send");
+  await showText(false);
+  await until(() => claude.requests.length === 3, "Claude is asked three times");
+  await sleep(500);
+  await picture("chat");
+  const [asked, , last] = claude.requests;
+  const header = (name) => Object.entries(asked.headers).find(([key]) => key.toLowerCase() === name)?.[1];
+  check(JSON.stringify(asked.body.messages).includes("Make a block"), "the chat sends the message to Claude");
+  check(header("authorization") === "Bearer sk-test" && !JSON.stringify(asked.body).includes("sk-test"),
+    "the key is only in the header");
+  const [created, drawn] = [2, 4].map((index) => last.body.messages[index].content[0]);
+  check(!created.is_error && JSON.parse(created.content[0].text).measurements.size_mm[0] === 30,
+    "Claude makes a part in the chat");
+  check(drawn.content[0].source.media_type === "image/png", "Claude sees a picture of it");
+  const kept = await run(`JSON.stringify(Object.entries(localStorage))`);
+  check(!kept.includes("sk-test"), "the key is not kept unless the user wants it");
+
+  await showText(true);
+  await useNamed("Language: English");
+  await useNamed("Español");
+  await until(() => run(`document.documentElement.lang === "es"`), "the page speaks Spanish");
+  await examine("the page in Spanish");
+  await picture("text-spanish");
+  await showText(false);
+  await picture("spanish");
+  check(problems.length === 0, `axe finds no problem of accessibility in ${examined} pages\n${problems.join("\n")}`);
+  check(errors.length === 0, `there are no errors in the console ${errors.join("\n")}`);
+}
+
+const profile = join(folder, "profile");
+const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", "--no-first-run",
+  `--user-data-dir=${profile}`, "--window-size=1440,900", "--enable-unsafe-swiftshader",
+  ...(process.env.CI ? ["--no-sandbox"] : []), "about:blank"], { stdio: "ignore" });
+const ended = new Promise((done) => chrome.once("exit", done));
+let server;
+try {
+  server = await serve();
+  await main(await connect(profile), server);
+  console.log("The web app works.");
+} catch (error) {
+  console.error(`FAILED: ${error.message}`);
+  process.exitCode = 1;
+} finally {
+  chrome.kill();
+  await ended;
+  server?.close();
+  // Only what this script wrote.
+  rmSync(folder, { recursive: true, force: true, maxRetries: 5 });
+}
+process.exit();

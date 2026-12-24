@@ -1,0 +1,650 @@
+# Slicerin architecture
+
+Status: draft. The way from an STL file to G-code for 3D printers exists, in the command line and in the browser; see [ROADMAP.md](../ROADMAP.md) for the
+order of work. These decision records explain the reasons and alternatives:
+
+- [0001](decisions/0001-exact-kernel-and-services.md): exact numbers, hybrid solids, simulation, certified motion and services. The
+  exact numbers, the booleans built on them and the certified bounds in the plane exist. The rest does not yet.
+- [0002](decisions/0002-kernel-modules.md): one kernel with a module per engine. The existing code follows it.
+- [0003](decisions/0003-motion-and-output.md): speed planning, its certificate, and output only from verified programs.
+- [0004](decisions/0004-printing-and-services.md): how a print is planned, and how the services of `engine` work.
+- [0005](decisions/0005-browser-app.md): the browser app, its worker and its scene.
+- [0006](decisions/0006-print-quality.md): seams, cooling, travels, bridges, supports and infill patterns.
+- [0007](decisions/0007-arcs-strokes-and-several-objects.md): arcs in the sections of meshes, beads of variable width, several
+  objects and 3MF, and no native splines.
+- [0008](decisions/0008-performance.md): budgets, faster offsets, and layers shared by several workers.
+- [0015](decisions/0015-languages-access-and-updates.md): languages, the accessible version of the page, updates and Printhor.
+- [0009](decisions/0009-ai-clients.md): the MCP server, and tools of the page for the assistant of the browser.
+- [0010](decisions/0010-making-parts.md): recipes that people and AI clients can edit, and exact booleans of solids.
+- [0011](decisions/0011-finishing-and-reshaping.md): edges, threads, letters, paths and changes of surfaces.
+- [0012](decisions/0012-chat-with-claude.md): a chat with Claude in the app, with the key of the user.
+
+Slicerin turns geometry into machine motion. It targets FDM printing first, then cutting (laser, plasma, drag knife) and
+milling, at first with 3 axes and later with 5. It is written in Rust and runs entirely in the browser as WebAssembly:
+no server, no uploads. It also creates objects and reconstructs them from scans and photos, and lets an AI service
+operate it if the user chooses to.
+
+## 1. Principles
+
+1. **Readable first.** Each algorithm is a small pure function whose documentation states the formula it implements.
+2. **Curves are the truth.** Lines, arcs, Béziers and NURBS are first-class from input to G-code. A polyline is a
+   derived approximation, always produced with an explicit tolerance.
+3. **One geometric core, several processes.** Printing, cutting and milling differ in how they *plan*, not in how they
+   represent geometry or motion.
+4. **The browser is a host, not a dependency.** All logic runs and is tested natively. Only the app crate knows about
+   the web.
+5. **Deterministic.** The same input and settings produce the same bytes, natively and in wasm.
+6. **No speculative abstraction.** The design leaves room for cutting and milling, but their code is written when
+   their milestone arrives.
+7. **Grounded in the literature.** Every algorithm cites a paper or a Wikipedia article, and is compared with the state
+   of the art before it is chosen.
+8. **Services over common models.** `engine` is a set of services with typed operations. The UI, the CLI and MCP call the
+   same ones; none has its own logic.
+9. **Decisions are exact, approximations are certified.** Topology never depends on rounding, and every approximate result
+   has a known bound of its error.
+
+## 2. The unifying idea
+
+Every supported process moves a tool along a curve while it is engaged with material:
+
+| Process | Region to cover | Tool offset | Engagement along the curve |
+|---|---|---|---|
+| FDM | Inside of the section | Half a bead width, inwards | Deposits a cross-section `A(s)` |
+| Cutting | Boundary of the drawing | Half the kerf, to the waste side | Beam power or blade depth |
+| Milling | Stock minus part | Cutter radius, away from the part | Removes the swept cutter volume |
+
+All three therefore share one pipeline:
+
+```text
+ import        section           plan             post
+ bytes ──► Model ──► Region(s) ──► Program ──► G-code
+           mesh /    curves,       curves +
+           drawing   with holes    engagement
+                                      │
+                                      └──► simulate, verify, preview
+```
+
+`Program` is the central intermediate representation. Previews, time estimates, checks and G-code all read the same
+`Program`, so none of them needs to know which process produced it.
+
+A `Model` is either a `Solid` or a drawing, which is a list of `Path2`. Import, creation and reconstruction all produce one.
+
+## 3. Mathematical foundation
+
+Units are millimetres, seconds and radians throughout. Coordinates are right-handed, with Z up. Region
+boundaries keep **material on the left**: outer loops run counter-clockwise and holes clockwise.
+
+### Numbers
+
+The module `numeric` of `kernel` evaluates predicates and constructions exactly and lazily. A number is an `f64`
+interval plus the operations that produced it. If the interval does not settle a decision, the exact rational value is
+computed.
+
+- Input and output are `f64`. Every finite `f64` is an exact rational, so nothing is lost on the way in.
+- Results are rounded to `f64` only when they leave the kernel, never between two decisions.
+- Rotations are quaternions, or complex numbers in the plane, with rational components that are not normalised. Dividing by
+  their squared norm replaces the square root, so applying and composing them is exact.
+- Roots, trigonometry and intersections of free-form curves are not rational. They are enclosed in intervals that are
+  refined until the decision is certain or the tolerance is reached. The second case is reported.
+
+### Concepts
+
+| Concept | Used for |
+|---|---|
+| Points and vectors as distinct types (`p - q` is a vector; `p + q` does not compile) | Making invalid geometry unrepresentable |
+| Complex numbers (plane) and quaternions (space) | Every rotation. They compose without trigonometry and have no gimbal lock. Of unit length today, of any length once they are exact |
+| Dot and cross products, orientation predicate | Projection, turning direction, winding |
+| Level sets: a layer is `{x : h(x) = c}` with `h(x) = n · x` | Slicing. Another `h` would later give non-planar layers |
+| Projections, distances, intersections and reflections of points, lines and planes | The vocabulary in which algorithms are written |
+| Derivatives, tangent `T`, normal `N`, curvature `κ` | Offsets, feed limits, seam placement |
+| Offset curve `c(t) + d N(t)`, regular while `1 - κd > 0` | Walls, kerf compensation, cutter compensation |
+| Arc length `∫ ‖c'(t)‖ dt` | Extrusion, time, power |
+| Green's theorem: `area = ½ ∮ (x dy - y dx)` | Exact area and centroid of curved regions |
+| Divergence theorem: `volume = ⅓ ∮ x · n dS` | Mesh volume and validity |
+| Winding number | Inside/outside, unions, offset clean-up |
+
+Singular cases, such as the direction of a zero vector or the crossing of parallel lines, are part of the result type
+and never a special number. Angles come from `atan2`, which stays accurate where the arccosine does not. Matrices
+(`Affine2`, `Affine3`) appear only where a transform may also scale, shear or mirror.
+
+These identities double as test oracles. For example, the mesh volume must match the integral of its section areas, and
+the extruded volume must match `∫ A(s) ds`.
+
+## 4. Curves
+
+### 4.1 Representation
+
+```rust
+pub enum Curve2 {
+    Line(Line<Point2>),
+    Arc(Arc2),              // centre, radius, start angle, signed sweep
+    Bezier(Bezier<Point2>), // cubic
+    Nurbs(Nurbs<Point2>),   // degree, knots, control points, weights
+}
+```
+
+An enum, not a trait object: the set is closed, matches are exhaustive, and values are easy to print and serialise.
+
+- Quadratic Béziers are degree-elevated to cubic, which is exact.
+- Ellipses become rational quadratic NURBS, which is also exact.
+- Arcs could be NURBS too, but keep their own variant: their offset is exact, their length is closed-form, and
+  machines execute them natively (`G2`/`G3`).
+- All curves run over `t ∈ [0, 1]`; NURBS knots are scaled to that interval, and their ends are clamped.
+- `Bezier<P>` and `Nurbs<P>` are generic over the point type, because de Casteljau and de Boor only need affine
+  combinations. The same code serves 2D and 3D.
+
+Every curve supports: evaluate, first and second derivative, split, trim, reverse, transform, bounding box, arc length,
+closest point, Green integral, offset within a tolerance, and flatten within a tolerance. The traits `Curve` (plane and
+space) and `PlanarCurve` define these operations once, and `Curve2` forwards them to its variant. A non-uniform
+transform turns an arc into a NURBS.
+
+`Path2` is a connected sequence of curves. `Region2` is a set of closed, non-crossing loops: outer boundaries and holes.
+
+3D motion uses `Curve3` with the same four variants. Its arc carries a plane frame and an axial pitch, so it also
+represents a helix (vase mode, helical entry). A layer lifts `Curve2` into `Curve3` through its frame.
+
+### 4.2 Booleans on curves: flatten, resolve, lift
+
+Exact booleans between arbitrary NURBS are difficult to make robust. Slicerin uses an exact arrangement of straight segments to
+decide the **topology**, then restores the original **geometry**:
+
+1. **Flatten** each curve to chords within `ε`, tagging each chord with its source curve.
+2. **Resolve** the boolean exactly. Only the ends of the chords are moved to a 1 nm grid, so that ends that should coincide do. From there
+   on, crossings are exact and nothing is rounded until the result is returned (`boolean/subdivision.rs`).
+3. **Lift** each run of edges with the same tag back to a trimmed piece of its source curve. Shared endpoints are
+   refined with Newton's method on the two original curves. A test with intervals (Krawczyk, Moore) then proves that the
+   curves cross there, and only once within the distance that the chords could have moved the crossing
+   (`boolean/crossing.rs`).
+
+The first spike of this approach, with lines, arcs, `ε = 1 µm` and crossings rounded to 1 nm, gave:
+
+| Case | Result | Area error, chords only | Area error, after lifting |
+|---|---|---|---|
+| Intersection of two circles | 2 arcs | 2.5e-2 mm² | below 1e-11 mm² |
+| Inward offset that splits a dumbbell in two | 2 loops of 3 arcs | 2.5e-2 mm² each | below 2e-8 mm², the accuracy of the numerical reference |
+
+The implementation reproduces both cases. Random regions that mix the four curve types satisfy the area identities of
+the booleans.
+
+Known limits, which the implementation handles rather than hides. Each operation returns a list of notes with the
+places where the last four happen:
+
+- Two curves that coincide within a few `ε` become one: the curve that was added first is kept.
+- Parts and holes thinner than about `2 ε` are dropped.
+- At tangent curves Newton's method is ill-conditioned. If it does not converge to a point near the grid vertex, the
+  nearest points of both curves are used, which may leave a small gap.
+- Where two curves are almost parallel, or meet twice in a very short distance, a single crossing may be impossible to
+  prove. The result is the same as before, but it is reported.
+- The area of each lifted loop is compared with that of its polygon. If they differ by more than the tolerance
+  allows, the polygon is returned instead of the curves.
+
+### 4.3 Offsets
+
+An offset is a [Minkowski sum](https://en.wikipedia.org/wiki/Minkowski_addition) with a disc, or an erosion by it: the
+strip that the boundary sweeps when it moves is added to the region or removed from it.
+
+1. Offset each curve. Lines and arcs are exact. Béziers and NURBS generally have no rational offset, so they are
+   approximated by cubic Béziers, subdividing until the error is proven to be below tolerance. The error is bounded by the
+   coefficients of polynomials in the Bernstein basis, calculated with intervals, so it holds for the whole curve and
+   not only for some samples (`morphology/offset_bound.rs`).
+2. Divide the strip between each curve and its offset into triangles, all with the same orientation. Where the curve bends
+   more than the distance allows, the sides of the strip cross, so it is divided there first. Fill the wedges that
+   open at corners with arcs (or mitres where requested).
+3. Run the region and the triangles through the boolean above and keep the area with positive winding.
+
+The result carries the largest of these errors and of those of the crossings, `Resolved::error`. It does not include the
+chords: they decide which boundaries exist, so details smaller than a few `ε` may be merged or dropped.
+
+Collapsing walls, vanishing holes and splitting regions all come out of step 3 with no special cases. Using only the
+offset curves instead of the strips is simpler and common, but it is wrong where a curve bends more than the offset
+distance allows: a disc of radius 1 offset inwards by 2 would come back as a disc of radius 1.
+
+### 4.4 Where curves come from and where they go
+
+- SVG and DXF contain real curves, and they are preserved.
+- STL and most 3MF files contain only triangles, so their sections are polylines. `Region2::with_arcs` recovers arcs with
+  a proven Hausdorff distance. It improves output size and motion smoothness but cannot recover detail the mesh has
+  already lost. Béziers are not recovered, because their offsets would only be approximate; see
+  [0007](decisions/0007-arcs-strokes-and-several-objects.md).
+- Each post-processor declares which curves the machine accepts. Everything else is lowered:
+
+```text
+NURBS ──► cubic Bézier ──► arcs ──► lines
+```
+
+Exact lowering is used where possible (a non-rational NURBS splits exactly into Béziers); otherwise the tolerance applies.
+Arcs are widely supported, while splines (`G5`, `G5.2`) depend on the firmware and its configuration, so
+they are not written. Lines are always available.
+
+### 4.5 Tolerances
+
+One `Tolerance` value travels explicitly through the pipeline; there are no global epsilons.
+
+| Name | Initial default | Meaning |
+|---|---|---|
+| `grid` | 1 nm | Grid for the ends of chords in booleans, so that ends that should coincide do |
+| `chord` | 1 µm | Flattening error when resolving topology |
+| `fit` | 10 µm | Curve fitting and offset approximation |
+| `output` | 10 µm | Lowering curves for the machine |
+
+With a 1 nm grid, coordinates up to about 4500 km are whole numbers in an `f64`. Exceeding the range is an error.
+
+### 4.6 Solids
+
+A `Solid` has one topology of shells, faces, edges and vertices, and two kinds of faces:
+
+```rust
+pub enum Face {
+    Surface(TrimmedSurface), // plane, cylinder, cone, sphere, torus or NURBS, bounded by curves
+    Mesh(MeshPatch),         // triangles, from a file or a reconstruction
+}
+```
+
+- An imported STL is a solid with a single mesh face. A created part has surfaces. Both can be combined.
+- Sectioning gives exact curves from surfaces and segments from triangles, all in the same `Region2`.
+- A mesh derived from a surface keeps a reference to it and the bound of its error, so curves can be recovered.
+- Today every `Solid` is one mesh, also a created one, whose triangles are at most `fit` away from the true surface. Surfaces
+  are the open task of milestone 14.
+
+**From triangles to a solid.** An STL file repeats the corners of each triangle. Corners at most `grid` apart become one
+vertex, found with a hash table of cells. If gaps remain, only the vertices at their borders are joined, at most `fit`
+away, so closed surfaces never change. What cannot be repaired is reported with its position: holes, triangles that face
+the wrong way, edges with more than two triangles, and parts that touch at a point.
+
+**Sections.** `solid.section(frame)` cuts with any plane, and `solid.sections(frame, heights)` with many parallel ones,
+visiting each triangle only where it can be cut.
+
+1. Each vertex is compared with the plane exactly. One that lies on it counts as above, so every triangle is either not
+   cut, or cut at exactly two edges. The section at the height of a flat face is therefore the one just below it.
+2. The loop continues in the neighbour of each triangle, so it closes without comparing coordinates.
+3. At a gap, ends at most `fit` apart are joined. A line that stays open is left out and reported.
+4. The loops become a `Region2` with the rule that anything enclosed is inside, which unites parts that overlap.
+
+A crossing is calculated once per edge and rounded only then. Edges inside a flat face give no corner.
+
+**Union, intersection and difference.** `boolean/solids.rs` cuts all triangles at each other with exact numbers, triangulates each
+face again, and keeps the pieces that have the wanted volume on one side only, which it finds from the winding numbers of both
+solids. Faces in the same plane, solids that touch and surfaces that cross themselves need no special case. Only the corners of
+the result are rounded.
+
+**Making solids.** Extrusion, revolution, cones, balls and rings come from regions and profiles (`morphology/swept_solid.rs`). An
+offset is the Minkowski sum with a ball (`solid_offset.rs`). A lattice is an implicit surface turned into triangles with a
+certified bound of its error (`lattice.rs`). An outline can follow a path (`path_sweep.rs`), and a thread is a helicoid with the ISO
+profile (`thread.rs`).
+
+**Changing solids.** Edges are rounded or chamfered by adding or removing the volume next to them, one tool for each edge, joined at
+the corners (`edge_finish.rs`). `reshape.rs` moves points: it refines, deforms, simplifies and adds textures. `detail.rs`
+flattens surfaces and removes details. Decision [0011](decisions/0011-finishing-and-reshaping.md) has the reasons.
+
+**Recipes.** `engine::recipe` describes a part as named dimensions and named steps. `edit_object` replaces a dimension or a step
+and makes the part again. A model from a file is a recipe with one step, so it can be drilled or cut too. Jobs keep the recipe,
+not the triangles.
+
+## 5. Motion
+
+```rust
+pub struct Program {
+    pub steps: Vec<Step>,
+}
+
+pub enum Step {
+    Travel(Travel),           // not engaged with material
+    Work(Work),               // engaged
+    Event(Event),             // temperature, fan, dwell, homing, retraction; later tool change, spindle
+}
+
+pub struct Work {
+    pub curve: Curve3,
+    pub speed: f64,           // mm/s, if the machine allows it
+    pub engagement: Engagement,
+    pub role: Role,           // outer wall, infill, roughing... for preview and statistics
+}
+
+pub enum Engagement {
+    Deposit { width: Profile, height: f64 },
+    // Added by their milestones:
+    // Beam { power: Profile },
+    // Mill { .. },
+}
+```
+
+`Profile` is a value varying linearly with arc length, so variable-width walls need no new structure. Work offset, stock and
+tools are added to `Program` when milling needs them.
+
+For FDM, a bead of width `w` and height `h` has the cross-section `A = h(w - h) + πh²/4`. Filament advance is
+`∫ A ds` divided by the filament area. The planner stores physical bead dimensions; only the post-processor knows about `E`.
+
+### Verification
+
+`motion::verify` checks a `Program` against a `Machine`: finite values, connected curves, the work area, a nozzle that is hot
+enough, filament that is not retracted, and the certificate below. It returns all problems, or a `Verified` program with its statistics. `gcode::write`
+only accepts a `Verified` one.
+
+### Kinematics
+
+`plan_speed` in `kernel::kinematics` assigns a speed to each point of the path within the speed and acceleration of each axis
+([decision 0003](decisions/0003-motion-and-output.md)):
+
+1. Curves are divided into stretches. The direction `d` and the curvature `k` of each one are enclosed in intervals. On each
+   axis, the path takes the acceleration `d a + k v²`, which gives the largest speed `v` and change of speed `a`.
+2. At a corner, the jump `J` of the velocity is spread over a time `2h`. That takes the acceleration `J / 2h` and leaves the
+   path by `‖J‖ h / 4`, so the allowed deviation gives the largest speed there.
+3. A backward and a forward pass lower the speed where the machine could not brake or accelerate in time.
+
+The result includes a certificate: a bound, computed with intervals, of the deviation from the path and of the use of each
+limit. Jerk is not limited yet.
+
+### Output
+
+`gcode` lowers curves to lines and, if the machine accepts them, to arcs of at most half a turn, which may rise. Curves of
+other kinds become lines within `tolerance.output`, minus the rounding of the numbers. The error of rounding the filament is
+carried to the next movement, so the total is right. The parser reads the same commands back for the tests.
+
+### Simulation
+
+`motion` simulates a `Program`; the field is part of `kernel::distance` and the removal of `kernel::morphology`. Removed
+material is represented by an adaptive signed distance field: an octree that is refined only near the surface. The stock
+minus the swept cutter is a maximum of distances. That gives correct signs but only a bound of the distance, so the
+error of each cell is stored and compared with the tolerance. The part is compared with the simulated stock to find
+gouges and leftover material.
+
+## 6. Workspace
+
+```text
+slicerin/
+├── Cargo.toml            workspace
+├── ROADMAP.md
+├── docs/                 architecture, decision records
+├── crates/
+│   ├── kernel/           geometry kernel, with a module per engine
+│   ├── cam/              later: layers, passes, nesting, cutter location; shared by the processes
+│   ├── formats/          STL, 3MF  ↔  solids; PLY, XYZ  →  points; later SVG, DXF
+│   ├── motion/           Program, statistics, verification, simulation of a program
+│   ├── fdm/              FDM settings and planner
+│   ├── cut/              later
+│   ├── mill/             later
+│   ├── gcode/            Program  →  G-code dialects; parser for round-trip tests
+│   ├── reconstruct/      point clouds and photos  →  Model
+│   ├── engine/           services, document, history, jobs, progress, cancellation, stage dumps
+│   ├── cli/              native host
+│   ├── mcp/              engine operations for AI clients, through standard input and output
+│   └── app/              egui app: native window and browser
+├── tests/                cross-crate integration tests and golden files (own crate)
+└── fixtures/             small models with known properties
+```
+
+Dependencies point one way only:
+
+```text
+app, cli, mcp ──► engine ──► formats, reconstruct, fdm, cut, mill, gcode
+                             │
+             fdm, cut, mill ───────► cam, motion ──► kernel
+             gcode ────────────────► motion
+             formats, reconstruct ─────────────────► kernel
+```
+
+Process crates never depend on each other. If two need the same algorithm, it moves down into `cam`, or into `kernel` if
+it says nothing about manufacturing strategy. Crates are created when their milestone starts, not before.
+
+### The kernel
+
+Four mathematical domains are never mixed:
+
+| Domain | Question | Modules |
+|---|---|---|
+| Topology | What is connected to what, and what is inside? | `topology` |
+| Geometry | Where is it, and where do things meet? | `geometry`, `boolean`, `distance` |
+| Morphology and manufacturing | What does a tool cover, add or remove? | `morphology` |
+| Kinematics | How does it move, how fast, and does it collide? | `kinematics` |
+
+They are the engines of one crate, over a common numerical base ([decision 0002](decisions/0002-kernel-modules.md)):
+
+```text
+5  Manufacturing    cam::planar                        cam::multiaxis
+                    slicing, nesting, offset passes,   cutter location, swept volumes,
+                    cutting                            tool orientation, collision checks
+   ────────────────────────────────────────────────────────────────────────────────
+1  Interface        root of `kernel`: common types and all services
+2  Engines          kinematics
+                    morphology
+                    boolean          distance
+                    geometry
+4  Acceleration     spatial
+   Common types     primitives: Point, Vector, Transform, Tolerance
+3  Robustness       numeric          topology (needs no numbers)
+```
+
+A module only uses modules below it. `cam` decides the strategy, and takes swept volumes from `morphology` and
+collisions from `kinematics`.
+
+| Module | Services | Today | Later (milestone) |
+|---|---|---|---|
+| `numeric` | Decisions independent of rounding | Adaptive orientation, intervals, lazy exact numbers | Algebraic numbers `a + b√c` if needed |
+| `topology` | Connectivity, incidence, orientation, components, holes | Winding rules, half-edges, meshes and their defects | B-rep (14) |
+| `primitives` | Points, vectors, rotations, transforms, planes, boxes | Complete for `f64`; exact points, planes and rotations | – |
+| `spatial` | Candidates that may touch or be near | Bounding volume hierarchy, welding of points with a hash table, k-d tree of points | GPU (9), R-tree (10) |
+| `geometry` | Evaluate, split, measure and convert shapes | Curves in the plane and in space, NURBS, helices, paths, regions, solids made of triangles, arcs for polygons | Surfaces (14) |
+| `boolean` | Regularised union, intersection, difference; clipping | 2D and 3D with exact arrangements, hatching, plane sections of solids | – |
+| `distance` | Closest point, inside or outside, deviation | Point location in a region, with the winding rule of `topology`; ways around its edge; middle lines of narrow places | Distance fields (11), closest point of a mesh (12) |
+| `morphology` | Offset, Minkowski sum, swept volume, tool compensation, removed material | Offsets of curves, regions and solids; extrusion, revolution, sweeps, threads and lattices; finished edges and changed surfaces | Swept volumes of tools (11) |
+| `kinematics` | Rigid motion in time, limits, collisions | Speed along a path, with a certificate | Collisions (12), rotary axes (17) |
+
+`Tolerance` and the notes about lost accuracy are part of the interface: every service that approximates takes the first
+and returns the second.
+
+There are two levels of services. Those of the kernel are pure functions on shapes. Those of `engine`, below, are
+complete tasks on a document, and are the ones that MCP exposes.
+
+### Extending with a process
+
+Each process crate exposes its settings and one function:
+
+```rust
+pub fn plan(input: &FdmInput, settings: &FdmSettings, monitor: &dyn Monitor) -> Result<Program, PlanError>;
+```
+
+`engine` will dispatch over an enum of processes when there is a second one. There is no plugin trait: the set is small and known, and an enum
+keeps settings typed. `Monitor` is defined in `cam`. It receives progress, diagnostics and the stages of each layer, and
+answers whether the job was cancelled.
+
+`fdm` cuts the solid into layers, surrounds each connected part with walls, fills completely what the neighbouring layers
+leave uncovered, fills the rest with a pattern, and visits everything by the nearest neighbour. Decision
+[0004](decisions/0004-printing-and-services.md) explains the widths and distances of the beads, and
+[0006](decisions/0006-print-quality.md) the seams, bridges, supports, patterns, travels and cooling. All objects of a
+document are planned together: their sections are united first, so later stages know nothing about objects.
+
+### Services and common models
+
+Decided in [0001](decisions/0001-exact-kernel-and-services.md). `engine` offers services. Each groups related
+operations, and all of them share the same models.
+
+| Service | Operations | Milestone |
+|---|---|---|
+| Documents | Create, open, save, list objects, undo, redo | 6 |
+| Exchange | Import STL, 3MF, PLY and XYZ, later SVG and DXF; export 3MF and STL | 6, 15 |
+| Inspection | Measure, section, check validity, render a preview | 6 |
+| Placement | Move, rotate, scale, arrange | 7 |
+| Construction | Primitives, extrude, revolve, booleans, offset | 14 |
+| Planning | Settings, plan a job for a process; compare alternatives | 6; 13 |
+| Verification | Limits, collisions, simulation, certificates | 6, 11 |
+| Output | G-code for a machine | 6 |
+| Reconstruction | Point clouds and images to a solid | 15, 16 |
+
+| Common model | Meaning | Defined in |
+|---|---|---|
+| `Model`, `Solid`, `Region2`, `Path2` | Geometry | `kernel` |
+| `Tolerance`, `Note` | Requested accuracy, and where it was not reached | `kernel` |
+| `Program` | Machine motion | `motion` |
+| `Document` | Objects, their placement, settings and history | `engine` |
+| `Diagnostic` | A warning with a code, an object and a position | `engine` |
+
+Rules for every operation:
+
+1. It is a function from a serialisable request to a serialisable response. Both have documented fields with units and a
+   JSON Schema derived from the Rust type.
+2. It refers to objects by stable identifiers and never needs a pointer, a window or a file path of the host.
+3. It declares whether it only reads, changes the document or destroys something, and whether repeating it has a further
+   effect.
+4. A change is a command in the history, so it can be undone and replayed ([command
+   pattern](https://en.wikipedia.org/wiki/Command_pattern)).
+5. Errors say what was wrong and which values would be accepted, because the caller may be a program.
+6. Large results are returned as an identifier and a summary. The content is read separately.
+7. Long operations report progress and can be cancelled.
+
+What a host only needs to draw, `Session::triangles` and `Session::preview`, is not an operation: it consists of flat lists
+that go to the graphics card or to another thread, and are too large for JSON.
+
+Services do not call each other. Shared logic moves down to the crates below.
+
+### AI integration
+
+Decided in [0009](decisions/0009-ai-clients.md). `mcp` exposes `engine` operations as
+[Model Context Protocol](https://modelcontextprotocol.io) tools. It translates and
+validates messages, and contains no slicing logic. The correspondence is direct: an operation is a tool, its types are the
+input and output schemas, what it declares about its effects are the tool annotations, and the models are resources. Tools
+that build objects and tools that operate the program follow the same rules.
+
+- An AI service only proposes operations. They are validated, can be undone, and are recorded in the job file, so replaying a
+  job needs no AI and stays deterministic.
+- In the browser, `app` registers a safe part of the operations as tools of the page, after the user allows it.
+- AI is optional. Nothing leaves the device until the user connects a service and accepts it.
+- No tool can bypass the verification described in section 11.
+
+### Reconstruction
+
+Decided in [0013](decisions/0013-point-clouds.md) and [0014](decisions/0014-photos.md). `reconstruct` turns measurements into an
+ordinary `Model`: photos → point cloud → mesh. The rest of the pipeline does not know that a model was reconstructed. The report says which areas
+were guessed, because a plausible surface is not a measured one.
+
+| Module | Work |
+|---|---|
+| `samples` | Even density, outliers, noise, directions of the points |
+| `align` | Puts several scans together |
+| `orient` | Decides which side is the outside |
+| `field` | The function that is positive inside, on a sparse grid |
+| `surface` | The triangles where this function has its middle value |
+| `photos` | Points from photos of an object on a printed sheet: marks, cameras, matching of pairs, and what they agree on |
+
+A scan and a set of photos are shapes of a recipe. A host with workers calls `Session::defer_scans`; then an operation that needs a surface answers
+`NeedsScan` with the work to do, and the host repeats the operation when a worker has finished.
+
+## 7. Browser and native hosts
+
+The app uses `egui`/`eframe`, so the same UI runs as a native window (with an ordinary debugger) and in the browser. Decided
+in [0005](decisions/0005-browser-app.md).
+
+| Part of `app` | Contents |
+|---|---|
+| `studio` | What the user works on: a `Session`, the files, the values being edited and the latest result. No drawing |
+| `job` | `Job`, `JobRunner`, and `slice`, which repeats a job file from the start |
+| `host` | What the interface needs from its system: files and jobs. Answers arrive as messages |
+| `chat` | The conversation with Claude: what was said, which tool or call comes next. No drawing and no network |
+| `claude` | The only connection with Claude, through its SDK |
+| `ui`, `theme` | Pages and panels, in the style of Printhor Studio |
+| `view` | Camera, picking and the `wgpu` scene |
+| `native`, `thread` | The host of the native window |
+| `web`, `worker` | The host in the browser |
+| `language` | Translations of the interface; everything else is in English |
+| `accessible`, `text_view`, `web/text-view.js` | The interface as HTML elements, made from the tree of AccessKit |
+| `saved`, `ui/saved` | Settings that the user keeps under a name |
+
+- Slicing never runs on the UI thread. Natively it uses a thread; in the browser, a Web Worker with its own wasm
+  instance. Both sit behind one small `JobRunner` interface with serialised messages.
+- A busy worker cannot read messages, so cancelling in the browser terminates all of them and starts one again. Natively,
+  it sets a flag read by `Monitor`.
+- Layers are planned in groups by several threads, or by up to eight workers. Each worker opens the same job, the page gives a
+  group to whoever is free, and the first worker puts them together (`Session::prepare_plan` and `finish_plan`). This avoids
+  `SharedArrayBuffer` and the special HTTP headers it requires. Decided in [0008](decisions/0008-performance.md).
+- The page keeps the document and runs its small operations. A job goes to the worker as a job file with its models, so the
+  worker does the same as `slicerin slice --job`.
+- Files are read and saved locally through browser APIs. Settings live in browser storage. A service worker keeps the app
+  itself, so it starts without a network.
+- The preview can also follow the nozzle, by time or segment by segment. The times come from `Verified::timeline`, the same
+  motion that has the certificate.
+- The preview renders curves flattened to screen tolerance; it never modifies the `Program`.
+
+## 8. Dependencies
+
+| Crate | Purpose | Contained in |
+|---|---|---|
+| `i_overlay` | Reference for results and speed of booleans | tests of `kernel` |
+| `dashu-ratio` | Rational numbers of any size | `kernel::numeric` |
+| `schemars` | JSON Schema of the operations | `engine`, and the crates that define their types |
+| `base64` | Files inside JSON requests | `engine` |
+| `postcard` | Planned layers from one worker to another | `engine` |
+| `rmcp` | Official SDK of MCP, only as the client in tests | `mcp` |
+| `robust` | Exact orientation predicate | `kernel::numeric` |
+| `libm` | Same mathematical functions natively and in wasm | `kernel` |
+| `serde`, `serde_json` | Settings, jobs, stage dumps, worker messages | all |
+| `thiserror`, `tracing` | Errors and logs | all |
+| `eframe` | UI and rendering, with `wgpu` inside | `app` |
+| `anthropic` | Official SDK for the chat with Claude; `fetch` in wasm, `tokio` and TLS in Rust natively | `app` |
+| `futures-util` | Stops a call to Claude | `app` |
+| `image` | The icon; pictures for AI clients as PNG | `app`, `engine` |
+| `bytemuck` | Numbers as bytes for the graphics card | `app` |
+| `rfd` | File dialogs of the native window | `app` |
+| `proptest` | Property tests | dev only |
+
+`dashu-ratio`, `robust` and `eframe` were checked to compile for `wasm32-unknown-unknown`. Vector and curve types are our
+own: they are the heart of the project, must be easy to read, and no single crate covers all four curve types with typed
+points. Third-party types never appear in a public API of `kernel`.
+
+`proptest` needs `default-features = false, features = ["std"]`: its default process-forking support does not build for wasm.
+
+## 9. Debugging
+
+- **Native first.** The CLI and the native app run exactly the code that runs in the browser.
+- **Stage dumps.** `slicerin slice part.stl --dump out/ --layer 42` writes each stage (section, walls, solid, infill, bridges, supports, motion) as
+  JSON and as SVG with real curves, control points and direction arrows.
+- **Reproducible jobs.** A job file contains the settings and a reference to the input. A bug seen in the browser can be
+  exported and replayed with the CLI.
+- **Diagnostics are data.** Warnings carry a code, a layer and a position, so the UI, CLI and tests show the same thing.
+- **In the browser**, a panic hook and `tracing` write to the console, and debug builds keep symbols.
+
+## 10. Testing
+
+| Level | What | Where |
+|---|---|---|
+| Unit | Each function, against closed-form answers | next to the code |
+| Property | Invariants over random input (below) | next to the code |
+| Structure | Modules only depend on those below them | `crates/kernel/tests/layers.rs` |
+| Integration | Model → `Program` → G-code on fixtures | `tests/` |
+| Golden | Reviewed G-code of small models | `tests/golden` |
+| Parity | Native and wasm produce identical G-code | the golden tests, on both targets |
+| Interface | Pages, fields and gestures, without a window | `crates/app/tests/ui.rs` |
+| Browser | Load, slice, download and cancel, without a network | `tests/browser/smoke.mjs` |
+| Fuzz | Parsers and sections never panic on arbitrary bytes | `crates/formats/fuzz` |
+
+Core invariants:
+
+- Splitting, reversing or converting a curve preserves its points, within tolerance where the conversion is approximate.
+- Flattening error never exceeds the requested tolerance.
+- `area(A ∪ B) + area(A ∩ B) = area(A) + area(B)`.
+- A lazy decision always agrees with rational arithmetic, also for degenerate input.
+- An error never exceeds its certified bound.
+- Every point of an offset boundary lies at distance `|d|` from the original boundary, within tolerance.
+- Section areas integrate to the mesh volume.
+- Parsing the generated G-code reproduces the `Program`'s path and deposited volume within `output` tolerance.
+- No working move leaves the machine volume.
+- A simulated motion never exceeds the deviation, speed and acceleration of its certificate.
+
+Native/wasm parity needs care: `sin`, `cos` and similar functions may differ between platforms. `kernel` therefore uses
+one implementation (`libm`) everywhere, and `clippy.toml` rejects the standard ones.
+
+## 11. Safety
+
+Cutting and milling can damage machines and injure people. Before either is released, `motion` must verify that rapids
+do not cross stock, that moves stay within the machine limits, and that the spindle or beam is in the right state. A
+program that fails verification is not exported.
+
+## 12. Out of scope for now
+
+STEP input, direct machine control, and cloud features.
+
+## 13. Open decisions
+
+| Question | Current position | Decide by |
+|---|---|---|
+| First cutting technology | Laser | Milestone 10 |
+| Exact line and circle intersections (`a + b√c`) | Certified intervals are enough so far; add them if slicing needs them | Milestone 4 |
+| Own B-rep or an existing crate such as `truck` | Own topology; evaluate reusing surfaces | Milestone 14 |

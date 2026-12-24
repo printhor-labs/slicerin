@@ -1,0 +1,26 @@
+//! From photos of an object to points on its surface.
+//!
+//! 1. [`markers`]: the marks of the printed [`sheet`] under the object are found in each photo.
+//! 2. [`calibrate`]: they tell where each photo was taken, and how the [`camera`] maps space to its
+//!    pixels.
+//! 3. [`pair`]: two photos are turned so that the same place is in the same row of both.
+//! 4. [`matching`]: the place of each pixel in the other photo gives its distance.
+//! 5. [`views`]: the points of all pairs are compared, and those that others confirm are kept.
+//! 6. [`clear`]: where a photo shows the sheet, nothing can be in front of it.
+//! 7. [`object`]: they become a solid that stands on the sheet.
+
+pub mod calibrate;
+pub mod camera;
+pub mod clear;
+pub mod homography;
+pub mod markers;
+pub mod matching;
+pub mod object;
+pub mod pair;
+pub mod photo;
+pub mod picture;
+pub mod sheet;
+pub mod views;
+
+#[cfg(test)]
+mod scene;

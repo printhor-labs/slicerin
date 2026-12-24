@@ -1,0 +1,155 @@
+//! From a program to what a machine reads.
+
+use std::f64::consts::FRAC_PI_4;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use slicerin_cam::monitor::Monitor;
+use slicerin_fdm::Firmware;
+use slicerin_gcode::{Dialect, Retraction, Settings, write};
+use slicerin_kernel::Tolerance;
+use slicerin_motion::{Role, Verified};
+
+use super::{Effect, Operation, PlanId};
+use crate::error::OperationError;
+use crate::session::{Plan, Session};
+use crate::view::Preview;
+
+/// Checks that a plan is safe for its machine and measures it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyPlan {
+    /// The plan.
+    pub plan: PlanId,
+}
+
+/// Writes a plan as G-code. It is verified first, and an unsafe one is not written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WriteGcode {
+    /// The plan.
+    pub plan: PlanId,
+}
+
+/// What a plan needs. It passed all checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Report {
+    /// Estimated time, in seconds, without heating and homing. The controller of the machine
+    /// plans its own accelerations, so the real time is somewhat different.
+    pub duration_s: f64,
+    /// Length of filament, in mm.
+    pub filament_mm: f64,
+    /// Volume of material, in mm³.
+    pub volume_mm3: f64,
+    /// Material for each purpose.
+    pub deposits: Vec<Deposit>,
+    /// Length without printing, in mm.
+    pub travel_mm: f64,
+    /// The nozzle can follow the plan without leaving the path further than this, in mm.
+    pub deviation_mm: f64,
+    /// Largest speed of an axis, as a fraction of its limit.
+    pub speed_use: f64,
+    /// Largest acceleration of an axis, as a fraction of its limit.
+    pub acceleration_use: f64,
+}
+
+/// Material for one purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Deposit {
+    /// The purpose.
+    pub role: Role,
+    /// Length of the beads, in mm.
+    pub length_mm: f64,
+    /// Volume, in mm³.
+    pub volume_mm3: f64,
+}
+
+/// A program for a machine.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct Gcode {
+    /// The commands.
+    pub text: String,
+    /// What the program needs.
+    pub report: Report,
+}
+
+pub(super) fn report(verified: &Verified, filament_diameter: f64) -> Report {
+    let (statistics, certificate) = (verified.statistics(), verified.certificate());
+    let volume = statistics.total().volume;
+    let deposits = statistics.deposited.iter().map(|(&role, part)| Deposit {
+        role,
+        length_mm: part.length,
+        volume_mm3: part.volume,
+    });
+    Report {
+        duration_s: statistics.duration,
+        filament_mm: volume / (FRAC_PI_4 * filament_diameter * filament_diameter),
+        volume_mm3: volume,
+        deposits: deposits.collect(),
+        travel_mm: statistics.travel,
+        deviation_mm: certificate.deviation,
+        speed_use: certificate.speed_use,
+        acceleration_use: certificate.acceleration_use,
+    }
+}
+
+impl Operation for VerifyPlan {
+    type Response = Report;
+    const NAME: &'static str = "verify_plan";
+    const SUMMARY: &'static str = "Checks that a plan is safe for its machine and measures it.";
+    const EFFECT: Effect = Effect::ReadOnly;
+    const IS_IDEMPOTENT: bool = true;
+
+    fn run(&self, session: &mut Session, _: &dyn Monitor) -> Result<Report, OperationError> {
+        let plan = session.find_plan(self.plan)?;
+        let verified = plan.verify(&session.tolerance)?;
+        let diameter = plan.settings.material.filament_diameter_mm;
+        Ok(report(&verified, diameter))
+    }
+}
+
+impl Operation for WriteGcode {
+    type Response = Gcode;
+    const NAME: &'static str = "write_gcode";
+    const SUMMARY: &'static str = "Verifies a plan and writes it as G-code for its machine.";
+    const EFFECT: Effect = Effect::ReadOnly;
+    const IS_IDEMPOTENT: bool = true;
+
+    fn run(&self, session: &mut Session, _: &dyn Monitor) -> Result<Gcode, OperationError> {
+        let plan = session.find_plan(self.plan)?;
+        gcode(plan, &plan.verify(&session.tolerance)?, &session.tolerance)
+    }
+}
+
+fn gcode(plan: &Plan, verified: &Verified, tolerance: &Tolerance) -> Result<Gcode, OperationError> {
+    let (machine, material) = (&plan.settings.machine, &plan.settings.material);
+    let settings = Settings {
+        dialect: match machine.firmware {
+            Firmware::Marlin => Dialect::Marlin,
+            Firmware::Klipper => Dialect::Klipper,
+            Firmware::Printhor => Dialect::Printhor,
+        },
+        filament_diameter: material.filament_diameter_mm,
+        arcs: machine.arcs,
+        retraction: Retraction {
+            length: machine.retraction_length_mm,
+            speed: machine.retraction_speed_mm_s,
+        },
+    };
+    Ok(Gcode {
+        text: write(verified, &settings, tolerance)?,
+        report: report(verified, material.filament_diameter_mm),
+    })
+}
+
+impl Session {
+    /// The result of [`WriteGcode`] and what [`preview`](Self::preview) returns. Both need the
+    /// verified plan, which takes most of the time, so this is almost twice as fast.
+    pub fn write_with_preview(&self, plan: PlanId) -> Result<(Gcode, Preview), OperationError> {
+        let plan = self.find_plan(plan)?;
+        let verified = plan.verify(&self.tolerance)?;
+        let gcode = gcode(plan, &verified, &self.tolerance)?;
+        let preview = Preview::new(&verified, &plan.tops, &self.tolerance);
+        Ok((gcode, preview))
+    }
+}

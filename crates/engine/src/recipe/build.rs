@@ -1,0 +1,999 @@
+//! Makes the solid of a recipe.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::f64::consts::{PI, TAU};
+use std::sync::Arc;
+
+use slicerin_cam::monitor::Monitor;
+use slicerin_kernel::{
+    Affine3, Arc2, Bezier, Bounds3, Curve2, Deformation, EdgeKind, FillRule, Finish, Lattice,
+    LatticeKind, Line, Path2, Plane, Point2, Point3, Region2, Rotation3, SharpLine, Solid,
+    SolidError, Sweep, Thread, Tolerance, Vec2, Vec3,
+};
+
+use super::expression::{Values, is_name};
+use super::path::curves;
+use super::scan::{Cloud, PlacedFile, ReadyScan, ScanRequest, Scanned};
+use super::texture::{Side, Texture};
+use super::{
+    Action, Body, Dimension, DimensionError, EdgeName, Edges, FileReference, LatticeName, Outline,
+    Photos, Piece, Range, Recipe, Repeat, SHARP, Scan, ScanFile, ScanJob, ScanScale, Shape,
+    TextureSide,
+};
+use crate::document::Object;
+use crate::error::{OperationError, RecipeError};
+
+const MOST_STEPS: usize = 500;
+const MOST_COPIES: usize = 2000;
+pub(super) const MOST_POINTS: usize = 10_000;
+/// Triangles of a part. More would not fit into the memory of a browser.
+const MOST_TRIANGLES: usize = 3_000_000;
+/// Parts inside of parts.
+const DEEPEST: usize = 8;
+/// The largest length, in mm.
+pub(super) const FAR: f64 = 10_000.0;
+/// The smallest length that is not zero, in mm.
+const NEAR: f64 = 1e-3;
+/// Accuracy of lattices, in mm.
+const LATTICE_ACCURACY: f64 = 0.2;
+
+/// What recipes use from files.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Materials {
+    /// The objects of files.
+    pub models: Vec<Arc<Object>>,
+    /// The files with points.
+    pub clouds: Vec<Arc<Cloud>>,
+    /// The surfaces of scans that were already calculated.
+    pub scans: Vec<Arc<Scanned>>,
+}
+
+impl Materials {
+    /// Adds others, but none twice.
+    pub fn extend(&mut self, others: &Self) {
+        fn add<T>(own: &mut Vec<Arc<T>>, others: &[Arc<T>]) {
+            for other in others {
+                if !own.iter().any(|known| Arc::ptr_eq(known, other)) {
+                    own.push(Arc::clone(other));
+                }
+            }
+        }
+        add(&mut self.models, &others.models);
+        add(&mut self.clouds, &others.clouds);
+        add(&mut self.scans, &others.scans);
+    }
+}
+
+/// What is needed to make parts.
+pub(crate) struct Workshop<'a> {
+    pub materials: &'a Materials,
+    /// Surfaces of scans that something else has calculated.
+    pub ready: &'a [Arc<ReadyScan>],
+    /// Whether an error asks for a surface that is missing, instead of calculating it here.
+    pub is_deferring: bool,
+    /// The surfaces that the part uses.
+    pub used: RefCell<Vec<Arc<Scanned>>>,
+    pub tolerance: &'a Tolerance,
+    pub monitor: &'a dyn Monitor,
+}
+
+/// What a step did.
+pub(crate) struct Effect {
+    /// Volume after the step minus the volume before it, in mm³.
+    pub change: f64,
+}
+
+pub(super) type Made<T> = Result<T, RecipeError>;
+
+impl From<SolidError> for RecipeError {
+    fn from(error: SolidError) -> Self {
+        match error {
+            SolidError::Empty => Self::Nothing,
+            error => Self::Solid(error),
+        }
+    }
+}
+
+impl From<DimensionError> for RecipeError {
+    fn from(error: DimensionError) -> Self {
+        Self::Dimension(error)
+    }
+}
+
+fn within(name: &'static str, value: f64, min: f64, max: f64) -> Made<f64> {
+    // Written so that NaN is rejected too.
+    if value >= min && value <= max {
+        return Ok(value);
+    }
+    Err(RecipeError::Range {
+        name,
+        value,
+        min,
+        max,
+    })
+}
+
+/// The dimensions of a recipe as numbers.
+pub(super) struct Numbers(Values);
+
+impl Numbers {
+    pub fn number(&self, name: &'static str, value: &Dimension, min: f64, max: f64) -> Made<f64> {
+        within(name, self.0.get(value)?, min, max)
+    }
+
+    /// A length that is not zero.
+    fn length(&self, name: &'static str, value: &Dimension) -> Made<f64> {
+        self.number(name, value, NEAR, FAR)
+    }
+
+    fn count(&self, name: &'static str, value: &Dimension, min: f64) -> Made<usize> {
+        let value = self.number(name, value, min, MOST_COPIES as f64)?;
+        if value.fract() != 0.0 {
+            return Err(RecipeError::NotWhole { name, value });
+        }
+        Ok(value as usize)
+    }
+
+    pub fn vector(&self, name: &'static str, [x, y, z]: &[Dimension; 3]) -> Made<Vec3> {
+        let number = |value| self.number(name, value, -FAR, FAR);
+        Ok(Vec3::new(number(x)?, number(y)?, number(z)?))
+    }
+
+    pub fn point(&self, name: &'static str, [x, y]: &[Dimension; 2]) -> Made<Point2> {
+        let number = |value| self.number(name, value, -FAR, FAR);
+        Ok(Point2::new(number(x)?, number(y)?))
+    }
+
+    fn direction(&self, name: &'static str, value: &[Dimension; 3]) -> Made<Vec3> {
+        let vector = self.vector(name, value)?.normalized();
+        vector.ok_or(RecipeError::NoDirection(name))
+    }
+
+    /// A box, a little larger so that what lies on its border is inside.
+    fn range(&self, range: &Range) -> Made<Bounds3> {
+        const MARGIN: f64 = 0.01;
+        let from = Point3::ORIGIN + self.vector("from_mm", &range.from_mm)?;
+        let to = Point3::ORIGIN + self.vector("to_mm", &range.to_mm)?;
+        let both = Bounds3::from_point(from).union(Bounds3::from_point(to));
+        Ok(both.expanded(MARGIN).unwrap_or(both))
+    }
+
+    fn optional_range(&self, range: Option<&Range>) -> Made<Option<Bounds3>> {
+        range.map(|range| self.range(range)).transpose()
+    }
+
+    /// A rotation about an axis through the origin.
+    ///
+    /// A quarter of a turn is not a finite number of radians, so its sine and cosine are not
+    /// exactly one and zero. They are here, to keep faces that should coincide in one plane.
+    fn turn(&self, axis: &[Dimension; 3], angle: f64) -> Made<Affine3> {
+        let axis = self.vector("axis", axis)?;
+        let rotation = Rotation3::from_axis_angle(axis, angle);
+        let rotation = rotation.ok_or(RecipeError::NoDirection("axis"))?;
+        let turn = Affine3::rotation(rotation);
+        let clean = |part: f64| {
+            let whole = part.round();
+            if (part - whole).abs() < 1e-14 {
+                whole
+            } else {
+                part
+            }
+        };
+        let clean = |axis: Vec3| Vec3::new(clean(axis.x), clean(axis.y), clean(axis.z));
+        Ok(Affine3 {
+            x_axis: clean(turn.x_axis),
+            y_axis: clean(turn.y_axis),
+            z_axis: clean(turn.z_axis),
+            ..turn
+        })
+    }
+}
+
+impl Workshop<'_> {
+    /// Makes the part and tells what each step did.
+    pub fn make(&self, recipe: &Recipe) -> Result<(Solid, Vec<Effect>), OperationError> {
+        self.make_part(recipe, 0)
+    }
+
+    fn make_part(
+        &self,
+        recipe: &Recipe,
+        depth: usize,
+    ) -> Result<(Solid, Vec<Effect>), OperationError> {
+        let wrong = |step: &str, error| OperationError::Recipe {
+            step: step.to_owned(),
+            error,
+        };
+        let general = |error| wrong("", error);
+        if recipe.steps.len() > MOST_STEPS || depth > DEEPEST {
+            return Err(general(RecipeError::TooLarge));
+        }
+        if let Some(name) = recipe.parameters.keys().find(|name| !is_name(name)) {
+            return Err(general(RecipeError::Name(name.clone())));
+        }
+        let numbers = Numbers(Values::new(&recipe.parameters).map_err(|e| general(e.into()))?);
+        let mut names = BTreeSet::new();
+        let mut part: Option<Solid> = None;
+        let mut effects = Vec::new();
+        for (index, step) in recipe.steps.iter().enumerate() {
+            if self.monitor.is_cancelled() {
+                return Err(OperationError::Cancelled);
+            }
+            if depth == 0 {
+                self.monitor
+                    .progress(index as f64 / recipe.steps.len() as f64);
+            }
+            if step.name.trim().is_empty() || !names.insert(step.name.as_str()) {
+                return Err(wrong(&step.name, RecipeError::StepName));
+            }
+            let before = part.as_ref().map_or(0.0, Solid::volume);
+            let made = self.act(&step.action, part.take(), &numbers, depth);
+            let made = made.map_err(|error| match error {
+                // The deepest step says what is wrong.
+                Failure::Inner(OperationError::Recipe { step: inner, error }) => {
+                    wrong(&format!("{} > {inner}", step.name), error)
+                }
+                Failure::Inner(error) => error,
+                Failure::Here(error) => wrong(&step.name, error),
+            })?;
+            if made.mesh().triangles().len() > MOST_TRIANGLES {
+                return Err(wrong(&step.name, RecipeError::TooLarge));
+            }
+            effects.push(Effect {
+                change: made.volume() - before,
+            });
+            part = Some(made);
+        }
+        let part = part.ok_or_else(|| general(RecipeError::Nothing))?;
+        Ok((part, effects))
+    }
+
+    fn act(
+        &self,
+        action: &Action,
+        part: Option<Solid>,
+        numbers: &Numbers,
+        depth: usize,
+    ) -> Result<Solid, Failure> {
+        let tolerance = self.tolerance;
+        let Some(part) = part else {
+            let Action::Add(body) = action else {
+                return Err(RecipeError::NothingYet.into());
+            };
+            let mut copies = self.copies(body, numbers, depth)?;
+            // A model alone stays as it is in its file, even with defects.
+            return if copies.len() == 1 {
+                Ok(copies.remove(0))
+            } else {
+                Ok(Solid::united(&copies, tolerance)?)
+            };
+        };
+        // The copies may touch each other, which the arrangement resolves.
+        let joined = |body: &Body| -> Result<Solid, Failure> {
+            let mut copies = self.copies(body, numbers, depth)?;
+            if copies.len() == 1 {
+                return Ok(copies.remove(0));
+            }
+            Ok(Solid::united(&copies, tolerance)?)
+        };
+        let result = match action {
+            Action::Add(body) => part.union(&joined(body)?, tolerance)?,
+            Action::Remove(body) => part.difference(&joined(body)?, tolerance)?,
+            Action::Intersect(body) => part.intersection(&joined(body)?, tolerance)?,
+            Action::Cut { at_mm, normal } => {
+                let point = Point3::ORIGIN + numbers.vector("at_mm", at_mm)?;
+                let plane = Plane::from_normal(point, numbers.vector("normal", normal)?);
+                part.behind(plane.ok_or(RecipeError::NoDirection("normal"))?, tolerance)?
+            }
+            Action::Offset { distance_mm } => {
+                let distance = numbers.number("distance_mm", distance_mm, -FAR, FAR)?;
+                part.offset(distance, tolerance)?
+            }
+            Action::Hollow { wall_mm } => {
+                let wall = numbers.length("wall_mm", wall_mm)?;
+                part.difference(&part.offset(-wall, tolerance)?, tolerance)?
+            }
+            Action::Fill {
+                lattice,
+                cell_mm,
+                density,
+                wall_mm,
+            } => {
+                let lattice = Lattice {
+                    kind: match lattice {
+                        LatticeName::Gyroid => LatticeKind::Gyroid,
+                        LatticeName::Primitive => LatticeKind::Primitive,
+                    },
+                    cell: numbers.number("cell_mm", cell_mm, 0.5, 1000.0)?,
+                    density: numbers.number("density", density, 0.01, 0.99)?,
+                };
+                let wall = numbers.number("wall_mm", wall_mm, 0.0, FAR)?;
+                let filled = part.filled(&lattice, LATTICE_ACCURACY, tolerance)?.solid;
+                if wall < NEAR {
+                    filled
+                } else {
+                    let inner = part.offset(-wall, tolerance)?;
+                    part.difference(&inner, tolerance)?
+                        .union(&filled, tolerance)?
+                }
+            }
+            Action::Round { edges, radius_mm } => {
+                let radius = numbers.length("radius_mm", radius_mm)?;
+                let choice = Choice::new(edges, numbers)?;
+                let finish = Finish::Round(radius);
+                part.finished(finish, SHARP, |line| choice.contains(line), tolerance)?
+            }
+            Action::Chamfer { edges, distance_mm } => {
+                let distance = numbers.length("distance_mm", distance_mm)?;
+                let choice = Choice::new(edges, numbers)?;
+                let finish = Finish::Chamfer(distance);
+                part.finished(finish, SHARP, |line| choice.contains(line), tolerance)?
+            }
+            Action::Flatten {
+                at_mm,
+                normal,
+                reach_mm,
+                within,
+            } => {
+                let point = Point3::ORIGIN + numbers.vector("at_mm", at_mm)?;
+                let plane = Plane::from_normal(point, numbers.vector("normal", normal)?);
+                let plane = plane.ok_or(RecipeError::NoDirection("normal"))?;
+                let reach = numbers.length("reach_mm", reach_mm)?;
+                let within = numbers.optional_range(within.as_ref())?;
+                part.flattened(plane, reach, within, tolerance)?
+            }
+            Action::Erase { within } => part.without_details(numbers.range(within)?, tolerance)?,
+            Action::Refine {
+                accuracy_mm,
+                sharp_rad,
+            } => {
+                let accuracy = numbers.number("accuracy_mm", accuracy_mm, 1e-3, 10.0)?;
+                let sharp = numbers.number("sharp_rad", sharp_rad, 0.0, PI)?;
+                part.refined(accuracy, sharp, tolerance)?
+            }
+            Action::Simplify { error_mm } => {
+                part.simplified(numbers.length("error_mm", error_mm)?, tolerance)?
+            }
+            Action::Texture {
+                pattern,
+                size_mm,
+                depth_mm,
+                on,
+                within,
+            } => {
+                let size = numbers.number("size_mm", size_mm, 0.2, FAR)?;
+                let within = numbers.optional_range(within.as_ref())?;
+                let texture = Texture {
+                    pattern: *pattern,
+                    size,
+                    depth: numbers.number("depth_mm", depth_mm, -size, size)?,
+                    side: side(on, size, &part, within, numbers)?,
+                    within,
+                };
+                let height = |point, normal| texture.height(point, normal);
+                part.textured(texture.step(), SHARP, within, height, tolerance)?
+            }
+            Action::Twist {
+                at_mm,
+                axis,
+                angle_rad,
+            } => {
+                let (start, axis, length) = extent(&part, at_mm, axis, numbers)?;
+                let angle = numbers.number("angle_rad", angle_rad, -100.0, 100.0)?;
+                part.deformed(start, axis, Deformation::Twist(angle / length), tolerance)?
+            }
+            Action::Taper {
+                at_mm,
+                axis,
+                end_scale,
+            } => {
+                let (start, axis, length) = extent(&part, at_mm, axis, numbers)?;
+                let scale = numbers.number("end_scale", end_scale, 0.01, 100.0)?;
+                let taper = Deformation::Taper((scale - 1.0) / length);
+                part.deformed(start, axis, taper, tolerance)?
+            }
+            Action::Bend {
+                at_mm,
+                axis,
+                towards,
+                angle_rad,
+            } => {
+                let (start, axis, length) = extent(&part, at_mm, axis, numbers)?;
+                let angle = numbers.number("angle_rad", angle_rad, -TAU, TAU)?;
+                let towards = numbers.direction("towards", towards)?;
+                if towards.cross(axis).norm() < 1e-3 {
+                    return Err(RecipeError::NoDirection("towards").into());
+                }
+                let bend = Deformation::Bend(angle / length, towards);
+                part.deformed(start, axis, bend, tolerance)?
+            }
+        };
+        Ok(result)
+    }
+
+    /// A shape in all its places.
+    fn copies(&self, body: &Body, numbers: &Numbers, depth: usize) -> Result<Vec<Solid>, Failure> {
+        let mut place = Affine3::IDENTITY;
+        for turn in &body.turn {
+            let angle = numbers.number("angle_rad", &turn.angle_rad, -100.0, 100.0)?;
+            place = numbers.turn(&turn.axis, angle)? * place;
+        }
+        place = Affine3::translation(numbers.vector("at_mm", &body.at_mm)?) * place;
+        let mut places = vec![place];
+        for repeat in &body.repeat {
+            let more = moves(repeat, numbers)?;
+            if places.len() * more.len() > MOST_COPIES {
+                return Err(RecipeError::TooLarge.into());
+            }
+            let all = more
+                .iter()
+                .flat_map(|step| places.iter().map(|place| *step * *place));
+            places = all.collect();
+        }
+        let shape = self.shape(&body.shape, numbers, depth)?;
+        if shape.mesh().triangles().len() * places.len() > MOST_TRIANGLES {
+            return Err(RecipeError::TooLarge.into());
+        }
+        let placed = places.into_iter().map(|place| {
+            if place == Affine3::IDENTITY {
+                Ok(shape.clone())
+            } else {
+                Ok(shape.transformed(place, self.tolerance)?)
+            }
+        });
+        placed.collect()
+    }
+
+    fn shape(&self, shape: &Shape, numbers: &Numbers, depth: usize) -> Result<Solid, Failure> {
+        let tolerance = self.tolerance;
+        let solid = match shape {
+            Shape::Box { size_mm: [x, y, z] } => {
+                let side = |value| numbers.length("size_mm", value);
+                Solid::cuboid([side(x)?, side(y)?, side(z)?], tolerance)?
+            }
+            Shape::Cylinder {
+                radius_mm,
+                height_mm,
+            } => {
+                let radius = numbers.length("radius_mm", radius_mm)?;
+                let height = numbers.length("height_mm", height_mm)?;
+                Solid::cone(radius, radius, height, tolerance)?
+            }
+            Shape::Cone {
+                bottom_radius_mm,
+                top_radius_mm,
+                height_mm,
+            } => {
+                let bottom = numbers.number("bottom_radius_mm", bottom_radius_mm, 0.0, FAR)?;
+                let top = numbers.number("top_radius_mm", top_radius_mm, 0.0, FAR)?;
+                let height = numbers.length("height_mm", height_mm)?;
+                Solid::cone(bottom, top, height, tolerance)?
+            }
+            Shape::Sphere { radius_mm } => {
+                Solid::ball(numbers.length("radius_mm", radius_mm)?, tolerance)?
+            }
+            Shape::Torus {
+                radius_mm,
+                tube_radius_mm,
+            } => {
+                let radius = numbers.length("radius_mm", radius_mm)?;
+                let tube = numbers.length("tube_radius_mm", tube_radius_mm)?;
+                Solid::ring(radius, tube, tolerance)?
+            }
+            Shape::Extrusion { outline, height_mm } => {
+                let height = numbers.length("height_mm", height_mm)?;
+                Solid::extrusion(&area(outline, numbers, tolerance)?, height, tolerance)?
+            }
+            Shape::Revolution { outline, angle_rad } => {
+                let angle = angle_rad.as_ref();
+                let angle = angle.map(|angle| numbers.number("angle_rad", angle, NEAR, TAU));
+                let angle = angle.transpose()?.unwrap_or(TAU);
+                Solid::revolution(&area(outline, numbers, tolerance)?, angle, tolerance)?
+            }
+            Shape::Sweep {
+                outline,
+                path,
+                twist_rad,
+                end_scale,
+            } => {
+                let twist = twist_rad.as_ref();
+                let twist = twist.map(|angle| numbers.number("twist_rad", angle, -1e3, 1e3));
+                let scale = end_scale.as_ref();
+                let scale = scale.map(|scale| numbers.number("end_scale", scale, 0.01, 100.0));
+                let sweep = Sweep {
+                    twist: twist.transpose()?.unwrap_or(0.0),
+                    end_scale: scale.transpose()?.unwrap_or(1.0),
+                    ..Sweep::default()
+                };
+                let path = curves(path, numbers)?;
+                Solid::sweep(
+                    &area(outline, numbers, tolerance)?,
+                    &path,
+                    &sweep,
+                    tolerance,
+                )?
+            }
+            Shape::Thread {
+                diameter_mm,
+                length_mm,
+                pitch_mm,
+                clearance_mm,
+                left_handed,
+                lead_in,
+            } => {
+                let diameter = numbers.number("diameter_mm", diameter_mm, 1.0, 1000.0)?;
+                let pitch = match pitch_mm {
+                    Some(pitch) => numbers.number("pitch_mm", pitch, 0.1, diameter / 2.0)?,
+                    None => Thread::coarse_pitch(diameter),
+                };
+                // Further out, the thread would have no flat part inside, or none outside.
+                let most = 0.1 * pitch;
+                let thread = Thread {
+                    diameter,
+                    pitch,
+                    length: numbers.length("length_mm", length_mm)?,
+                    clearance: numbers.number("clearance_mm", clearance_mm, -most, 2.0 * most)?,
+                    is_left_handed: *left_handed,
+                    has_lead_in: *lead_in,
+                };
+                Solid::thread(&thread, tolerance)?
+            }
+            Shape::Model(model) => {
+                let mut models = self.materials.models.iter();
+                let found = models.find(|object| object.model() == Some(model));
+                let found = found.ok_or_else(|| RecipeError::NoModel {
+                    file: model.file.name.clone(),
+                })?;
+                found.solid.clone()
+            }
+            Shape::Scan(scan) => self.scan(scan, numbers)?,
+            Shape::Photos(photos) => self.photos(photos, numbers)?,
+            Shape::Part { recipe, scale } => {
+                let [low, high] = crate::Placement::SCALES;
+                for factor in scale {
+                    within("scale", *factor, low, high)?;
+                }
+                let part = self.make_part(recipe, depth + 1).map_err(Failure::Inner)?.0;
+                let [x, y, z] = *scale;
+                if *scale == [1.0; 3] {
+                    part
+                } else {
+                    part.transformed(Affine3::scale(Vec3::new(x, y, z)), tolerance)?
+                }
+            }
+        };
+        Ok(solid)
+    }
+}
+
+impl Workshop<'_> {
+    /// The surface of a scan, which is only calculated if nobody has done it before.
+    fn scan(&self, scan: &Scan, numbers: &Numbers) -> Result<Solid, Failure> {
+        const MOST_FILES: usize = 100;
+        if scan.files.is_empty() || scan.files.len() > MOST_FILES {
+            return Err(RecipeError::ScanFiles.into());
+        }
+        let unit = match &scan.scale {
+            None => 1.0,
+            Some(ScanScale::Unit(unit)) => numbers.number("unit", unit, 1e-6, 1e6)?,
+            Some(ScanScale::Distance { from, to, is_mm }) => {
+                let way = numbers.vector("to", to)? - numbers.vector("from", from)?;
+                let length = way.norm();
+                if length == 0.0 {
+                    return Err(RecipeError::NoDirection("to").into());
+                }
+                within("unit", numbers.length("is_mm", is_mm)? / length, 1e-6, 1e6)?
+            }
+        };
+        let mut files = Vec::new();
+        let mut clouds = Vec::new();
+        for ScanFile { file, turn, at_mm } in &scan.files {
+            clouds.push(self.cloud(file)?);
+            let mut place = Affine3::IDENTITY;
+            for turn in turn {
+                let angle = numbers.number("angle_rad", &turn.angle_rad, -TAU, TAU)?;
+                place = numbers.turn(&turn.axis, angle)? * place;
+            }
+            let at = numbers.vector("at_mm", at_mm)?;
+            let coordinates = |v: Vec3| [v.x, v.y, v.z];
+            files.push(PlacedFile {
+                file: file.clone(),
+                place: [place.x_axis, place.y_axis, place.z_axis, at].map(coordinates),
+            });
+        }
+        let detail = scan.detail_mm.as_ref();
+        let detail = detail.map(|detail| numbers.length("detail_mm", detail));
+        let within = numbers.optional_range(scan.within.as_ref())?;
+        let request = ScanRequest {
+            files,
+            unit,
+            detail: detail.transpose()?,
+            within: within.map(|b| [b.min(), b.max()].map(|p| [p.x, p.y, p.z])),
+            is_aligned: scan.aligned,
+            are_photos: false,
+        };
+        self.surface(request, clouds)
+    }
+
+    /// The surface of an object from photos.
+    fn photos(&self, photos: &Photos, numbers: &Numbers) -> Result<Solid, Failure> {
+        const MOST_FILES: usize = 200;
+        if photos.files.is_empty() || photos.files.len() > MOST_FILES {
+            return Err(RecipeError::PhotoFiles.into());
+        }
+        let clouds: Result<Vec<_>, _> = photos.files.iter().map(|file| self.cloud(file)).collect();
+        let files = photos.files.iter().map(|file| PlacedFile {
+            file: file.clone(),
+            place: [[0.0; 3]; 4],
+        });
+        let detail = photos.detail_mm.as_ref();
+        let detail = detail.map(|detail| numbers.length("detail_mm", detail));
+        let within = numbers.optional_range(photos.within.as_ref())?;
+        let request = ScanRequest {
+            files: files.collect(),
+            unit: 1.0,
+            detail: detail.transpose()?,
+            within: within.map(|b| [b.min(), b.max()].map(|p| [p.x, p.y, p.z])),
+            is_aligned: true,
+            are_photos: true,
+        };
+        self.surface(request, clouds?)
+    }
+
+    /// The content of a file with points or a photo.
+    fn cloud(&self, file: &FileReference) -> Result<Arc<Cloud>, RecipeError> {
+        let mut known = self.materials.clouds.iter();
+        let cloud = known.find(|cloud| cloud.file == *file);
+        cloud.cloned().ok_or_else(|| RecipeError::NoModel {
+            file: file.name.clone(),
+        })
+    }
+
+    /// The surface that a request describes, from what is known or calculated now.
+    fn surface(&self, request: ScanRequest, clouds: Vec<Arc<Cloud>>) -> Result<Solid, Failure> {
+        let known = |scanned: &&Arc<Scanned>| scanned.request == request;
+        let used = self.used.borrow().iter().find(known).cloned();
+        let known = used.or_else(|| self.materials.scans.iter().find(known).cloned());
+        let scanned = if let Some(known) = known {
+            known
+        } else {
+            let mut ready = self.ready.iter();
+            let ready = ready.find(|ready| ready.request == request);
+            let ready = if let Some(ready) = ready {
+                (**ready).clone()
+            } else {
+                let job = ScanJob::new(request, clouds.clone());
+                if self.is_deferring {
+                    return Err(Failure::Inner(OperationError::NeedsScan(Box::new(job))));
+                }
+                let made = job.run(self.tolerance, self.monitor);
+                made.map_err(|error| match error {
+                    OperationError::Recipe { error, .. } => Failure::Here(error),
+                    error => Failure::Inner(error),
+                })?
+            };
+            Arc::new(Scanned {
+                request: ready.request,
+                clouds,
+                solid: ready.solid,
+                summary: ready.summary,
+            })
+        };
+        let solid = scanned.solid.clone();
+        let mut used = self.used.borrow_mut();
+        if !used.iter().any(|other| Arc::ptr_eq(other, &scanned)) {
+            used.push(scanned);
+        }
+        Ok(solid)
+    }
+}
+
+/// Why a step does not work: here, or in a part that it uses.
+enum Failure {
+    Here(RecipeError),
+    Inner(OperationError),
+}
+
+impl<E: Into<RecipeError>> From<E> for Failure {
+    fn from(error: E) -> Self {
+        Self::Here(error.into())
+    }
+}
+
+/// The edges that a step chooses.
+struct Choice {
+    kind: EdgeName,
+    within: Option<Bounds3>,
+    along: Option<Vec3>,
+}
+
+impl Choice {
+    fn new(edges: &Edges, numbers: &Numbers) -> Made<Self> {
+        let along = edges.along.as_ref();
+        let along = along.map(|along| numbers.direction("along", along));
+        Ok(Self {
+            kind: edges.kind,
+            within: numbers.optional_range(edges.within.as_ref())?,
+            along: along.transpose()?,
+        })
+    }
+
+    fn contains(&self, line: &SharpLine) -> bool {
+        let is_kind = match self.kind {
+            EdgeName::Any => true,
+            EdgeName::Outer => line.kind == EdgeKind::Outer,
+            EdgeName::Inner => line.kind == EdgeKind::Inner,
+        };
+        let is_along = self.along.is_none_or(|along| {
+            let mut sides = line.points.windows(2).map(|pair| pair[1] - pair[0]);
+            !line.is_closed && sides.all(|side| side.cross(along).norm() < 0.02 * side.norm())
+        });
+        let within = |within: Bounds3| line.points.iter().all(|&point| within.contains(point));
+        is_kind && is_along && self.within.is_none_or(within)
+    }
+}
+
+/// The edges of a solid that a choice contains, with the dimensions of its recipe.
+pub(crate) fn chosen_lines(
+    solid: &Solid,
+    recipe: &Recipe,
+    edges: &Edges,
+    tolerance: &Tolerance,
+) -> Result<Vec<SharpLine>, RecipeError> {
+    let numbers = Numbers(Values::new(&recipe.parameters)?);
+    let choice = Choice::new(edges, &numbers)?;
+    let mut lines = solid.sharp_lines(SHARP, tolerance);
+    lines.retain(|line| choice.contains(line));
+    Ok(lines)
+}
+
+/// The start, the direction and the length of a deformation, which ends where the part ends.
+fn extent(
+    part: &Solid,
+    at: &[Dimension; 3],
+    axis: &[Dimension; 3],
+    numbers: &Numbers,
+) -> Made<(Point3, Vec3, f64)> {
+    let start = Point3::ORIGIN + numbers.vector("at_mm", at)?;
+    let axis = numbers.direction("axis", axis)?;
+    let ends = part.mesh().vertices().iter();
+    let length = ends
+        .map(|&point| (point - start).dot(axis))
+        .fold(0.0, f64::max);
+    if length < NEAR {
+        return Err(RecipeError::NothingThere);
+    }
+    Ok((start, axis, length))
+}
+
+fn side(
+    side: &TextureSide,
+    size: f64,
+    part: &Solid,
+    within: Option<Bounds3>,
+    numbers: &Numbers,
+) -> Made<Side> {
+    // Upwards on walls, and backwards on the top.
+    let up = |normal: Vec3| {
+        let up = Vec3::Z - normal * normal.z;
+        if up.norm() > 0.1 {
+            up
+        } else {
+            Vec3::Y - normal * normal.y
+        }
+    };
+    Ok(match side {
+        TextureSide::Facing { normal } => {
+            let normal = numbers.direction("normal", normal)?;
+            let up = up(normal).normalized();
+            let up = up.ok_or(RecipeError::NoDirection("normal"))?;
+            Side::Facing {
+                normal,
+                across: up.cross(normal),
+                up,
+            }
+        }
+        TextureSide::Around { axis, center_mm } => {
+            let axis = numbers.direction("axis", axis)?;
+            let center = Point3::ORIGIN + numbers.vector("center_mm", center_mm)?;
+            // Long triangles may cross the box without a corner in it.
+            let triangles = part.mesh().corners().filter(|corners| {
+                let around = Bounds3::from_points(corners.iter().copied());
+                let is_there = |within: Bounds3| around.is_some_and(|b| within.intersects(b));
+                within.is_none_or(is_there)
+            });
+            let radius = triangles.flatten().map(|p| (p - center).cross(axis).norm());
+            let radius = radius.fold(0.0, f64::max);
+            Side::Around {
+                center,
+                axis,
+                across: axis
+                    .any_perpendicular()
+                    .ok_or(RecipeError::NoDirection("axis"))?,
+                // Whole numbers, so that it closes.
+                count: (TAU * radius / size).round().max(1.0),
+            }
+        }
+    })
+}
+
+/// The transforms of all copies, the first of which changes nothing.
+fn moves(repeat: &Repeat, numbers: &Numbers) -> Made<Vec<Affine3>> {
+    let about = |center: Vec3, transform: Affine3| {
+        Affine3::translation(center) * transform * Affine3::translation(-center)
+    };
+    Ok(match repeat {
+        Repeat::Line { count, step_mm } => {
+            let step = numbers.vector("step_mm", step_mm)?;
+            let count = numbers.count("count", count, 1.0)?;
+            (0..count)
+                .map(|i| Affine3::translation(step * i as f64))
+                .collect()
+        }
+        Repeat::Circle {
+            count,
+            axis,
+            center_mm,
+            angle_rad,
+        } => {
+            let count = numbers.count("count", count, 1.0)?;
+            let center = numbers.vector("center_mm", center_mm)?;
+            let angle = match angle_rad {
+                Some(angle) => numbers.number("angle_rad", angle, -TAU, TAU)?,
+                None => TAU / count as f64,
+            };
+            let mut places = vec![Affine3::IDENTITY];
+            for i in 1..count {
+                let turn = numbers.turn(axis, angle * i as f64)?;
+                places.push(about(center, turn));
+            }
+            places
+        }
+        Repeat::Mirror { normal, center_mm } => {
+            let normal = numbers.vector("normal", normal)?.normalized();
+            let normal = normal.ok_or(RecipeError::NoDirection("normal"))?;
+            let center = numbers.vector("center_mm", center_mm)?;
+            let mirrored = |v: Vec3| v - normal * (2.0 * v.dot(normal));
+            let mirror = Affine3 {
+                x_axis: mirrored(Vec3::X),
+                y_axis: mirrored(Vec3::Y),
+                z_axis: mirrored(Vec3::Z),
+                translation: Vec3::ZERO,
+            };
+            vec![Affine3::IDENTITY, about(center, mirror)]
+        }
+    })
+}
+
+/// The area inside an outline.
+fn area(outline: &Outline, numbers: &Numbers, tolerance: &Tolerance) -> Made<Region2> {
+    let curves: Vec<Curve2> = match outline {
+        Outline::Rectangle {
+            width_mm,
+            depth_mm,
+            corner_radius_mm,
+        } => {
+            let width = numbers.length("width_mm", width_mm)?;
+            let depth = numbers.length("depth_mm", depth_mm)?;
+            let most = width.min(depth) / 2.0;
+            let radius = numbers.number("corner_radius_mm", corner_radius_mm, 0.0, most)?;
+            rounded_rectangle(width, depth, radius)
+        }
+        Outline::Circle { radius_mm } => {
+            let circle = Arc2::circle(Point2::ORIGIN, numbers.length("radius_mm", radius_mm)?);
+            circle.into_iter().map(Curve2::from).collect()
+        }
+        Outline::RegularPolygon { sides, radius_mm } => {
+            let sides = numbers.count("sides", sides, 3.0)?;
+            let radius = numbers.length("radius_mm", radius_mm)?;
+            let corner = |i: usize| {
+                let (sin, cos) = libm::sincos(TAU * i as f64 / sides as f64);
+                Point2::ORIGIN + Vec2::new(cos, sin) * radius
+            };
+            joined(&(0..sides).map(corner).collect::<Vec<_>>())
+        }
+        Outline::Polygon { points_mm } => {
+            if points_mm.len() > MOST_POINTS {
+                return Err(RecipeError::TooLarge);
+            }
+            let points = points_mm
+                .iter()
+                .map(|point| numbers.point("points_mm", point));
+            joined(&points.collect::<Made<Vec<_>>>()?)
+        }
+        Outline::Text {
+            text,
+            height_mm,
+            bolder_mm,
+            font,
+        } => {
+            let height = numbers.number("height_mm", height_mm, 0.5, 1000.0)?;
+            let bolder = numbers.number("bolder_mm", bolder_mm, -height, height)?;
+            return super::text::region(text, height, bolder, *font, tolerance);
+        }
+        Outline::Path { start_mm, pieces } => {
+            if pieces.len() > MOST_POINTS {
+                return Err(RecipeError::TooLarge);
+            }
+            let start = numbers.point("start_mm", start_mm)?;
+            let (mut place, mut curves) = (start, Vec::new());
+            for piece in pieces {
+                let (curve, end): (Curve2, Point2) = match piece {
+                    Piece::Line { to_mm } => {
+                        let end = numbers.point("to_mm", to_mm)?;
+                        (Line::new(place, end).into(), end)
+                    }
+                    Piece::Arc { through_mm, to_mm } => {
+                        let through = numbers.point("through_mm", through_mm)?;
+                        let end = numbers.point("to_mm", to_mm)?;
+                        // Three points on a line are a very flat arc.
+                        let arc = Arc2::through(place, through, end);
+                        let arc = arc.filter(|arc| arc.radius() < 100.0 * FAR);
+                        (
+                            arc.map_or_else(|| Line::new(place, end).into(), Curve2::from),
+                            end,
+                        )
+                    }
+                    Piece::Curve {
+                        from_control_mm,
+                        to_control_mm,
+                        to_mm,
+                    } => {
+                        let first = numbers.point("from_control_mm", from_control_mm)?;
+                        let second = numbers.point("to_control_mm", to_control_mm)?;
+                        let end = numbers.point("to_mm", to_mm)?;
+                        (Bezier::new([place, first, second, end]).into(), end)
+                    }
+                };
+                if place != end {
+                    curves.push(curve);
+                }
+                place = end;
+            }
+            if place != start {
+                curves.push(Line::new(place, start).into());
+            }
+            curves
+        }
+    };
+    let path = Path2::new(curves, tolerance.fit).map_err(|_| RecipeError::NoArea)?;
+    let region = Region2::from_loops(&[path], FillRule::NonZero, tolerance);
+    let region = region.map_err(|_| RecipeError::NoArea)?.region;
+    if region.is_empty() {
+        return Err(RecipeError::NoArea);
+    }
+    Ok(region)
+}
+
+/// Lines between points, back to the first one.
+fn joined(points: &[Point2]) -> Vec<Curve2> {
+    let next = points.iter().cycle().skip(1);
+    let sides = points.iter().zip(next).filter(|(start, end)| start != end);
+    sides
+        .map(|(&start, &end)| Line::new(start, end).into())
+        .collect()
+}
+
+/// A rectangle around the origin whose corners are quarters of a circle.
+fn rounded_rectangle(width: f64, depth: f64, radius: f64) -> Vec<Curve2> {
+    use std::f64::consts::FRAC_PI_2;
+    let (x, y) = (width / 2.0, depth / 2.0);
+    let corners = [(x, y), (-x, y), (-x, -y), (x, -y)];
+    if radius == 0.0 {
+        return joined(&corners.map(|(x, y)| Point2::new(x, y)));
+    }
+    let arcs = corners.into_iter().enumerate().filter_map(|(i, (x, y))| {
+        let center = Point2::new(x - radius.copysign(x), y - radius.copysign(y));
+        Arc2::new(center, radius, i as f64 * FRAC_PI_2, FRAC_PI_2).map(Curve2::from)
+    });
+    let arcs: Vec<Curve2> = arcs.collect();
+    let next = arcs.iter().cycle().skip(1);
+    let pairs = arcs.iter().zip(next).flat_map(|(arc, next)| {
+        use slicerin_kernel::Curve as _;
+        let (start, end) = (arc.end(), next.start());
+        let side = (start.distance(end) > 1e-9).then(|| Line::new(start, end).into());
+        std::iter::once(arc.clone()).chain(side)
+    });
+    pairs.collect()
+}

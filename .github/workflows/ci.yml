@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # Installs what rust-toolchain.toml asks for.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --target wasm32-unknown-unknown -- -D warnings
+
+  test-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --workspace
+
+  test-wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # Must match the wasm-bindgen version in Cargo.toml.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - run: cargo test --locked -p slicerin-app -p slicerin-cam -p slicerin-engine -p slicerin-fdm -p slicerin-formats -p slicerin-gcode -p slicerin-kernel -p slicerin-mcp -p slicerin-motion -p slicerin-reconstruct -p slicerin-tests --target wasm32-unknown-unknown
+
+  # The time and memory of slicing in wasm must stay within the budgets of
+  # docs/decisions/0008-performance.md, and for scans of 0013-point-clouds.md.
+  performance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [small, medium, large, scan, photos]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - run: cargo test --locked --release -p slicerin-tests --test performance --target wasm32-unknown-unknown ${{ matrix.model }} -- --include-ignored --nocapture
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        reader: [stl, three_mf, cloud, photo]
+    env:
+      # The sanitizer is an unstable option of the compiler.
+      RUSTC_BOOTSTRAP: 1
+    defaults:
+      run:
+        working-directory: crates/formats
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - run: mkdir -p fuzz/corpus/stl && cp ../../fixtures/*.stl fuzz/corpus/stl
+      - run: cargo fuzz run ${{ matrix.reader }} -- -max_total_time=60
+
+  build-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk@0.22.2
+      - run: trunk build --release --locked
+      # A real browser slices a model without a network and compares it with the command line.
+      # The runner has Chrome and Node.js.
+      - run: cargo build --release --locked -p slicerin-cli
+      # The standards of HTML and of accessibility, as far as programs can check them.
+      - run: npm install --prefix ${{ runner.temp }}/checks --no-audit --no-fund axe-core@4.14.1 vnu-jar@26.12.22
+      - run: java -jar ${{ runner.temp }}/checks/node_modules/vnu-jar/build/dist/vnu.jar --errors-only dist/index.html
+      - run: node tests/browser/smoke.mjs dist target/release/slicerin screenshots
+        env:
+          AXE: ${{ runner.temp }}/checks/node_modules/axe-core/axe.min.js
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots
+          path: screenshots
+          if-no-files-found: ignore

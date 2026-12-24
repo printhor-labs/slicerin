@@ -1,0 +1,88 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "tests"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+slicerin-cam = { path = "crates/cam" }
+slicerin-engine = { path = "crates/engine" }
+slicerin-fdm = { path = "crates/fdm" }
+slicerin-formats = { path = "crates/formats" }
+slicerin-gcode = { path = "crates/gcode" }
+slicerin-kernel = { path = "crates/kernel" }
+slicerin-motion = { path = "crates/motion" }
+slicerin-reconstruct = { path = "crates/reconstruct" }
+
+# The official SDK for the chat with Claude. Each target of `app` chooses its transport.
+anthropic = { version = "0.5.0", default-features = false }
+base64 = "0.23"
+bytemuck = "1.25"
+clap = { version = "4.6", features = ["derive"] }
+dashu-ratio = { version = "0.6.2", default-features = false }
+# `persistence` keeps the settings, in the browser or in a file.
+eframe = { version = "0.38.1", features = ["persistence"] }
+egui_kittest = "0.38.1"
+# The fonts of egui, also for letters on parts.
+epaint_default_fonts = "0.38.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+i_overlay = "9.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+js-sys = "0.3"
+# What cameras write into photos.
+kamadak-exif = "0.6.2"
+libm = "0.2.16"
+# Exact and compact, unlike JSON, for what goes from one worker to another.
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+# Its default features start processes, which wasm cannot do.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+quick-xml = { version = "0.43", default-features = false }
+rfd = "0.18"
+# The official SDK, only as a client in the tests of `mcp`.
+rmcp = { version = "3.17", default-features = false, features = ["client", "transport-child-process"] }
+robust = "1.2"
+# `preserve_order` keeps the settings in the order of their types.
+schemars = { version = "1.2", features = ["preserve_order"] }
+serde = { version = "1.0", features = ["derive"] }
+# `float_roundtrip` reads every number exactly, or a repeated job could give other G-code.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+sys-locale = "0.3.2"
+thiserror = "2.0"
+tokio = { version = "1", features = ["macros", "rt"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+tracing-web = "0.1.4"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+# Exact version: the wasm test runner (wasm-bindgen-cli) must match it. When
+# changing it, update README.md and .github/workflows/ci.yml too.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+wasm-bindgen-test = "0.3"
+web-sys = "0.3"
+# Only what 3MF files use, in pure Rust.
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+print_stdout = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+# Our own crates stay unoptimised and easy to step through in a debugger.
+# Dependencies are optimised, otherwise the UI is sluggish in debug builds.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Optimised, because the random tests of regions are slow otherwise. Overflow checks
+# and debug assertions stay on.
+[profile.test]
+opt-level = 2

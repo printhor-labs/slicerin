@@ -1,0 +1,10 @@
+# Lets `trunk serve` and `trunk build` run from the workspace root.
+[build]
+target = "crates/app/index.html"
+dist = "dist"
+# Relative addresses, so that it works in any folder of a site.
+public_url = "./"
+
+[serve]
+# A new build would take the work on the open page away. The page says itself that there is one.
+no_autoreload = true

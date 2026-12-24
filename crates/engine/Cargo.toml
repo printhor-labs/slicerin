@@ -1,0 +1,32 @@
+[package]
+name = "slicerin-engine"
+description = "Services of Slicerin over a document"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+epaint_default_fonts.workspace = true
+image.workspace = true
+libm.workspace = true
+postcard.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slicerin-cam.workspace = true
+slicerin-fdm.workspace = true
+slicerin-formats.workspace = true
+slicerin-gcode.workspace = true
+slicerin-kernel.workspace = true
+slicerin-motion.workspace = true
+slicerin-reconstruct.workspace = true
+thiserror.workspace = true
+ttf-parser.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
+[lints]
+workspace = true
