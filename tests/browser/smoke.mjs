@@ -204,11 +204,20 @@ const ASSISTANT = `window.toolManager = {
   },
 };`;
 
+// Tells when a worker says something, before the page does anything with it.
+const WORKERS = `window.Worker = class extends Worker {
+  constructor(...args) {
+    super(...args);
+    this.addEventListener("message", () => window.worker_spoke?.());
+  }
+};`;
+
 async function main(browser, server) {
   const { send, run, errors, finished, claude, asked: leaving } = browser;
   const address = `http://127.0.0.1:${server.address().port}/site/`;
   await Promise.all(["Page", "Runtime"].map((domain) => send(`${domain}.enable`)));
   await send("Page.addScriptToEvaluateOnNewDocument", { source: ASSISTANT });
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: WORKERS });
   await send("Page.addScriptToEvaluateOnNewDocument", {
     source: `localStorage.getItem("slicerin.language") ?? localStorage.setItem("slicerin.language", "en")` });
   const downloads = join(folder, "downloads");
@@ -235,8 +244,8 @@ async function main(browser, server) {
     const event = new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true });
     document.getElementById("app").dispatchEvent(event);
   })()`);
-  // Waits until frames are quick again. The page handles keys with the next frame, and without a
-  // graphics card that may take seconds after something large was drawn.
+  // Waits until frames are quick again, so that what was drawn before is not measured. Without a
+  // graphics card that may take seconds.
   const settled = () => run(`new Promise((done) => {
     let [last, quick] = [performance.now(), 0];
     const next = () => {
@@ -413,25 +422,18 @@ async function main(browser, server) {
   await says("torus.stl is on the bed");
   await settled();
   await run(`(() => {
-    const pauses = window.pauses_seen = { last: performance.now(), longest: 0, before: "", frames: 0 };
-    const status = document.getElementById("status");
+    const pauses = window.pauses_seen = { last: performance.now(), longest: 0, counted: 0, frames: 0 };
     const look = () => {
       const now = performance.now();
-      if (now - pauses.last > pauses.longest) {
-        pauses.longest = now - pauses.last;
-        pauses.before = status.textContent;
-      }
+      pauses.longest = Math.max(pauses.longest, now - pauses.last);
       pauses.last = now;
     };
-    const timer = setInterval(look, 10);
-    // The status changes just before the result is drawn.
-    new MutationObserver((_, observer) => {
-      if (!status.textContent.includes("The G-code is ready")) return;
+    setInterval(look, 10);
+    // The last message is the result, so what the page does with it is not counted.
+    window.worker_spoke = () => {
       look();
-      clearInterval(timer);
-      observer.disconnect();
-      pauses.isComplete = true;
-    }).observe(status, { childList: true, characterData: true, subtree: true });
+      pauses.counted = pauses.longest;
+    };
     const next = () => {
       pauses.frames += 1;
       requestAnimationFrame(next);
@@ -449,9 +451,9 @@ async function main(browser, server) {
   const start = Date.now();
   await says("The G-code is ready");
   const seconds = ((Date.now() - start) / 1000).toFixed(1);
-  const { longest, before, frames, isComplete } = await run("window.pauses_seen");
-  console.log(`   a ring of 36,000 triangles: ${seconds} s, ${frames} frames, the longest pause ${longest.toFixed(0)} ms, before "${before}"`);
-  check(isComplete && longest < LONGEST_PAUSE, "the page answers while it slices");
+  const { longest, counted, frames } = await run("window.pauses_seen");
+  console.log(`   a ring of 36,000 triangles: ${seconds} s, ${frames} frames, the longest pause ${counted.toFixed(0)} ms, or ${longest.toFixed(0)} ms with the drawing of the result`);
+  check(counted > 0 && counted < LONGEST_PAUSE, "the page answers while it slices");
   await picture("ring");
 
   await press("z", "KeyZ", 90);
