@@ -181,6 +181,15 @@ impl Field {
         let description = tr(&self.description);
         let mut after = before.clone();
         let mut is_done = false;
+        // On a phone the button to reset goes below, or there would be no space for the name.
+        let is_touched = theme::is_touched(ui);
+        let is_usual = before == usual;
+        let reset = |ui: &mut Ui| {
+            let reset = ui.add_visible(!is_usual, egui::Button::new(tr("Reset")).small());
+            let help = tr(&format!("Back to {}", self.write(&usual)));
+            let name = format!("{}: {}", tr("Reset"), tr(&self.label));
+            reset.on_hover_text(help).accessible_name(name).clicked()
+        };
         ui.horizontal(|ui| {
             let color = if problem.is_some() {
                 theme::ERROR
@@ -188,7 +197,8 @@ impl Field {
                 theme::MUTED
             };
             // Long names take two lines, so that they leave room for the rest.
-            let size = egui::vec2((ui.available_width() - 182.0).max(90.0), 30.0);
+            let rest = if is_touched { 124.0 } else { 182.0 };
+            let size = egui::vec2((ui.available_width() - rest).max(90.0), 30.0);
             let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
             let label = ui.allocate_ui_with_layout(size, layout, |ui| {
                 ui.set_min_width(size.x);
@@ -199,18 +209,12 @@ impl Field {
             // A touch screen has no pointer that rests on something.
             let label = label.on_hover_cursor(egui::CursorIcon::Help);
             egui::Popup::from_toggle_button_response(&label)
-                .width(300.0)
+                .width(300.0_f32.min(ui.ctx().content_rect().width() - 40.0))
                 .show(|ui| ui.add(egui::Label::new(&description).wrap()));
             let layout = egui::Layout::right_to_left(egui::Align::Center);
             ui.with_layout(layout, |ui| {
                 // The place of the button is always kept, so that nothing jumps.
-                let is_usual = before == usual;
-                let reset = ui.add_visible(!is_usual, egui::Button::new(tr("Reset")).small());
-                if reset
-                    .on_hover_text(tr(&format!("Back to {}", self.write(&usual))))
-                    .accessible_name(format!("{}: {}", tr("Reset"), tr(&self.label)))
-                    .clicked()
-                {
+                if !is_touched && reset(ui) {
                     after = usual.clone();
                     is_done = true;
                 }
@@ -220,6 +224,15 @@ impl Field {
                 is_done |= edited.changed() && !edited.dragged() || edited.drag_stopped();
             });
         });
+        if is_touched && !is_usual {
+            let layout = egui::Layout::right_to_left(egui::Align::Min);
+            ui.with_layout(layout, |ui| {
+                if reset(ui) {
+                    after = usual.clone();
+                    is_done = true;
+                }
+            });
+        }
         if let Some(InvalidSetting { min, max, .. }) = problem {
             let (min, max) = (min * self.factor(), max * self.factor());
             let text = format!("It must be from {min} to {max} {}", self.unit);
@@ -261,7 +274,6 @@ impl Field {
         let decimals = if self.kind == Kind::Count { 0 } else { 4 };
         let speed = (visible.abs() / 200.0).max(if decimals == 0 { 0.05 } else { 0.005 });
         let widget = DragValue::new(&mut visible)
-            .speed(speed)
             .max_decimals(decimals)
             .custom_formatter(|value, _| tidy(value).to_string())
             .update_while_editing(false)
@@ -270,7 +282,7 @@ impl Field {
             } else {
                 format!(" {}", self.unit)
             });
-        let response = ui.add_sized([104.0, 30.0], widget);
+        let response = theme::number(ui, 104.0, speed, widget);
         if response.changed() {
             *value = if self.kind == Kind::Count {
                 (visible.clamp(0.0, f64::from(u32::MAX)).round() as u32).into()

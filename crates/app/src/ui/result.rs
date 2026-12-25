@@ -3,15 +3,17 @@
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, ProgressBar, RichText, Slider, Ui};
-use slicerin_engine::{Preview, Role, Tools};
+use slicerin_engine::{
+    DiagnosticCode, DiagnosticGroup, DiagnosticPlace, Point3, Preview, Role, Severity, Tools,
+};
 
 use super::walk::{Unit, Walk};
-use super::{card, fact, warning};
+use super::{Room, card, fact, warning};
 use crate::job::Sliced;
 use crate::language::tr;
 use crate::studio::Studio;
 use crate::theme;
-use crate::view::BeadOptions;
+use crate::view::{BeadOptions, Mark, PlaceId};
 
 /// What the user asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +39,18 @@ pub struct ResultPage {
     is_path: bool,
     /// The place in the path.
     walk: Walk,
+    /// The place of a diagnostic that the user looks at.
+    selected: Option<PlaceId>,
+    /// What the scene should show next: a point and how much around it, in mm.
+    focus: Option<(Point3, f64)>,
+    /// Whether the list has to scroll to the selected place.
+    is_revealing: bool,
+    /// The kind of diagnostic whose places are all listed.
+    expanded: Option<DiagnosticCode>,
 }
+
+/// How many places of a diagnostic are listed at first.
+const FEW_PLACES: usize = 5;
 
 impl Default for ResultPage {
     fn default() -> Self {
@@ -52,6 +65,10 @@ impl Default for ResultPage {
             only_one: false,
             is_path: false,
             walk: Walk::default(),
+            selected: None,
+            focus: None,
+            is_revealing: false,
+            expanded: None,
         }
     }
 }
@@ -64,6 +81,9 @@ impl ResultPage {
         self.only_one = false;
         self.is_path = false;
         self.walk = Walk::default();
+        self.selected = None;
+        self.focus = None;
+        self.expanded = None;
         let (pieces, _) = sliced.preview.pieces.as_chunks::<{ Preview::STRIDE }>();
         let beads = pieces
             .iter()
@@ -94,23 +114,142 @@ impl ResultPage {
             return request;
         };
         card(ui, "Print", |ui| totals(ui, &sliced));
-        let warnings = &sliced.summary.plan.diagnostics;
-        if !warnings.is_empty() {
-            card(ui, "Warnings", |ui| {
-                for found in warnings {
-                    let text = format!("{} ({} times)", found.message, found.count);
-                    warning(ui, &capitalized(&tr(&text)));
-                    let text = format!("Show layer {}", found.first_layer);
-                    if ui.button(tr(&text)).clicked() {
-                        self.options.layers[1] = found.first_layer - 1;
-                        self.walk
-                            .go_to_layer(found.first_layer - 1, &sliced.preview);
-                    }
+        self.diagnostics(ui, &sliced);
+        card(ui, "Colours", |ui| self.colours(ui, &sliced));
+        request
+    }
+
+    /// What the user should know about the print. What is harmless comes last, so that it does not
+    /// hide what matters.
+    fn diagnostics(&mut self, ui: &mut Ui, sliced: &Sliced) {
+        let groups = &sliced.summary.plan.diagnostics;
+        for (title, severity) in [
+            ("Warnings", Severity::Warning),
+            ("Notes that do not affect the print", Severity::Harmless),
+        ] {
+            let groups = groups.iter().enumerate();
+            let mut groups = groups
+                .filter(|(_, group)| group.severity == severity)
+                .peekable();
+            if groups.peek().is_none() {
+                continue;
+            }
+            card(ui, title, |ui| {
+                let text = RichText::new(tr("Press a place to see it in the scene."));
+                ui.label(text.small().color(theme::MUTED));
+                for (index, group) in groups {
+                    ui.separator();
+                    self.diagnostic(ui, index, group, sliced);
                 }
             });
         }
-        card(ui, "Colours", |ui| self.colours(ui, &sliced));
-        request
+    }
+
+    /// One kind of diagnostic: what it is, why it happens, what to do and where it is.
+    fn diagnostic(&mut self, ui: &mut Ui, index: usize, group: &DiagnosticGroup, sliced: &Sliced) {
+        let text = if group.count == 1 {
+            tr(&group.message)
+        } else {
+            tr(&format!("{} ({} times)", group.message, group.count))
+        };
+        let color = theme::severity(group.severity);
+        let text = RichText::new(capitalized(&text)).color(color).strong();
+        ui.add(egui::Label::new(text).wrap());
+        ui.add(egui::Label::new(tr(&group.cause)).wrap());
+        if let Some(advice) = &group.advice {
+            ui.label(RichText::new(tr("What you can do")).color(theme::MUTED));
+            ui.add(egui::Label::new(tr(advice)).wrap());
+        }
+        let count = group.places.len();
+        let is_whole = self.expanded == Some(group.code) || count <= FEW_PLACES;
+        for (number, place) in group.places.iter().enumerate() {
+            let id = [index, number];
+            let is_selected = self.selected == Some(id);
+            if !is_whole && number >= FEW_PLACES && !is_selected {
+                continue;
+            }
+            let color = theme::severity(place.severity);
+            let name = place_name(place);
+            let button = theme::choice(&name, is_selected);
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 5.0, color);
+                let button = ui.add(button);
+                if button.clicked() {
+                    self.select(id, sliced);
+                }
+                if is_selected && std::mem::take(&mut self.is_revealing) {
+                    button.scroll_to_me(Some(egui::Align::Center));
+                }
+            });
+            if is_selected {
+                details(ui, place);
+            }
+        }
+        if !is_whole && ui.button(tr(&format!("Show all {count} places"))).clicked() {
+            self.expanded = Some(group.code);
+        }
+        if group.not_listed > 0 {
+            let text = format!("{} more are not listed", group.not_listed);
+            ui.label(RichText::new(tr(&text)).color(theme::MUTED));
+        }
+    }
+
+    /// Goes to the place of a diagnostic: the layers up to it, seen from near.
+    pub fn select(&mut self, id: PlaceId, sliced: &Sliced) {
+        let [group, number] = id;
+        let groups = &sliced.summary.plan.diagnostics;
+        let Some(place) = groups.get(group).and_then(|group| group.places.get(number)) else {
+            return;
+        };
+        self.selected = Some(id);
+        let layer = place.first_layer - 1;
+        self.options.layers[1] = layer;
+        self.options.layers[0] = self.options.layers[0].min(layer);
+        self.walk.go_to_layer(layer, &sliced.preview);
+        // Enough around it to recognise the part.
+        const AROUND: f64 = 6.0;
+        let [x, y, z] = place.position_mm;
+        let [width, depth] = place.size_mm.unwrap_or_default();
+        self.focus = Some((Point3::new(x, y, z), AROUND.max(width + depth)));
+    }
+
+    /// Goes to a place that the user pressed in the scene, also in the list.
+    pub fn reveal(&mut self, id: PlaceId, sliced: &Sliced) {
+        self.select(id, sliced);
+        self.is_revealing = true;
+    }
+
+    /// What the scene should show from near, once.
+    pub fn take_focus(&mut self) -> Option<(Point3, f64)> {
+        self.focus.take()
+    }
+
+    /// The marks of the diagnostics in the visible layers.
+    pub fn marks(&self, sliced: &Sliced) -> Vec<Mark> {
+        let [first, last] = self.visible(sliced).layers;
+        let groups = sliced.summary.plan.diagnostics.iter().enumerate();
+        let marks = groups.flat_map(|(index, group)| {
+            let places = group.places.iter().enumerate();
+            places.filter_map(move |(number, place)| {
+                // Layers of places are counted from one.
+                let is_visible = place.first_layer <= last + 1 && place.last_layer > first;
+                let [x, y, z] = place.position_mm;
+                is_visible.then(|| Mark {
+                    id: [index, number],
+                    point: Point3::new(x, y, z),
+                    severity: place.severity,
+                    is_selected: self.selected == Some([index, number]),
+                    text: format!(
+                        "{}\n{}",
+                        capitalized(&tr(&group.message)),
+                        place_name(place)
+                    ),
+                })
+            })
+        });
+        marks.collect()
     }
 
     fn colours(&mut self, ui: &mut Ui, sliced: &Sliced) {
@@ -157,12 +296,21 @@ impl ResultPage {
     }
 
     /// The controls below the scene: whole layers, or the path of the nozzle.
-    pub fn navigate(&mut self, ui: &mut Ui, sliced: &Sliced) {
+    pub fn navigate(&mut self, ui: &mut Ui, sliced: &Sliced, room: Room) {
         let preview = &sliced.preview;
         let count = preview.layers.len();
         if count == 0 {
             return;
         }
+        let is_upright = room == Room::Upright;
+        if room != Room::Wide {
+            // The scene needs the height more than the fingers do.
+            ui.spacing_mut().interact_size.y = 36.0;
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+        }
+        // The space for what follows a slider.
+        let rest = if is_upright { 150.0 } else { 270.0 };
         ui.horizontal_wrapped(|ui| {
             for (name, is_path) in [("Whole layers", false), ("Path", true)] {
                 let button = ui.add(theme::choice(&tr(name), self.is_path == is_path));
@@ -170,8 +318,13 @@ impl ResultPage {
                     self.change_mode(preview);
                 }
             }
+            if is_upright {
+                ui.checkbox(&mut self.only_one, tr("Only this one"));
+            }
             if self.is_path {
-                ui.separator();
+                if !is_upright {
+                    ui.separator();
+                }
                 self.play(ui, preview);
             }
         });
@@ -183,11 +336,13 @@ impl ResultPage {
         let old = layer;
         ui.horizontal(|ui| {
             let text = format!("of {count}");
-            slider(ui, "Layer", 270.0, |ui| {
+            slider(ui, "Layer", rest, |ui| {
                 ui.add(Slider::new(&mut layer, 1..=count).integer())
             });
             ui.label(RichText::new(tr(&text)).color(theme::MUTED));
-            ui.checkbox(&mut self.only_one, tr("Only this one"));
+            if !is_upright {
+                ui.checkbox(&mut self.only_one, tr("Only this one"));
+            }
         });
         if !self.is_path {
             let first = if self.only_one { layer - 1 } else { 0 };
@@ -208,7 +363,7 @@ impl ResultPage {
         place = (place / step).round() * step;
         let old = place;
         ui.horizontal(|ui| {
-            slider(ui, name, 270.0, |ui| {
+            slider(ui, name, rest, |ui| {
                 let slider = Slider::new(&mut place, 0.0..=size);
                 ui.add(slider.fixed_decimals(digits).step_by(0.0))
             });
@@ -310,6 +465,40 @@ impl ResultPage {
             walk.play(f64::from(seconds), preview);
             ui.ctx().request_repaint();
         }
+    }
+}
+
+/// The layers of a place and its size.
+fn place_name(place: &DiagnosticPlace) -> String {
+    let (first, last) = (place.first_layer, place.last_layer);
+    let layers = if first == last {
+        tr(&format!("Layer {first}"))
+    } else {
+        tr(&format!("Layers {first} to {last}"))
+    };
+    match place.size_mm {
+        Some([width, depth]) => format!("{layers} · {width:.2} × {depth:.2} mm"),
+        None => layers,
+    }
+}
+
+/// What is known about a place.
+fn details(ui: &mut Ui, place: &DiagnosticPlace) {
+    let [x, y, z] = place.position_mm;
+    fact(ui, "Position", format!("X {x:.1}  Y {y:.1}  Z {z:.1} mm"));
+    let printed = place.is_printed.map(|is_printed| {
+        if is_printed {
+            "It is large enough to be printed, so the filament would hang in the air."
+        } else {
+            "It is smaller than a bead, so nothing is printed there in this layer."
+        }
+    });
+    let joined = place.is_printed.map(|_| match place.joins_layer {
+        Some(layer) => format!("In layer {layer} it is connected to another piece."),
+        None => "No other piece is connected to it in the next 20 layers.".to_owned(),
+    });
+    for text in printed.map(str::to_owned).into_iter().chain(joined) {
+        ui.add(egui::Label::new(tr(&text)).wrap());
     }
 }
 

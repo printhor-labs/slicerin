@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use eframe::egui::{self, CursorIcon, PointerButton, Rect, Response, Sense, Ui, pos2, vec2};
 use eframe::egui_wgpu::RenderState;
-use slicerin_engine::{Bounds3, InfiniteLine, Intersection, MachineSettings, Point3, Vec3};
+use slicerin_engine::{
+    Bounds3, InfiniteLine, Intersection, MachineSettings, Point3, Severity, Vec3,
+};
 
 use crate::job::Sliced;
 use crate::language::tr;
@@ -44,6 +46,42 @@ pub struct Layers<'a> {
     pub sliced: &'a Arc<Sliced>,
     /// How it is shown.
     pub options: BeadOptions,
+    /// Places that the user should look at.
+    pub marks: &'a [Mark],
+}
+
+/// Which place of a diagnostic: the position of its group and its own in that group.
+pub type PlaceId = [usize; 2];
+
+/// A sign in the scene at the place of a diagnostic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mark {
+    /// The place.
+    pub id: PlaceId,
+    /// Where it is on the machine.
+    pub point: Point3,
+    /// How much it matters.
+    pub severity: Severity,
+    /// Whether the user looks at it.
+    pub is_selected: bool,
+    /// What it is about, in the language of the user.
+    pub text: String,
+}
+
+impl Mark {
+    /// Its radius on the screen, in points. It does not depend on the distance.
+    fn radius(&self) -> f32 {
+        if self.is_selected { 12.0 } else { 8.0 }
+    }
+
+    /// Draws it: a ring around the place, so that the place itself stays visible.
+    fn draw(&self, painter: &egui::Painter, center: egui::Pos2) {
+        let (radius, color) = (self.radius(), theme::severity(self.severity));
+        // A dark ring behind it, to stand out from beads of any colour.
+        let width = if self.is_selected { 3.0 } else { 2.0 };
+        painter.circle_stroke(center, radius, (width + 3.0, theme::ON_ACCENT));
+        painter.circle_stroke(center, radius, (width, color));
+    }
 }
 
 impl View {
@@ -66,6 +104,14 @@ impl View {
         }
     }
 
+    /// Sees a point and some mm around it, from the same direction.
+    pub fn focus(&mut self, center: Point3, radius: f64) {
+        match &mut self.camera {
+            Some(camera) => camera.fit(center, radius),
+            None => self.camera = Some(Camera::new(center, radius)),
+        }
+    }
+
     /// Looks from another direction.
     pub fn look(&mut self, from: Vec3) {
         if let Some(camera) = &mut self.camera {
@@ -74,8 +120,13 @@ impl View {
     }
 
     /// Draws the scene in all the space there is. Without layers it shows the parts, which
-    /// the user can move.
-    pub fn show(&mut self, ui: &mut Ui, studio: &mut Studio, layers: Option<Layers>) -> Rect {
+    /// the user can move. Returns where it is and the mark that the user pressed.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        studio: &mut Studio,
+        layers: Option<Layers>,
+    ) -> (Rect, Option<PlaceId>) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Image, true, tr("Scene of the printer"))
@@ -91,7 +142,9 @@ impl View {
         self.interact(ui, &response, studio, !is_drawn);
         let machine = studio.settings().machine;
         let content = match layers {
-            Some(Layers { sliced, options }) => Content::Beads {
+            Some(Layers {
+                sliced, options, ..
+            }) => Content::Beads {
                 preview: Arc::clone(sliced),
                 options,
             },
@@ -106,7 +159,14 @@ impl View {
             let white = egui::Color32::WHITE;
             ui.painter().image(picture, rect, whole, white);
         }
-        if let (Some(Layers { sliced, options }), Some(camera)) = (layers, &self.camera)
+        let marks = layers.map_or(&[][..], |layers| layers.marks);
+        let pressed = self.show_marks(ui, &response, marks);
+        if let (
+            Some(Layers {
+                sliced, options, ..
+            }),
+            Some(camera),
+        ) = (layers, &self.camera)
             && let Some(point) = options.moment.and_then(|at| sliced.preview.position(at))
             && let Some([x, y]) = camera.project(point, aspect(rect))
         {
@@ -121,7 +181,34 @@ impl View {
             let inside = egui::StrokeKind::Inside;
             ui.painter().rect_stroke(rect, 0.0, stroke, inside);
         }
-        rect
+        (rect, pressed)
+    }
+
+    /// Draws the marks over the scene, also those behind the part. Returns the one that the user
+    /// pressed.
+    fn show_marks(&self, ui: &Ui, response: &Response, marks: &[Mark]) -> Option<PlaceId> {
+        let (rect, camera) = (response.rect, self.camera.as_ref()?);
+        let painter = ui.painter().with_clip_rect(rect);
+        let placed = marks.iter().filter_map(|mark| {
+            let [x, y] = camera.project(mark.point, aspect(rect))?;
+            let from_center = vec2(x as f32, -y as f32) * rect.size() / 2.0;
+            Some((mark, rect.center() + from_center))
+        });
+        let mut placed: Vec<_> = placed.collect();
+        // The selected one is drawn over the others.
+        placed.sort_by_key(|(mark, _)| mark.is_selected);
+        for (mark, center) in &placed {
+            mark.draw(&painter, *center);
+        }
+        let pointer = response.hover_pos()?;
+        let reached = placed.iter().filter_map(|(mark, center)| {
+            let distance = center.distance(pointer);
+            (distance <= mark.radius() + 4.0).then_some((mark, distance))
+        });
+        let (mark, _) = reached.min_by(|a, b| a.1.total_cmp(&b.1))?;
+        ui.set_cursor_icon(CursorIcon::PointingHand);
+        response.clone().on_hover_text_at_pointer(&mark.text);
+        response.clicked().then_some(mark.id)
     }
 
     /// Turns the scene with the arrows and zooms with plus and minus, while it has the focus.
@@ -271,6 +358,17 @@ impl View {
             studio.place(placement);
         }
 
+        // Two fingers move and zoom the scene, and never turn it or take a part.
+        let touch = ui.input(|input| input.multi_touch());
+        if let Some(touch) = touch.filter(|touch| rect.contains(touch.center_pos)) {
+            self.drag = None;
+            let (right, down) = (touch.translation_delta.x, touch.translation_delta.y);
+            camera.pan(f64::from(right), f64::from(down), f64::from(rect.height()));
+            camera.zoom(f64::from(touch.zoom_delta));
+            self.camera = Some(camera);
+            return;
+        }
+
         let moved = response.drag_delta();
         let (right, down) = (f64::from(moved.x), f64::from(moved.y));
         if moved != vec2(0.0, 0.0) && self.drag.is_none() {
@@ -294,7 +392,10 @@ impl View {
 
 /// The scene in words, for people who do not see it.
 fn describe(studio: &Studio, layers: Option<Layers>) -> String {
-    if let Some(Layers { sliced, options }) = layers {
+    if let Some(Layers {
+        sliced, options, ..
+    }) = layers
+    {
         let [first, last] = options.layers.map(|layer| layer + 1);
         let count = sliced.preview.layers.len();
         return tr(&format!("layers {first} to {last} of {count}"));

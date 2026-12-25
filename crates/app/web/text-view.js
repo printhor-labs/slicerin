@@ -270,6 +270,15 @@ window.slicerinTextView = {
   },
   leaveCanvas: () => byId("to-text").focus(),
 };
+// The hidden field with which the canvas reads text needs an id and a name, for the browser and for
+// assistive technologies. It gets them as soon as it exists: Chrome may look at it before the app starts.
+new MutationObserver((_, observer) => {
+  const field = byId("drawn").querySelector("input");
+  if (!field) return;
+  observer.disconnect();
+  field.id = "typed";
+  field.setAttribute("aria-label", "Slicerin");
+}).observe(byId("drawn"), { childList: true });
 byId("to-text").addEventListener("click", (event) => { event.preventDefault(); slicerinTextView.show(true); });
 byId("to-drawn").addEventListener("click", (event) => { event.preventDefault(); slicerinTextView.show(false); });
 for (const name of ["ink", "paper"]) {

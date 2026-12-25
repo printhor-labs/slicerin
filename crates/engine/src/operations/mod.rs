@@ -34,7 +34,9 @@ pub use modelling::{
 };
 pub use output::{Deposit, Gcode, Report, VerifyPlan, WriteGcode};
 pub use pictures::{DrawLayer, DrawObjects, LegendEntry, Picture};
-pub use planning::{DiagnosticGroup, PlanId, PlanObjects, PlanSummary, PreparedPlan};
+pub use planning::{
+    DiagnosticGroup, DiagnosticPlace, PlanId, PlanObjects, PlanSummary, PreparedPlan,
+};
 pub use printability::{CheckObject, Printability, PrintabilityIssue, PrintabilityName};
 
 use schemars::{JsonSchema, Schema, schema_for};

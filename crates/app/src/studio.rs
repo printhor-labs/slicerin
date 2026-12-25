@@ -335,6 +335,13 @@ impl Studio {
         self.say("The photos are discarded.");
     }
 
+    /// Forgets the last photo, for example because it is blurred.
+    pub fn discard_last_photo(&mut self) {
+        if self.photos.pop().is_some() {
+            self.say(format!("{} photos are ready.", self.photos.len()));
+        }
+    }
+
     /// Makes a part of the photos. They are kept until it is there, so that others can be added if
     /// it does not work.
     pub fn use_photos(&mut self) {
@@ -343,7 +350,10 @@ impl Studio {
             return;
         };
         match self.import_one(first, others) {
-            Ok(()) => self.photos.clear(),
+            Ok(()) => {
+                self.photos.clear();
+                self.say("The photographed object is on the bed.");
+            }
             Err(trouble) => self.handle(trouble, Action::Photos),
         }
     }

@@ -57,6 +57,86 @@ impl Page {
     }
 }
 
+/// How much space there is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    /// A desktop or a tablet: the page is beside the scene.
+    Wide,
+    /// An upright phone: the page is below the scene, or takes its place.
+    Upright,
+    /// A phone on its side: little height.
+    Low,
+}
+
+impl Room {
+    /// The one for a window of this size, in points.
+    pub fn of(size: egui::Vec2) -> Self {
+        if size.x < 720.0 {
+            Self::Upright
+        } else if size.y < 500.0 {
+            Self::Low
+        } else {
+            Self::Wide
+        }
+    }
+}
+
+/// The step of a page on a phone: a number above a name.
+pub fn tab(
+    ui: &mut Ui,
+    width: f32,
+    number: usize,
+    page: Page,
+    is_current: bool,
+    is_done: bool,
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 50.0), Sense::click());
+    response.widget_info(|| {
+        let kind = egui::Role::Button;
+        egui::WidgetInfo::selected(kind, true, is_current, tr(page.title()))
+    });
+    let painter = ui.painter();
+    if is_current || response.has_focus() {
+        painter.rect_filled(rect.shrink(2.0), 10.0, theme::ACCENT_SOFT);
+    }
+    let color = if is_current {
+        theme::ACCENT_STRONG
+    } else {
+        theme::MUTED
+    };
+    number_in_circle(
+        painter,
+        rect.center_top() + vec2(0.0, 16.0),
+        number,
+        is_current,
+        is_done,
+    );
+    let place = rect.center_bottom() - vec2(0.0, 12.0);
+    let font = egui::FontId::proportional(12.5);
+    let center = egui::Align2::CENTER_CENTER;
+    painter.text(place, center, tr(page.title()), font, color);
+    response.clicked()
+}
+
+fn number_in_circle(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    number: usize,
+    is_current: bool,
+    is_done: bool,
+) {
+    let (circle, ink) = if is_current {
+        (theme::ACCENT, theme::ON_ACCENT)
+    } else if is_done {
+        (theme::OK_SOFT, theme::OK)
+    } else {
+        (theme::SURFACE_3, theme::MUTED)
+    };
+    painter.circle_filled(center, 11.0, circle);
+    let font = egui::FontId::proportional(12.5);
+    painter.text(center, egui::Align2::CENTER_CENTER, number, font, ink);
+}
+
 /// The step of a page: a number and a name inside a pill.
 pub fn step(ui: &mut Ui, number: usize, page: Page, is_current: bool, is_done: bool) -> bool {
     let (color, fill, border) = if is_current {
@@ -88,16 +168,7 @@ pub fn step(ui: &mut Ui, number: usize, page: Page, is_current: bool, is_done: b
     let (stroke, middle) = (Stroke::new(1.0, border), egui::StrokeKind::Inside);
     painter.rect(rect, HEIGHT / 2.0, fill, stroke, middle);
     let center = rect.left_center() + vec2(HEIGHT / 2.0, 0.0);
-    let (circle, ink) = if is_current {
-        (theme::ACCENT, theme::ON_ACCENT)
-    } else if is_done {
-        (theme::OK_SOFT, theme::OK)
-    } else {
-        (theme::SURFACE_3, theme::MUTED)
-    };
-    painter.circle_filled(center, 11.0, circle);
-    let font = egui::FontId::proportional(12.5);
-    painter.text(center, egui::Align2::CENTER_CENTER, number, font, ink);
+    number_in_circle(painter, center, number, is_current, is_done);
     let place = egui::pos2(rect.left() + 34.0, center.y - title.size().y / 2.0);
     painter.galley(place, title, color);
     response

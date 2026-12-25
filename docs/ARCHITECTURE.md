@@ -561,6 +561,8 @@ in [0005](decisions/0005-browser-app.md).
   itself, so it starts without a network.
 - The preview can also follow the nozzle, by time or segment by segment. The times come from `Verified::timeline`, the same
   motion that has the certificate.
+- On a phone (`Room::Upright`, `Room::Low`) the page takes the place of the scene where that shows nothing, the header has a menu, and controls
+  have sizes for fingers.
 - The preview renders curves flattened to screen tolerance; it never modifies the `Program`.
 
 ## 8. Dependencies
@@ -598,7 +600,9 @@ points. Third-party types never appear in a public API of `kernel`.
   JSON and as SVG with real curves, control points and direction arrows.
 - **Reproducible jobs.** A job file contains the settings and a reference to the input. A bug seen in the browser can be
   exported and replayed with the CLI.
-- **Diagnostics are data.** Warnings carry a code, a layer and a position, so the UI, CLI and tests show the same thing.
+- **Diagnostics are data.** Each one carries a code, a layer, a position and, if it has one, a size, so the UI, CLI and
+  tests show the same thing. `engine` groups them into places, with the cause, the advice and whether they affect the
+  print (`Severity`), and `app` marks the places in the scene.
 - **In the browser**, a panic hook and `tracing` write to the console, and debug builds keep symbols.
 
 ## 10. Testing

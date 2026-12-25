@@ -59,6 +59,12 @@ pub trait Host: JobRunner {
     }
     /// Lets the user take a photo with the camera of the device. It arrives as [`Message::Opened`].
     fn take_photo(&mut self) {}
+    /// Lets the user choose photos that were taken before. They arrive as [`Message::Opened`].
+    fn choose_photos(&mut self) {
+        self.choose_files();
+    }
+    /// Keeps the screen on while something is calculated. A phone stops the page when it sleeps.
+    fn keep_awake(&mut self, _is_busy: bool) {}
     /// Reads files that were dropped on the window. They arrive as [`Message::Opened`].
     fn read_dropped(&mut self, files: Vec<egui::DroppedFileHandle>);
     /// Gives a file to the user.

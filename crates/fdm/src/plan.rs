@@ -252,11 +252,8 @@ impl Preparation {
         }
         if route.finish_layer() {
             let start = section.loops().next().map(Path2::start);
-            monitor.diagnostic(Diagnostic {
-                code: DiagnosticCode::ShortLayer,
-                layer: index,
-                position: start.unwrap_or(Point2::ORIGIN),
-            });
+            let position = start.unwrap_or(Point2::ORIGIN);
+            monitor.diagnostic(Diagnostic::new(DiagnosticCode::ShortLayer, index, position));
         }
         is_part
     }
@@ -338,11 +335,7 @@ fn cut(
             let round = region.with_arcs(arc_tolerance, input.tolerance);
             let round = round.map_err(failed)?;
             for note in notes.into_iter().chain(round.notes) {
-                monitor.diagnostic(Diagnostic {
-                    code: note.kind.into(),
-                    layer,
-                    position: note.position,
-                });
+                monitor.diagnostic(Diagnostic::new(note.kind.into(), layer, note.position));
             }
             all = if all.is_empty() {
                 round.region
@@ -383,6 +376,7 @@ pub mod testing {
 mod tests {
     use std::cell::{Cell, RefCell};
 
+    use slicerin_cam::monitor::Severity;
     use slicerin_kernel::Curve as _;
     use slicerin_motion::{Statistics, verify};
     #[cfg(target_arch = "wasm32")]
@@ -638,6 +632,47 @@ mod tests {
         let recorder = Recorder::default();
         planned(&solid, &settings, &recorder).unwrap();
         assert_eq!(recorder.diagnostics.borrow()[..], []);
+    }
+
+    #[test]
+    fn a_floating_piece_tells_its_size_and_what_happens_above() {
+        // Pieces next to a post, which something connects to it later or never.
+        let post = [[0.0; 3], [5.0, 5.0, 4.0]];
+        let found = |others: &[[[f64; 3]; 2]]| {
+            let recorder = Recorder::default();
+            let solid = boxes(&[&[post], others].concat());
+            planned(&solid, &patient(), &recorder).unwrap();
+            let found = recorder.diagnostics.borrow();
+            let mut found = found.iter().filter(|d| d.code == DiagnosticCode::Floating);
+            let floating = *found.next().unwrap();
+            assert_eq!(found.next(), None);
+            (floating, floating.floating.unwrap(), floating.severity())
+        };
+        // A speck of relief that the next layer connects to the post.
+        let speck = [[5.1, 1.0, 2.0], [5.3, 1.2, 2.2]];
+        let relief = [[5.0, 0.9, 2.2], [5.3, 1.3, 3.0]];
+        let (floating, piece, severity) = found(&[speck, relief]);
+        assert_eq!(floating.layer, 10);
+        assert!(floating.position.distance(Point2::new(55.2, 51.1)) < 1e-6);
+        assert!(
+            floating
+                .size
+                .unwrap()
+                .iter()
+                .all(|side| (side - 0.2).abs() < 1e-6)
+        );
+        assert_eq!((piece.is_printed, piece.joins), (false, Some(11)));
+        assert_eq!(severity, Severity::Harmless);
+        // A large piece that is connected four layers later.
+        let block = [[7.0, 0.0, 2.0], [12.0, 5.0, 3.0]];
+        let bar = [[4.0, 0.0, 2.8], [12.0, 5.0, 3.0]];
+        let (_, piece, severity) = found(&[block, bar]);
+        assert_eq!((piece.is_printed, piece.joins), (true, Some(14)));
+        assert_eq!(severity, Severity::Warning);
+        // The same without the bar.
+        let (_, piece, severity) = found(&[block]);
+        assert_eq!((piece.is_printed, piece.joins), (true, None));
+        assert_eq!(severity, Severity::Warning);
     }
 
     #[test]

@@ -34,12 +34,9 @@ pub fn run() {
     spawn_local(async {
         if let Err(error) = start().await {
             tracing::error!(?error, "the app could not start");
-            show(
-                ERROR_ID,
-                &tr(
-                    "Slicerin could not start. It needs WebGPU or WebGL 2. The browser console has the details.",
-                ),
-            );
+            let message = tr("Slicerin could not start. It needs WebGPU or WebGL 2. The reason:");
+            let reason = error.as_string().unwrap_or_else(|| format!("{error:?}"));
+            show(ERROR_ID, &format!("{message} {reason}"));
         }
     });
 }
@@ -56,7 +53,6 @@ async fn start() -> Result<(), JsValue> {
                 let make_host = |outbox| Box::new(Browser::new(outbox)) as Box<dyn Host>;
                 let app = SlicerinApp::with_context(context, make_host);
                 text_view::start(&context.egui_ctx);
-                name_text_agent();
                 if let Some(start) = element("start") {
                     start.remove();
                 }
@@ -75,6 +71,8 @@ enum Wanted {
     Settings,
     /// A photo of the camera.
     Photo,
+    /// Photos of the gallery.
+    Photos,
 }
 
 /// Files through the browser and jobs in a worker.
@@ -126,6 +124,13 @@ impl Browser {
                 input.set_accept("image/jpeg");
                 input.set_attribute("capture", "environment")?;
             }
+            // Only photos, so that phones open the gallery. An iPhone converts HEIC to JPEG.
+            Wanted::Photos => {
+                input.set_accept("image/jpeg,image/png");
+                input.set_multiple(true);
+            }
+            // Phones do not know most of these endings, and would not let anybody choose the files.
+            Wanted::Files if self.has_camera() => input.set_multiple(true),
             Wanted::Settings => input.set_accept(".json,application/json"),
             Wanted::Files => {
                 input.set_accept(
@@ -216,6 +221,22 @@ impl Host for Browser {
 
     fn take_photo(&mut self) {
         self.check(self.click_input(Wanted::Photo));
+    }
+
+    fn choose_photos(&mut self) {
+        self.check(self.click_input(Wanted::Photos));
+    }
+
+    fn keep_awake(&mut self, is_busy: bool) {
+        // Defined in `web/phone.js`.
+        let window = web_sys::window().map(JsValue::from).unwrap_or_default();
+        let keep = js_sys::Reflect::get(&window, &"slicerinKeepAwake".into());
+        if let Some(keep) = keep
+            .ok()
+            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        {
+            self.check(keep.call1(&JsValue::NULL, &is_busy.into()).map(|_| ()));
+        }
     }
 
     fn read_dropped(&mut self, files: Vec<egui::DroppedFileHandle>) {
@@ -354,15 +375,6 @@ fn listen_for_installs(outbox: Outbox) {
     wake.forget();
 }
 
-/// Names the hidden element with which `eframe` reads text, for assistive technologies.
-fn name_text_agent() {
-    let agent = element("drawn").and_then(|drawn| drawn.query_selector("input").ok()?);
-    if let Some(agent) = agent {
-        // Failing only leaves it without a name.
-        let _ = agent.set_attribute("aria-label", "Slicerin");
-    }
-}
-
 /// Sends logs to the console of the browser.
 pub fn init_logging() {
     let console = tracing_subscriber::fmt::layer()
@@ -376,16 +388,15 @@ pub fn init_logging() {
         .init();
 }
 
-/// Tells the user about a panic, which would otherwise just freeze the page.
+/// Tells the user about a panic, which would otherwise just freeze the page. The message is on the
+/// page too, because a phone has no console.
 ///
 /// `eframe::WebRunner` adds its own hook, which logs the message and the call
 /// stack to the console and then calls this one.
 fn init_panic_hook() {
-    std::panic::set_hook(Box::new(|_| {
-        show(
-            ERROR_ID,
-            &tr("Slicerin has crashed. The browser console has the details."),
-        );
+    std::panic::set_hook(Box::new(|panic| {
+        let message = tr("Slicerin has crashed. The reason:");
+        show(ERROR_ID, &format!("{message} {panic}"));
     }));
 }
 

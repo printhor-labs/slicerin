@@ -53,6 +53,75 @@ pub struct Diagnostic {
     pub layer: usize,
     /// Where, in the coordinates of the layer.
     pub position: Point2,
+    /// Width and depth of the place, in mm, if it has a size.
+    pub size: Option<[f64; 2]>,
+    /// More about a piece that starts in the air.
+    pub floating: Option<FloatingPiece>,
+}
+
+/// What happens with a piece of a layer that has nothing below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FloatingPiece {
+    /// Whether it is large enough to print something in this layer.
+    pub is_printed: bool,
+    /// The first layer above, counted from zero, where it is connected to another piece. `None`
+    /// if there is none among the next [`LAYERS_AHEAD`](Self::LAYERS_AHEAD).
+    pub joins: Option<usize>,
+}
+
+impl FloatingPiece {
+    /// How many layers above a floating piece are examined.
+    pub const LAYERS_AHEAD: usize = 20;
+}
+
+/// How much a [`Diagnostic`] matters.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// The print is not affected, so there is nothing to do.
+    Harmless,
+    /// The print may fail or differ from the model.
+    Warning,
+}
+
+impl Diagnostic {
+    /// A diagnostic about a point.
+    pub fn new(code: DiagnosticCode, layer: usize, position: Point2) -> Self {
+        Self {
+            code,
+            layer,
+            position,
+            size: None,
+            floating: None,
+        }
+    }
+
+    /// How much it matters.
+    ///
+    /// A floating piece is harmless if nothing of it is printed and the next layer already
+    /// connects it, because then no bead is ever laid in the air on its own.
+    pub fn severity(&self) -> Severity {
+        match self.code {
+            DiagnosticCode::ClosedGap
+            | DiagnosticCode::DroppedDetail
+            | DiagnosticCode::LooseJoint
+            | DiagnosticCode::UnprovenCrossing
+            | DiagnosticCode::LostCurves => Severity::Harmless,
+            DiagnosticCode::Floating
+                if self.floating.is_some_and(|piece| {
+                    !piece.is_printed && piece.joins == Some(self.layer + 1)
+                }) =>
+            {
+                Severity::Harmless
+            }
+            DiagnosticCode::OpenSurface
+            | DiagnosticCode::ThinFeature
+            | DiagnosticCode::Floating
+            | DiagnosticCode::ShortLayer => Severity::Warning,
+        }
+    }
 }
 
 /// What a [`Diagnostic`] is about.
@@ -67,8 +136,13 @@ pub enum DiagnosticCode {
     ClosedGap,
     /// A part or a hole was thinner than the tolerance.
     DroppedDetail,
-    /// Curves could not be cut as exactly as usual.
-    LessExact,
+    /// Two curves of the outline almost touch, and a tiny gap remains between their ends.
+    LooseJoint,
+    /// Two curves of the outline are almost parallel where they cross, so the exact point is
+    /// not proven.
+    UnprovenCrossing,
+    /// A line of the outline has short straight sides instead of its curves.
+    LostCurves,
     /// The part is thinner here than the tool can make.
     ThinFeature,
     /// A part of the layer starts in the air, without anything below.
@@ -77,15 +151,94 @@ pub enum DiagnosticCode {
     ShortLayer,
 }
 
+impl DiagnosticCode {
+    /// Why it happens and what it means for the print, if it matters this much.
+    pub fn cause(self, severity: Severity) -> &'static str {
+        match self {
+            Self::OpenSurface => {
+                "The triangles of the model do not close here, so the line of the section has no \
+                 inside and nothing is printed for it. Walls may be missing in these layers."
+            }
+            Self::ClosedGap => {
+                "Neighbouring triangles of the model are a few thousandths of a millimetre apart. \
+                 They were joined, which cannot be seen in the print."
+            }
+            Self::DroppedDetail => {
+                "The model has a sliver here of about two thousandths of a millimetre, much \
+                 thinner than any bead. Leaving it out cannot be seen in the print."
+            }
+            Self::LooseJoint => {
+                "Short sides of the model were replaced by arcs, and an arc is almost in line \
+                 with its neighbour. A gap of at most a few hundredths of a millimetre remains \
+                 between their ends. This is usual in small relief such as text or logos, and it \
+                 cannot be seen in the print."
+            }
+            Self::UnprovenCrossing => {
+                "Two lines of the outline cross at a very small angle, so the exact point is \
+                 uncertain by some thousandths of a millimetre. This cannot be seen in the print."
+            }
+            Self::LostCurves => {
+                "The curves of this outline are so close together that they could not be \
+                 recovered. It has short straight sides, some thousandths of a millimetre away \
+                 from the curves. This cannot be seen in the print."
+            }
+            Self::ThinFeature => {
+                "The model is narrower here than the narrowest bead that the settings allow, so \
+                 this place stays empty."
+            }
+            Self::Floating if severity == Severity::Harmless => {
+                "This piece of the layer touches nothing in the layer below, but it is smaller than \
+                 a bead, so nothing is printed there. The next layer already connects it to the \
+                 part. It happens where small relief, such as text or a logo, begins on a wall."
+            }
+            Self::Floating => {
+                "This piece of the layer touches nothing in the layer below, so the nozzle would \
+                 lay the filament in the air. It happens where relief, text or an overhang begins."
+            }
+            Self::ShortLayer => {
+                "Even at the lowest speed that the settings allow, the layer takes less than the \
+                 minimum time. The plastic is still soft when the next layer starts, so small \
+                 parts may lose their shape."
+            }
+        }
+    }
+
+    /// What the user can do about it, or nothing if it never needs anything.
+    pub fn advice(self) -> Option<&'static str> {
+        match self {
+            Self::ClosedGap
+            | Self::DroppedDetail
+            | Self::LooseJoint
+            | Self::UnprovenCrossing
+            | Self::LostCurves => None,
+            Self::OpenSurface => {
+                Some("Close the hole in the program where the model was made, and export it again.")
+            }
+            Self::ThinFeature => Some(
+                "Make this place thicker in the model, make the smallest bead width smaller, or \
+                 use a thinner nozzle.",
+            ),
+            Self::Floating => Some(
+                "Turn the supports on, turn the part so that this place grows from something \
+                 below, or give it a slope of 45° in the model.",
+            ),
+            Self::ShortLayer => Some(
+                "Print several parts at the same time, so that each layer takes longer, or make \
+                 the smallest print speed lower.",
+            ),
+        }
+    }
+}
+
 impl From<NoteKind> for DiagnosticCode {
     fn from(kind: NoteKind) -> Self {
         match kind {
             NoteKind::OpenBoundary => Self::OpenSurface,
             NoteKind::ClosedGap => Self::ClosedGap,
             NoteKind::DroppedLoop => Self::DroppedDetail,
-            NoteKind::LooseJoint | NoteKind::UnprovenCrossing | NoteKind::LostCurves => {
-                Self::LessExact
-            }
+            NoteKind::LooseJoint => Self::LooseJoint,
+            NoteKind::UnprovenCrossing => Self::UnprovenCrossing,
+            NoteKind::LostCurves => Self::LostCurves,
         }
     }
 }
@@ -96,9 +249,11 @@ impl fmt::Display for DiagnosticCode {
             Self::OpenSurface => "the surface has a hole here, so a line was left out",
             Self::ClosedGap => "a small gap in the surface was closed",
             Self::DroppedDetail => "a part or hole thinner than the tolerance was left out",
-            Self::LessExact => "the section is less exact here",
+            Self::LooseJoint => "two curves of the outline do not meet exactly",
+            Self::UnprovenCrossing => "the exact crossing of two curves is not proven",
+            Self::LostCurves => "an outline has straight sides instead of curves",
             Self::ThinFeature => "the part is too thin here, so it was left out",
-            Self::Floating => "a part of the layer starts in the air, so it needs supports",
+            Self::Floating => "a part of the layer starts in the air",
             Self::ShortLayer => "the layer has less time to cool than requested",
         })
     }

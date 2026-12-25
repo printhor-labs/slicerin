@@ -9,7 +9,10 @@
 // 5. lets an assistant use the page, through a stand-in for the interface that a browser with an
 //    assistant has (WebMCP);
 // 6. lets Claude make a part in the chat. The answers come from this script, not from Anthropic, and
-//    no key is needed.
+//    no key is needed;
+// 7. uses a screen like that of a phone, which offers its camera.
+//
+// It fails if the console has an error or the panel "Issues" of Chrome lists anything.
 //
 // It presses buttons in the accessible version of the page, which is made of HTML elements, and
 // checks that version with axe-core if AXE is the path of its axe.min.js.
@@ -95,6 +98,8 @@ async function connect(profile) {
   await new Promise((done, failed) => { socket.onopen = done; socket.onerror = failed; });
   const waiting = new Map();
   const errors = [];
+  /// What Chrome lists in the panel "Issues", such as a field without an id.
+  const issues = new Set();
   const finished = { count: 0 };
   /// How many times the browser asked before it closed the page. The answer is to stay.
   const asked = { count: 0 };
@@ -109,6 +114,8 @@ async function connect(profile) {
     } else if (method === "Runtime.exceptionThrown") {
       const { text, exception } = params.exceptionDetails;
       errors.push(exception?.description ?? text);
+    } else if (method === "Audits.issueAdded") {
+      issues.add(JSON.stringify(params.issue));
     } else if (method === "Fetch.requestPaused") {
       answerForClaude(params, claude, send).catch((error) => errors.push(error.message));
     } else if (method === "Page.javascriptDialogOpening") {
@@ -132,7 +139,7 @@ async function connect(profile) {
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description);
     return result.value;
   };
-  return { send, run, errors, finished, claude, asked };
+  return { send, run, errors, issues, finished, claude, asked };
 }
 
 // Answers a request to the Messages API with the next message, as a stream of events:
@@ -213,9 +220,9 @@ const WORKERS = `window.Worker = class extends Worker {
 };`;
 
 async function main(browser, server) {
-  const { send, run, errors, finished, claude, asked: leaving } = browser;
+  const { send, run, errors, issues, finished, claude, asked: leaving } = browser;
   const address = `http://127.0.0.1:${server.address().port}/site/`;
-  await Promise.all(["Page", "Runtime"].map((domain) => send(`${domain}.enable`)));
+  await Promise.all(["Page", "Runtime", "Audits"].map((domain) => send(`${domain}.enable`)));
   await send("Page.addScriptToEvaluateOnNewDocument", { source: ASSISTANT });
   await send("Page.addScriptToEvaluateOnNewDocument", { source: WORKERS });
   await send("Page.addScriptToEvaluateOnNewDocument", {
@@ -543,7 +550,46 @@ async function main(browser, server) {
   await picture("text-spanish");
   await showText(false);
   await picture("spanish");
+
+  // A phone has other controls, and a camera.
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 660, deviceScaleFactor: 1, mobile: true });
+  await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+  await showText(true);
+  await useNamed("Modelo");
+  await until(() => run(`Boolean(${named("Menú")})`), "a phone has a menu");
+  await examine("the page on a phone");
+  await showText(false);
+  // The first swipe already scrolls the page, also from a number, which it does not change.
+  await pressNamed("Proceso");
+  await settled();
+  const shot = async () => (await send("Page.captureScreenshot", { format: "png" })).data;
+  const swipe = async (x) => {
+    const touch = (type, touchPoints) => send("Input.dispatchTouchEvent", { type, touchPoints });
+    await touch("touchStart", [{ x, y: 450 }]);
+    for (let y = 430; y >= 250; y -= 20) {
+      await touch("touchMove", [{ x, y }]);
+      await sleep(30);
+    }
+    await touch("touchEnd", []);
+    await settled();
+  };
+  const values = () => run(`JSON.stringify([...document.querySelectorAll("#interface input")].map((one) => one.value))`);
+  const [top, before] = [await shot(), await values()];
+  await swipe(100);
+  const middle = await shot();
+  check(middle !== top, "the first swipe scrolls the page of a phone");
+  await swipe(320);
+  check(await shot() !== middle && await values() === before, "a swipe over a number scrolls and changes nothing");
+  await drop("00.jpg", readFileSync(join(FIXTURES, "photos", "00.jpg")));
+  await says("1 fotos listas");
+  await showText(true);
+  await until(() => run(`Boolean(${named("Hacer una foto")} && ${named("Elegir fotos de la galería")})`),
+    "a phone takes photos and chooses them");
+  await examine("the photos on a phone");
+  await showText(false);
+  await picture("phone");
   check(problems.length === 0, `axe finds no problem of accessibility in ${examined} pages\n${problems.join("\n")}`);
+  check(issues.size === 0, `Chrome finds no issues in the page ${[...issues].join("\n")}`);
   check(errors.length === 0, `there are no errors in the console ${errors.join("\n")}`);
 }
 

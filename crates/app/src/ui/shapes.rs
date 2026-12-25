@@ -109,11 +109,10 @@ pub fn dimensions(ui: &mut Ui, studio: &mut Studio) {
                         value = draft;
                     }
                     let widget = DragValue::new(&mut value)
-                        .speed(0.2)
                         .max_decimals(3)
                         .custom_formatter(|value, _| tidy(value).to_string())
                         .update_while_editing(false);
-                    let response = ui.add_sized([82.0, 30.0], widget).labelled_by(label.id);
+                    let response = theme::number(ui, 82.0, 0.2, widget).labelled_by(label.id);
                     let is_done =
                         response.changed() && !response.dragged() || response.drag_stopped();
                     if is_done {

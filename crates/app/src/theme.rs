@@ -4,6 +4,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Vec2,
     Visuals,
 };
+use slicerin_engine::Severity;
 
 /// Behind everything.
 pub const BACKGROUND: Color32 = Color32::from_rgb(0x0b, 0x0f, 0x16);
@@ -100,6 +101,70 @@ pub fn apply(context: &egui::Context) {
     });
 }
 
+/// Makes the controls large enough for fingers, or as large as a pointer needs.
+///
+/// # References
+///
+/// - [WCAG 2.2, target size](https://www.w3.org/WAI/WCAG22/Understanding/target-size-enhanced.html)
+pub fn fit_fingers(context: &egui::Context, is_touched: bool) {
+    context.global_style_mut(|style| {
+        let (height, padding, icon, body, small) = if is_touched {
+            (44.0, Vec2::new(14.0, 8.0), 24.0, 16.0, 13.5)
+        } else {
+            (30.0, Vec2::new(12.0, 6.0), 18.0, 14.5, 12.0)
+        };
+        style.spacing.interact_size.y = height;
+        style.spacing.button_padding = padding;
+        style.spacing.icon_width = icon;
+        for (text_style, size) in [
+            (TextStyle::Small, small),
+            (TextStyle::Body, body),
+            (TextStyle::Button, body - 0.5),
+        ] {
+            let font = FontId::new(size, FontFamily::Proportional);
+            style.text_styles.insert(text_style, font);
+        }
+    });
+}
+
+/// Whether the controls have sizes for fingers.
+pub fn is_touched(ui: &egui::Ui) -> bool {
+    ui.ctx().global_style().spacing.interact_size.y > 40.0
+}
+
+/// Something longer than its space. A finger moves it from the first touch on: `egui` alone only
+/// knows about the screen after that one.
+pub fn scroll(ui: &egui::Ui) -> egui::ScrollArea {
+    let area = egui::ScrollArea::vertical();
+    if !is_touched(ui) {
+        return area;
+    }
+    area.scroll_source(egui::scroll_area::ScrollSource {
+        drag: egui::scroll_area::DragScroll::Always,
+        ..Default::default()
+    })
+}
+
+/// A field for a number. A finger that scrolls the page over it must not change the number, so there
+/// it is only written, and the page follows the finger.
+pub fn number(
+    ui: &mut egui::Ui,
+    width: f32,
+    speed: f64,
+    field: egui::DragValue<'_>,
+) -> egui::Response {
+    let size = [width, ui.spacing().interact_size.y];
+    if !is_touched(ui) {
+        return ui.add_sized(size, field.speed(speed));
+    }
+    let response = ui.add_sized(size, field.speed(0.0));
+    if response.dragged() {
+        let along = egui::vec2(0.0, response.drag_delta().y);
+        ui.scroll_with_delta_animation(along, egui::style::ScrollAnimation::none());
+    }
+    response
+}
+
 fn visuals() -> Visuals {
     let mut visuals = Visuals::dark();
     visuals.override_text_color = Some(TEXT);
@@ -150,6 +215,14 @@ pub fn bar() -> egui::Frame {
         .inner_margin(Margin::symmetric(16, 10))
 }
 
+/// The same frame, thinner where there is little space.
+pub fn bar_in(room: crate::ui::Room) -> egui::Frame {
+    match room {
+        crate::ui::Room::Wide => bar(),
+        _ => bar().inner_margin(Margin::symmetric(12, 6)),
+    }
+}
+
 /// The main action of the page.
 pub fn primary(text: &str) -> egui::Button<'_> {
     let text = egui::RichText::new(text).color(ON_ACCENT).strong();
@@ -184,6 +257,14 @@ pub fn badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let corner = rect.min + SPACE - letters.min.to_vec2();
     ui.painter().galley(corner, galley, BACKGROUND);
     response
+}
+
+/// The colour of a diagnostic.
+pub fn severity(severity: Severity) -> Color32 {
+    match severity {
+        Severity::Warning => WARN,
+        Severity::Harmless => MUTED,
+    }
 }
 
 /// One of several choices.

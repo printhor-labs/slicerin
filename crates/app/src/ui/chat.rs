@@ -2,8 +2,8 @@
 
 use eframe::egui::text::LayoutJob;
 use eframe::egui::{
-    self, Color32, FontId, Frame, Key, KeyboardShortcut, Modifiers, RichText, ScrollArea, TextEdit,
-    TextFormat, TextStyle, Ui,
+    self, Color32, FontId, Frame, Key, KeyboardShortcut, Modifiers, RichText, TextEdit, TextFormat,
+    TextStyle, Ui,
 };
 
 use super::card;
@@ -52,7 +52,7 @@ impl ChatPage {
     /// Draws the chat. `has_sign_in` tells whether it may work without a key.
     pub fn show(&mut self, ui: &mut Ui, chat: &Chat, has_sign_in: bool) -> Option<ChatRequest> {
         if chat.access().is_none() {
-            let form = ScrollArea::vertical().id_salt("connection");
+            let form = theme::scroll(ui).id_salt("connection");
             return form
                 .show(ui, |ui| self.connect(ui, has_sign_in))
                 .inner
@@ -82,7 +82,7 @@ impl ChatPage {
                 self.write(ui, chat)
             })
             .inner;
-        ScrollArea::vertical()
+        theme::scroll(ui)
             .id_salt("conversation")
             .auto_shrink(false)
             .stick_to_bottom(true)

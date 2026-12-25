@@ -31,6 +31,11 @@ const TRIO: &[u8] = include_bytes!("../../../fixtures/trio.3mf");
 #[derive(Default)]
 struct Asked {
     choices: usize,
+    /// Whether the device has a camera and a touch screen.
+    has_camera: bool,
+    shots: usize,
+    galleries: usize,
+    is_awake: bool,
     settings: usize,
     language: Option<String>,
     reloads: usize,
@@ -63,6 +68,18 @@ impl Host for Notes {
     }
     fn choose_settings(&mut self) {
         self.0.borrow_mut().settings += 1;
+    }
+    fn has_camera(&self) -> bool {
+        self.0.borrow().has_camera
+    }
+    fn take_photo(&mut self) {
+        self.0.borrow_mut().shots += 1;
+    }
+    fn choose_photos(&mut self) {
+        self.0.borrow_mut().galleries += 1;
+    }
+    fn keep_awake(&mut self, is_busy: bool) {
+        self.0.borrow_mut().is_awake = is_busy;
     }
     fn read_dropped(&mut self, _: Vec<DroppedFileHandle>) {}
     fn save_file(&mut self, name: &str, content: &[u8]) {
@@ -293,6 +310,38 @@ fn a_model_becomes_gcode() {
         task: Task::Slice,
     };
     assert_eq!(slice(&job, &()).unwrap().gcode, gcode.into_bytes());
+}
+
+#[test]
+fn a_warning_is_explained_and_marked_in_the_scene() {
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    user.click("Slice");
+    user.harness
+        .get_all_by_label("Slice")
+        .last()
+        .unwrap()
+        .click();
+    user.harness.run();
+    user.finish_job();
+    // The part is so small that its layers cannot cool.
+    assert!(user.sees("The layer has less time to cool than requested"));
+    assert!(user.sees("The plastic is still soft when the next layer starts"));
+    assert!(user.sees("Print several parts at the same time"));
+    assert!(!user.sees("Position"));
+    let sliced = slice(user.asked.borrow().jobs.last().unwrap(), &()).unwrap();
+    let place = &sliced.summary.plan.diagnostics[0].places[0];
+    let name = format!("Layers {} to {}", place.first_layer, place.last_layer);
+    user.click(&name);
+    let [x, y, z] = place.position_mm;
+    assert!(user.sees(&format!("X {x:.1}  Y {y:.1}  Z {z:.1} mm")));
+    // Now the mark is in the middle of the scene, and tells what it is about.
+    let hint = format!("than requested\n{name}");
+    assert!(!user.sees(&hint));
+    let at = middle(&user);
+    user.harness.hover_at(at);
+    user.harness.run_steps(60);
+    assert!(user.sees(&hint));
 }
 
 /// Seconds between two frames, as on a usual screen.
@@ -671,6 +720,126 @@ fn a_narrow_window_has_everything() {
     let size = user.harness.get_by_label_contains("12.00 × 8.00").rect();
     assert!(scene.width() > 360.0 && scene.height() > 100.0, "{scene}");
     assert!(size.left() > 0.0 && size.right() < 390.0 && size.top() > scene.bottom());
+}
+
+/// Someone with a phone.
+fn phone(width: f32, height: f32) -> User {
+    let mut user = User::new();
+    user.asked.borrow_mut().has_camera = true;
+    user.harness.set_size(vec2(width, height));
+    user.harness.run();
+    user
+}
+
+/// A control that is completely on the screen and large enough for a finger.
+fn assert_reachable(user: &User, label: &str) {
+    let screen = user.harness.ctx.content_rect();
+    let found = user.harness.get_by_label(label).rect();
+    assert!(screen.contains_rect(found), "{label}: {found}");
+    assert!(
+        found.height() >= 43.9 && found.width() >= 43.9,
+        "{label}: {found}"
+    );
+}
+
+#[test]
+fn an_object_is_copied_with_the_camera_of_a_phone() {
+    // The space that the browser of a small phone and of a usual one leaves.
+    for (width, height) in [(360.0, 560.0), (390.0, 660.0)] {
+        let mut user = phone(width, height);
+        for label in [
+            "Save the sheet with marks",
+            "Take a photo",
+            "Choose photos of the gallery",
+        ] {
+            assert_reachable(&user, label);
+        }
+        assert!(
+            user.harness
+                .query_by_label("Scene of the printer")
+                .is_none()
+        );
+        user.click("Take a photo");
+        user.click("Choose photos of the gallery");
+        let counts = |user: &User| (user.asked.borrow().shots, user.asked.borrow().galleries);
+        assert_eq!(counts(&user), (1, 1));
+
+        // Phones may give the same name to all of them.
+        let photo = |i: u8| [&[0xff, 0xd8, 0xff, 0xe0][..], &[i]].concat();
+        for i in 0..19 {
+            user.open(&[("image.jpg", &photo(i))]);
+        }
+        assert!(user.sees("19 photos. From 20 to 40"));
+        assert_reachable(&user, "Take a photo");
+        user.click("Remove the last one");
+        assert!(user.sees("18 photos."));
+        user.open(&[("image.jpg", &photo(50)), ("image.jpg", &photo(51))]);
+        // Now the next step is to use them.
+        assert_reachable(&user, "Make the part");
+        assert_reachable(&user, "Take a photo");
+        assert!(!user.asked.borrow().is_awake);
+        user.click("Make the part");
+        assert_eq!(user.asked.borrow().jobs.len(), 1);
+        assert!(user.asked.borrow().is_awake);
+        assert!(user.sees("Cancel"));
+        user.click("Cancel");
+        assert!(!user.asked.borrow().is_awake);
+    }
+}
+
+#[test]
+fn a_phone_reaches_everything() {
+    for (width, height) in [(360.0, 560.0), (390.0, 660.0), (780.0, 340.0)] {
+        let mut user = phone(width, height);
+        user.open(&[("step.stl", STEP)]);
+        let scene = user.harness.get_by_label("Scene of the printer").rect();
+        assert!(scene.width() > 300.0 && scene.height() > 120.0, "{scene}");
+        for page in ["Printer", "Filament", "Process", "Model"] {
+            // The title of a card may have the same name.
+            let role = eframe::egui::accesskit::Role::Button;
+            let tab = user.harness.get_by_role_and_label(role, page);
+            assert!(
+                user.harness.ctx.content_rect().contains_rect(tab.rect()),
+                "{page}"
+            );
+            tab.click();
+            user.harness.run();
+        }
+        // The menu has what the header of a large screen shows.
+        user.click("Menu");
+        for label in ["Undo", "Redo", "Open settings…", "Settings"] {
+            assert_reachable(&user, label);
+        }
+        assert!(user.sees("Español"));
+        user.click("Settings");
+        assert!(user.sees("Your settings"));
+        user.click("Close");
+        // The chat takes the place of the page, and a step brings it back.
+        user.click("Chat");
+        assert!(user.sees("Chat with Claude"));
+        user.harness
+            .get_all_by_label("Slice")
+            .next()
+            .unwrap()
+            .click();
+        user.harness.run();
+        assert!(!user.sees("Chat with Claude"));
+        user.harness
+            .get_all_by_label("Slice")
+            .last()
+            .unwrap()
+            .click();
+        user.harness.run();
+        user.finish_job();
+        let scene = user.harness.get_by_label("Scene of the printer").rect();
+        assert!(scene.height() > 90.0, "{scene}");
+        let screen = user.harness.ctx.content_rect();
+        let slider = user
+            .harness
+            .get_by_role_and_label(eframe::egui::accesskit::Role::Slider, "Layer");
+        assert!(screen.contains_rect(slider.rect()), "{}", slider.rect());
+        assert_reachable(&user, "Download G-code");
+    }
 }
 
 #[test]

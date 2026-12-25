@@ -39,16 +39,16 @@ pub use job::{JobFile, JobObject};
 pub use operations::{
     AdjustSettings, Alternative, ArrangeObjects, Bytes, ChangeSettings, CheckObject, Combination,
     CombineObjects, CompareAlternatives, Comparison, CopyObject, CreateDocument, CreateObject,
-    DefectGroup, DefectName, Deposit, Description, DiagnosticGroup, Done, DrawLayer, DrawObjects,
-    EdgeList, EdgeSummary, EditObject, Effect, Estimate, ExportModel, ExportedModel, GUIDE, Gcode,
-    GetRecipe, GetSettings, ImportModel, InspectObject, LayObject, LegendEntry, ListEdges,
-    ListObjects, MadeObject, MakePhotoSheet, Measurements, ModelFormat, NamedFile, Needs,
-    NewPlacement, ObjectList, ObjectSummary, OpenJob, Operation, Orientation, PHOTO_ADVICE,
-    PhotoSheet, Picture, PlaceObject, PlanId, PlanObjects, PlanSummary, PreparedPlan, Printability,
-    PrintabilityIssue, PrintabilityName, RecipeResponse, RedoChange, RemoveObject, RenameObject,
-    RepairSummary, Report, SaveJob, SectionObject, SectionSummary, SettingsResponse, StepChange,
-    StepSummary, SuggestOrientations, Suggestions, TurnObject, UndoChange, VerifyPlan, WriteGcode,
-    catalogue, is_photo, is_scan,
+    DefectGroup, DefectName, Deposit, Description, DiagnosticGroup, DiagnosticPlace, Done,
+    DrawLayer, DrawObjects, EdgeList, EdgeSummary, EditObject, Effect, Estimate, ExportModel,
+    ExportedModel, GUIDE, Gcode, GetRecipe, GetSettings, ImportModel, InspectObject, LayObject,
+    LegendEntry, ListEdges, ListObjects, MadeObject, MakePhotoSheet, Measurements, ModelFormat,
+    NamedFile, Needs, NewPlacement, ObjectList, ObjectSummary, OpenJob, Operation, Orientation,
+    PHOTO_ADVICE, PhotoSheet, Picture, PlaceObject, PlanId, PlanObjects, PlanSummary, PreparedPlan,
+    Printability, PrintabilityIssue, PrintabilityName, RecipeResponse, RedoChange, RemoveObject,
+    RenameObject, RepairSummary, Report, SaveJob, SectionObject, SectionSummary, SettingsResponse,
+    StepChange, StepSummary, SuggestOrientations, Suggestions, TurnObject, UndoChange, VerifyPlan,
+    WriteGcode, catalogue, is_photo, is_scan,
 };
 pub use placement::Placement;
 pub use recipe::{
@@ -58,7 +58,7 @@ pub use recipe::{
     Step, TextureName, TextureSide, Turn, scan_surface,
 };
 pub use session::Session;
-pub use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Stage};
+pub use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Severity, Stage};
 pub use slicerin_fdm::{
     FdmSettings, Firmware, InfillPattern, InvalidSetting, MachineSettings, MaterialSettings,
     ProcessSettings, Seam,

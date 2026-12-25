@@ -4,10 +4,11 @@ use std::cell::RefCell;
 use std::f64::consts::FRAC_PI_4;
 
 use serde::{Deserialize, Serialize};
-use slicerin_cam::monitor::{Diagnostic, DiagnosticCode};
+use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, FloatingPiece};
 use slicerin_cam::planar::Layer;
 use slicerin_kernel::{
-    Curve as _, Join, Location, Outline, Path2, Point2, Region2, RegionError, Rotation2, Tolerance,
+    Bounds2, Curve as _, Join, Location, Outline, Path2, Point2, Region2, RegionError, Rotation2,
+    Tolerance,
 };
 use slicerin_motion::Role;
 
@@ -191,9 +192,6 @@ impl<'a> LayerPlanner<'a> {
                 solid = solid.difference(&bridge.area, self.tolerance)?.region;
             }
         }
-        if let (Some(below), false) = (below, process.supports) {
-            self.report_floating(index, part, below)?;
-        }
         let accuracy = self.tolerance.fit;
         let room = Room {
             wall: Outline::new(walls.levels.first().unwrap_or(part), accuracy),
@@ -204,14 +202,18 @@ impl<'a> LayerPlanner<'a> {
         let top = self.layers[index].top;
         let mut levels = walls.levels;
         levels.reverse();
-        Ok(Island {
+        let island = Island {
             walls: levels,
             strokes: walls.strokes,
             bridges,
             solid: infill::solid(&solid, direction, bead, self.tolerance)?,
             sparse: infill::sparse(&fill.sparse, how, top, direction, bead, self.tolerance)?,
             room,
-        })
+        };
+        if let (Some(below), false) = (below, process.supports) {
+            self.report_floating(index, part, below, !island.is_empty())?;
+        }
+        Ok(island)
     }
 
     /// Reports a part of a layer that touches nothing below.
@@ -220,6 +222,7 @@ impl<'a> LayerPlanner<'a> {
         layer: usize,
         part: &Region2,
         below: &Region2,
+        is_printed: bool,
     ) -> Result<(), RegionError> {
         // Most parts have some corner above the layer below, which is fast to find out.
         let outline = Outline::new(below, self.tolerance.chord);
@@ -228,13 +231,67 @@ impl<'a> LayerPlanner<'a> {
             return Ok(());
         }
         if part.intersection(below, self.tolerance)?.region.is_empty() {
+            let floating = FloatingPiece {
+                is_printed,
+                joins: self.joins(layer, part)?,
+            };
+            let bounds = part.parts()[0].outer().bounds(self.tolerance.chord);
             self.diagnostics.borrow_mut().push(Diagnostic {
-                code: DiagnosticCode::Floating,
-                layer,
-                position: part.parts()[0].outer().start(),
+                floating: Some(floating),
+                ..about(DiagnosticCode::Floating, layer, bounds)
             });
         }
         Ok(())
+    }
+
+    /// The first layer above where a piece of a layer is connected to another piece. It follows
+    /// what lies on the piece from layer to layer.
+    fn joins(&self, layer: usize, piece: &Region2) -> Result<Option<usize>, RegionError> {
+        let touch = |a: &Region2, b: &Region2| -> Result<bool, RegionError> {
+            let chord = self.tolerance.chord;
+            let near = a.bounds(chord).zip(b.bounds(chord));
+            if !near.is_some_and(|(a, b)| a.intersects(b)) {
+                return Ok(false);
+            }
+            Ok(!a.intersection(b, self.tolerance)?.region.is_empty())
+        };
+        let parts = |layer: usize| {
+            self.sections[layer]
+                .parts()
+                .iter()
+                .cloned()
+                .map(Region2::from)
+        };
+        let mut piece = piece.clone();
+        let end = self
+            .sections
+            .len()
+            .min(layer + 1 + FloatingPiece::LAYERS_AHEAD);
+        for above in layer + 1..end {
+            let mut others = Vec::new();
+            for other in parts(above - 1) {
+                if !touch(&other, &piece)? {
+                    others.push(other);
+                }
+            }
+            let mut grown = Region2::EMPTY;
+            for part in parts(above) {
+                if !touch(&part, &piece)? {
+                    continue;
+                }
+                for other in &others {
+                    if touch(&part, other)? {
+                        return Ok(Some(above));
+                    }
+                }
+                grown = grown.union(&part, self.tolerance)?.region;
+            }
+            if grown.is_empty() {
+                break;
+            }
+            piece = grown;
+        }
+        Ok(None)
     }
 
     /// Reports where a part is narrower than a bead. A bead cannot reach the tip of a
@@ -251,7 +308,6 @@ impl<'a> LayerPlanner<'a> {
         let printed = outer.offset(reach, Join::Round, self.tolerance)?.region;
         let missing = part.difference(&printed, self.tolerance)?.region;
         for thin in missing.parts() {
-            let position = thin.outer().start();
             let outline = Outline::new(&thin.clone().into(), self.tolerance.chord);
             let is_there = |stroke: &Stroke| {
                 let mut curves = stroke.path.curves().iter();
@@ -262,11 +318,9 @@ impl<'a> LayerPlanner<'a> {
             }
             let area = Region2::from(thin.clone()).area(AREA_ACCURACY);
             if area > bead.width * bead.width {
-                self.diagnostics.borrow_mut().push(Diagnostic {
-                    code: DiagnosticCode::ThinFeature,
-                    layer,
-                    position,
-                });
+                let bounds = thin.outer().bounds(self.tolerance.chord);
+                let thin = about(DiagnosticCode::ThinFeature, layer, bounds);
+                self.diagnostics.borrow_mut().push(thin);
             }
         }
         Ok(())
@@ -301,6 +355,15 @@ impl<'a> LayerPlanner<'a> {
             tasks.extend(loops);
         }
         Ok(tasks)
+    }
+}
+
+/// A diagnostic about everything inside some bounds.
+fn about(code: DiagnosticCode, layer: usize, bounds: Bounds2) -> Diagnostic {
+    let size = bounds.size();
+    Diagnostic {
+        size: Some([size.x, size.y]),
+        ..Diagnostic::new(code, layer, bounds.center())
     }
 }
 

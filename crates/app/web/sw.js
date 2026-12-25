@@ -9,6 +9,7 @@ const FIXED = [
   "update.js",
   "text-view.js",
   "install.js",
+  "phone.js",
   "manifest.webmanifest",
   "icons/slicerin-icon.svg",
   "icons/icon-192.png",

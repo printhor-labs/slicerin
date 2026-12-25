@@ -22,7 +22,8 @@ tried with a real phone and this sheet**; see "What is missing".
 7. **JPEG and PNG are read**, in pure Rust. HEIC has no decoder in pure Rust, so the error says how to get JPEG. The EXIF data only tell whether
    two photos had the same lens.
 8. **In the browser of a phone, a button opens the camera** through a file field with `capture`. That gives photos in full resolution, unlike a
-   video stream, and needs no permission.
+   video stream, and needs no permission. Another button opens the gallery, because it is quicker to take all photos with the camera app.
+   On a phone these steps fill the screen, one below the other, and the screen stays on during the calculation.
 
 ## Alternatives
 

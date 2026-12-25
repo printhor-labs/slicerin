@@ -250,11 +250,10 @@ impl Operation for SectionObject {
         let tolerance = &session.tolerance;
         let mut sections = planar::slice(solid, &Frame::WORLD, &[layer], tolerance);
         let section = sections.next().transpose()?.unwrap_or_default();
-        let diagnostics = section.notes.iter().map(|note| Diagnostic {
-            code: note.kind.into(),
-            layer: self.layer - 1,
-            position: note.position,
-        });
+        let diagnostics = section
+            .notes
+            .iter()
+            .map(|note| Diagnostic::new(note.kind.into(), self.layer - 1, note.position));
         let region = &section.region;
         let svg = self.draw.then(|| {
             let paths: Vec<Path2> = region.loops().cloned().collect();
@@ -267,7 +266,7 @@ impl Operation for SectionObject {
             perimeter_mm: region.perimeter(ACCURACY),
             parts: region.parts().len(),
             holes: region.parts().iter().map(|part| part.holes().len()).sum(),
-            diagnostics: group(diagnostics),
+            diagnostics: group(diagnostics, |_| layer.middle()),
             svg,
         })
     }

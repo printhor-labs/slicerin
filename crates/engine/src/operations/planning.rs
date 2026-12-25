@@ -5,8 +5,9 @@ use std::fmt;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Stage};
+use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Severity, Stage};
 use slicerin_fdm::{FdmInput, FdmPart, FdmSettings, LayerPlan, PlanError, Preparation};
+use slicerin_kernel::Point2;
 use slicerin_motion::Program;
 
 use super::{Effect, Operation};
@@ -52,8 +53,14 @@ pub struct PlanSummary {
 pub struct DiagnosticGroup {
     /// What happened.
     pub code: DiagnosticCode,
-    /// The same as a sentence.
+    /// How much the most serious one matters.
+    pub severity: Severity,
+    /// The code as a sentence.
     pub message: String,
+    /// Why it happens and what it means for the print.
+    pub cause: String,
+    /// What the user can do about it, or nothing if there is no need.
+    pub advice: Option<String>,
     /// How often.
     pub count: usize,
     /// The layer of the first one, counted from one.
@@ -61,26 +68,104 @@ pub struct DiagnosticGroup {
     /// Position of the first one in that layer, in mm. For a plan, on the bed of the
     /// machine; for a section, in the coordinates of the object.
     pub first_position_mm: [f64; 2],
+    /// The places, from the lowest one. The same place in consecutive layers is only there once.
+    /// There are at most 50.
+    pub places: Vec<DiagnosticPlace>,
+    /// How many of `count` are in none of the places, because there are too many.
+    pub not_listed: usize,
 }
 
-/// Puts diagnostics of the same kind together, in the order in which they first appear.
-pub fn group(diagnostics: impl IntoIterator<Item = Diagnostic>) -> Vec<DiagnosticGroup> {
+/// A place that a diagnostic is about, in one layer or in several consecutive ones.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DiagnosticPlace {
+    /// Its lowest layer, counted from one.
+    pub first_layer: usize,
+    /// Its highest layer, counted from one.
+    pub last_layer: usize,
+    /// Its middle in the lowest layer, in mm, with the coordinates of `first_position_mm`.
+    pub position_mm: [f64; 3],
+    /// Width and depth in the lowest layer, in mm, if it is more than a point.
+    pub size_mm: Option<[f64; 2]>,
+    /// How much it matters.
+    pub severity: Severity,
+    /// For a piece that starts in the air: whether it is large enough to print something in its
+    /// lowest layer.
+    pub is_printed: Option<bool>,
+    /// For a piece that starts in the air: the layer, counted from one, where it is connected to
+    /// another piece. Nothing if that does not happen in the next 20 layers.
+    pub joins_layer: Option<usize>,
+}
+
+/// The most places of a group.
+const MOST_PLACES: usize = 50;
+
+/// How far a place may move from one layer to the next one, in mm.
+const SAME_PLACE: f64 = 1.0;
+
+impl DiagnosticPlace {
+    /// Whether a diagnostic is about the same place in the next layer.
+    fn continues(&self, found: &Diagnostic, latest: [f64; 2]) -> bool {
+        // A layer that is too short is a place as a whole.
+        let is_near = found.code == DiagnosticCode::ShortLayer
+            || found.position.distance(Point2::new(latest[0], latest[1])) <= SAME_PLACE;
+        // Layers of places are counted from one.
+        self.last_layer == found.layer && self.severity == found.severity() && is_near
+    }
+}
+
+/// Puts diagnostics of the same kind together, in the order in which they first appear. `height`
+/// is the Z of a layer, counted from zero.
+pub fn group(
+    diagnostics: impl IntoIterator<Item = Diagnostic>,
+    height: impl Fn(usize) -> f64,
+) -> Vec<DiagnosticGroup> {
     let mut groups: Vec<DiagnosticGroup> = Vec::new();
-    for Diagnostic {
-        code,
-        layer,
-        position,
-    } in diagnostics
-    {
-        match groups.iter_mut().find(|group| group.code == code) {
-            Some(group) => group.count += 1,
-            None => groups.push(DiagnosticGroup {
+    // Where each place of each group is in its highest layer.
+    let mut latest: Vec<Vec<[f64; 2]>> = Vec::new();
+    for found in diagnostics {
+        let (code, severity) = (found.code, found.severity());
+        let position = [found.position.x, found.position.y];
+        let index = groups.iter().position(|group| group.code == code);
+        let index = index.unwrap_or_else(|| {
+            groups.push(DiagnosticGroup {
                 code,
+                severity,
                 message: code.to_string(),
-                count: 1,
-                first_layer: layer + 1,
-                first_position_mm: [position.x, position.y],
-            }),
+                cause: String::new(),
+                advice: None,
+                count: 0,
+                first_layer: found.layer + 1,
+                first_position_mm: position,
+                places: Vec::new(),
+                not_listed: 0,
+            });
+            latest.push(Vec::new());
+            groups.len() - 1
+        });
+        let (group, latest) = (&mut groups[index], &mut latest[index]);
+        group.count += 1;
+        group.severity = group.severity.max(severity);
+        group.cause = code.cause(group.severity).to_owned();
+        if group.severity == Severity::Warning {
+            group.advice = code.advice().map(str::to_owned);
+        }
+        let mut places = group.places.iter_mut().zip(latest.iter_mut());
+        if let Some((place, latest)) = places.find(|(place, at)| place.continues(&found, **at)) {
+            place.last_layer += 1;
+            *latest = position;
+        } else if group.places.len() < MOST_PLACES {
+            group.places.push(DiagnosticPlace {
+                first_layer: found.layer + 1,
+                last_layer: found.layer + 1,
+                position_mm: [position[0], position[1], height(found.layer)],
+                size_mm: found.size,
+                severity,
+                is_printed: found.floating.map(|piece| piece.is_printed),
+                joins_layer: found.floating.and_then(|piece| Some(piece.joins? + 1)),
+            });
+            latest.push(position);
+        } else {
+            group.not_listed += 1;
         }
     }
     groups
@@ -268,7 +353,9 @@ fn keep(
         plan: id,
         layers: tops.len(),
         steps: program.steps.len(),
-        diagnostics: group(diagnostics),
+        diagnostics: group(diagnostics, |layer| {
+            tops.get(layer).copied().unwrap_or_default()
+        }),
     };
     session.plan = Some(Plan {
         id,
@@ -277,4 +364,53 @@ fn keep(
         tops,
     });
     summary
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    use super::*;
+
+    #[test]
+    fn a_place_in_consecutive_layers_is_one_place() {
+        let thin = |layer: usize, x: f64| {
+            Diagnostic::new(DiagnosticCode::ThinFeature, layer, Point2::new(x, 0.0))
+        };
+        // Two places side by side, of which one leans, and one of them again further up.
+        let found = [
+            thin(4, 0.0),
+            thin(4, 9.0),
+            thin(5, 0.8),
+            thin(5, 9.0),
+            thin(6, 1.6),
+            thin(9, 9.0),
+        ];
+        let groups = group(found, |layer| layer as f64);
+        assert_eq!(groups.len(), 1);
+        let places = groups[0].places.iter();
+        let places: Vec<_> = places
+            .map(|place| (place.first_layer, place.last_layer, place.position_mm))
+            .collect();
+        let expected = [
+            (5, 7, [0.0, 0.0, 4.0]),
+            (5, 6, [9.0, 0.0, 4.0]),
+            (10, 10, [9.0, 0.0, 9.0]),
+        ];
+        assert_eq!(places, expected);
+        assert_eq!((groups[0].count, groups[0].not_listed), (6, 0));
+        assert!(groups[0].advice.is_some());
+    }
+
+    #[test]
+    fn too_many_places_are_only_counted() {
+        let point = |i: usize| Point2::new(10.0 * i as f64, 0.0);
+        let found = (0..80).map(|i| Diagnostic::new(DiagnosticCode::LooseJoint, 0, point(i)));
+        let groups = group(found, |_| 0.2);
+        assert_eq!(groups[0].places.len(), MOST_PLACES);
+        assert_eq!((groups[0].count, groups[0].not_listed), (80, 30));
+        assert_eq!(groups[0].severity, Severity::Harmless);
+        assert_eq!(groups[0].advice, None);
+    }
 }

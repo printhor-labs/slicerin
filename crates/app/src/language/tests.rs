@@ -70,6 +70,8 @@ const SAME: &[&str] = &[
     "top_diameter / 2",
     "{} · {} cm³",
     "{} × {} × {} mm",
+    "{} · {} × {} mm",
+    "X {}  Y {}  Z {} mm",
     // The two names with it are in the list.
     "{} of all",
     "Key(..)",

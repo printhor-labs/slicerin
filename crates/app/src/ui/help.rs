@@ -113,20 +113,29 @@ fn show(ui: &mut Ui, title: &str, text: &str) {
         let name = format!("{}: {title}", tr("Instructions"));
         egui::WidgetInfo::labeled(egui::Role::Button, true, name)
     });
+    let screen = ui.ctx().content_rect().size();
+    let width = 340.0_f32.min(screen.x - 40.0);
     Popup::from_toggle_button_response(&icon)
         .close_behavior(PopupCloseBehavior::CloseOnClick)
-        .width(340.0)
+        .width(width)
         .show(|ui| {
-            ui.set_max_width(340.0);
-            for paragraph in text.lines() {
-                ui.add(egui::Label::new(paragraph).wrap());
-            }
+            ui.set_max_width(width);
+            let height = screen.y - 60.0;
+            let area = theme::scroll(ui)
+                .max_height(height)
+                .min_scrolled_height(height);
+            area.show(ui, |ui| {
+                for paragraph in text.lines() {
+                    ui.add(egui::Label::new(paragraph).wrap());
+                }
+            });
         });
 }
 
 /// An “i” in a circle.
 fn icon(ui: &mut Ui) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+    let side = if theme::is_touched(ui) { 40.0 } else { 24.0 };
+    let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
     let is_active = response.hovered() || response.has_focus();
     let color = if is_active {
         theme::ACCENT_STRONG

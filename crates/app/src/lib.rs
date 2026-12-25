@@ -42,7 +42,7 @@ use saved::SavedSettings;
 use studio::{Status, Studio};
 use ui::chat::{ChatPage, ChatRequest};
 use ui::saved::{SavedPage, SavedRequest};
-use ui::{Editor, ModelPage, ModelRequest, Page, ResultPage, result::Request};
+use ui::{Editor, ModelPage, ModelRequest, Page, ResultPage, Room, result::Request};
 use view::{Layers, View};
 
 /// The icon, 192 pixels wide.
@@ -60,6 +60,9 @@ const LANGUAGE_KEY: &str = "slicerin.language";
 /// What a user of this version should know.
 const CAUTION: &str = "Beta: this version can still fail while it runs. Save your work often, check \
                        the G-code before you print and watch the machine.";
+
+/// The version of the app.
+const VERSION: &str = concat!("Version ", env!("CARGO_PKG_VERSION"));
 
 /// Where the key for Claude is kept, if the user wants that.
 const KEY_KEY: &str = "slicerin.claude.key";
@@ -96,6 +99,12 @@ pub struct SlicerinApp {
     chat: Chat,
     chat_page: ChatPage,
     is_chat_open: bool,
+    /// Whether the controls have sizes for fingers.
+    is_touched: bool,
+    /// Whether the host knows that a calculation is running.
+    is_busy: bool,
+    /// The height of the page in the last frame.
+    page_height: f32,
     /// The settings with a name, and the window for them.
     saved: SavedSettings,
     saved_page: SavedPage,
@@ -156,6 +165,9 @@ impl SlicerinApp {
             chat: Chat::default(),
             chat_page: ChatPage::default(),
             is_chat_open: false,
+            is_touched: false,
+            is_busy: false,
+            page_height: 0.0,
             saved: SavedSettings::default(),
             saved_page: SavedPage::default(),
             stored: SavedSettings::default(),
@@ -227,26 +239,38 @@ impl SlicerinApp {
         self.call_claude();
         self.use_shortcuts(ui);
         self.guard(self.has_work());
+        let room = Room::of(ui.available_size());
+        self.adapt(ui, room);
         egui::Panel::top("header")
-            .frame(theme::bar())
+            .frame(theme::bar_in(room))
             .show(ui, |ui| {
                 ui::landmark(ui, egui::Role::Banner, &tr("Program"));
-                self.header(ui);
+                if room == Room::Wide {
+                    self.header(ui);
+                } else {
+                    self.small_header(ui, room);
+                }
             });
         if self.is_outdated {
-            let frame = theme::bar().fill(theme::ACCENT_SOFT);
+            let frame = theme::bar_in(room).fill(theme::ACCENT_SOFT);
             egui::Panel::top("update").frame(frame).show(ui, |ui| {
                 ui::landmark(ui, egui::Role::Region, &tr("New version"));
                 self.offer_update(ui);
             });
         }
+        if room == Room::Upright {
+            // Below, where the thumb is.
+            egui::Panel::bottom("steps")
+                .frame(theme::bar_in(room).inner_margin(egui::Margin::symmetric(4, 4)))
+                .show(ui, |ui| self.tabs(ui));
+        }
         egui::Panel::bottom("footer")
-            .frame(theme::bar())
+            .frame(theme::bar_in(room))
             .show(ui, |ui| {
                 ui::landmark(ui, egui::Role::ContentInfo, &tr("Latest news"));
-                self.footer(ui);
+                self.footer(ui, room);
             });
-        let has_room = ui.available_width() >= WIDE;
+        let has_room = room == Room::Wide && ui.available_width() >= WIDE;
         if self.is_chat_open && has_room {
             egui::Panel::right("chat")
                 .exact_size(370.0)
@@ -257,33 +281,87 @@ impl SlicerinApp {
                     self.show_chat(ui);
                 });
         }
-        // On a narrow screen, such as that of a phone, the page is below the scene.
-        let page = if ui.available_width() < 720.0 {
-            egui::Panel::bottom("page below").exact_size(ui.available_height() * 0.55)
+        let is_chat = self.is_chat_open && !has_room;
+        let frame = egui::Frame::new().fill(theme::BACKGROUND).inner_margin(12);
+        let share = self.share_of_page(room, is_chat);
+        if share >= 1.0 {
+            egui::CentralPanel::no_frame()
+                .frame(frame)
+                .show(ui, |ui| self.main(ui, is_chat));
         } else {
-            egui::Panel::left("page").exact_size(380.0)
-        };
-        page.resizable(false)
-            .frame(egui::Frame::new().fill(theme::BACKGROUND).inner_margin(12))
-            .show(ui, |ui| {
-                let is_chat = self.is_chat_open && !has_room;
-                let title = if is_chat { "Chat" } else { self.page.title() };
-                ui::landmark(ui, egui::Role::Main, &tr(title));
-                if is_chat {
-                    self.show_chat(ui);
-                } else {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.page(ui));
-                }
+            let page = if room == Room::Upright {
+                egui::Panel::bottom("page below").exact_size(ui.available_height() * share)
+            } else {
+                egui::Panel::left("page").exact_size(380.0_f32.min(ui.available_width() * share))
+            };
+            page.resizable(false)
+                .frame(frame)
+                .show(ui, |ui| self.main(ui, is_chat));
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                ui::landmark(ui, egui::Role::Region, &tr("Scene"));
+                self.scene(ui, room);
             });
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            ui::landmark(ui, egui::Role::Region, &tr("Scene"));
-            self.scene(ui);
-        });
+        }
         self.show_saved(ui);
         if let Some(job) = self.studio.take_job() {
             self.host.start(job);
         }
         self.announce();
+    }
+
+    /// Uses sizes for fingers on small screens and on those that are touched.
+    fn adapt(&mut self, ui: &mut Ui, room: Room) {
+        let is_touched = room != Room::Wide || self.host.has_camera();
+        if self.is_touched != is_touched {
+            self.is_touched = is_touched;
+            theme::fit_fingers(ui.ctx(), is_touched);
+            // This frame has already begun with the other sizes.
+            ui.set_style(ui.ctx().global_style());
+        }
+        let is_busy = self.studio.progress().is_some();
+        if self.is_busy != is_busy {
+            self.is_busy = is_busy;
+            self.host.keep_awake(is_busy);
+        }
+    }
+
+    /// The part of the space that belongs to the page, next to the scene. On a small screen the
+    /// scene only appears where it helps.
+    fn share_of_page(&self, room: Room, is_chat: bool) -> f32 {
+        let shows_scene = !is_chat
+            && match self.page {
+                Page::Model => self.studio.part().is_some(),
+                Page::Result => self.studio.result().is_some() || self.studio.part().is_some(),
+                Page::Machine | Page::Material | Page::Process => false,
+            };
+        match room {
+            Room::Wide => 1.0 / 1.5,
+            _ if !shows_scene => 1.0,
+            Room::Low => 0.45,
+            // The controls of the layers need space above it.
+            Room::Upright if self.page == Page::Result && self.studio.result().is_some() => 0.36,
+            Room::Upright => 0.55,
+        }
+    }
+
+    /// The page or, if there is no room next to it, the chat.
+    fn main(&mut self, ui: &mut Ui, is_chat: bool) {
+        let title = if is_chat { "Chat" } else { self.page.title() };
+        ui::landmark(ui, egui::Role::Main, &tr(title));
+        if is_chat {
+            return self.show_chat(ui);
+        }
+        let height = ui.available_height();
+        // The keyboard of a phone leaves less space, and must not hide the field.
+        let is_smaller = height < self.page_height;
+        self.page_height = height;
+        theme::scroll(ui).id_salt(self.page.title()).show(ui, |ui| {
+            self.page(ui);
+            let focused = ui.memory(|memory| memory.focused()).filter(|_| is_smaller);
+            if let Some(field) = focused.and_then(|id| ui.ctx().read_response(id)) {
+                ui.scroll_to_rect(field.rect, Some(egui::Align::Center));
+            }
+        });
     }
 
     fn receive(&mut self, ui: &Ui) {
@@ -569,100 +647,196 @@ impl SlicerinApp {
                     ui.label(RichText::new(tr("Slicerin")).size(17.0).strong());
                     theme::badge(ui, &tr("BETA")).on_hover_text(tr(CAUTION));
                 });
-                let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
-                ui.label(RichText::new(tr(version)).small().color(theme::MUTED));
+                ui.label(RichText::new(tr(VERSION)).small().color(theme::MUTED));
             });
             ui.add_space(8.0);
-            let open = ui.button(tr("Open settings…"));
-            let help = tr("Uses the settings of a .json file, such as one that you exported");
-            if open.on_hover_text(help).clicked() {
-                self.host.choose_settings();
+            self.tools(ui);
+            self.language(ui);
+            self.chat_button(ui);
+            self.install_button(ui);
+        });
+        self.steps(ui);
+    }
+
+    /// The header of a small screen: one row, with a menu for what is needed less often.
+    fn small_header(&mut self, ui: &mut Ui, room: Room) {
+        ui.horizontal(|ui| {
+            if let Some(icon) = &self.icon {
+                ui.add(egui::Image::new((icon.id(), egui::vec2(28.0, 28.0))));
             }
-            let (undoable, redoable) = self.studio.history();
-            let undo = ui.add_enabled(undoable > 0, egui::Button::new(tr("Undo")));
-            if undo.clicked() {
-                self.studio.undo();
+            if room == Room::Low {
+                self.steps(ui);
+            } else {
+                ui.label(RichText::new(tr("Slicerin")).size(17.0).strong());
+                theme::badge(ui, &tr("BETA"));
             }
-            let redo = ui.add_enabled(redoable > 0, egui::Button::new(tr("Redo")));
-            if redo.clicked() {
-                self.studio.redo();
-            }
-            let settings = ui.button(tr("Settings"));
-            let help = tr("Save, load and export your settings");
-            if settings.on_hover_text(help).clicked() {
-                self.saved_page.is_open = true;
-            }
-            if self.host.has_assistant() {
-                let toggle = ui.checkbox(&mut self.is_assisted, tr("Assistant"));
-                let toggle = toggle.on_hover_text(tr(
-                    "Lets the AI assistant of your browser see and change this document. What it \
-                     sees may leave your computer. You can undo its changes.",
-                ));
-                if toggle.changed() {
-                    let tools = self.is_assisted.then(assistant::tools);
-                    self.host.offer(&tools.unwrap_or_default());
-                    if !self.is_assisted && self.waiting.is_some() {
-                        self.perform(Request::Cancel);
-                    }
-                    self.studio.say(if self.is_assisted {
-                        "The assistant of your browser can use this page now."
-                    } else {
-                        "The assistant cannot use this page any more."
+            let layout = egui::Layout::right_to_left(egui::Align::Center);
+            ui.with_layout(layout, |ui| {
+                let menu = ui.button(tr("Menu"));
+                egui::Popup::from_toggle_button_response(&menu)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .align(egui::RectAlign::BOTTOM_END)
+                    .width(280.0)
+                    .show(|ui| {
+                        let height = ui.ctx().content_rect().height() - 90.0;
+                        theme::scroll(ui)
+                            .max_height(height)
+                            .min_scrolled_height(height)
+                            .show(ui, |ui| self.menu(ui));
                     });
-                }
-            }
-            let mut language = Language::current();
-            let label = ui.label(tr("Language:"));
-            let choice = egui::ComboBox::from_id_salt("language")
-                .width(84.0)
-                .selected_text(language.name());
-            let choice = choice.show_ui(ui, |ui| {
-                for other in Language::ALL {
-                    let option = ui.selectable_value(&mut language, other, other.name());
-                    if option.clicked() {
-                        // Only the pointer closes it by itself.
-                        ui.close();
-                    }
-                }
+                self.chat_button(ui);
             });
-            choice.response.labelled_by(label.id);
-            if language != Language::current() {
-                self.choose_language(language);
-            }
-            let chat = ui.add(theme::choice(&tr("Chat"), self.is_chat_open));
-            if chat
-                .on_hover_text(tr("Claude makes and changes parts for you"))
-                .clicked()
-            {
-                self.is_chat_open = !self.is_chat_open;
-            }
-            if self.host.can_install() {
-                let install = ui.button(tr("Install app"));
-                let help = tr("Opens Slicerin in its own window, also without a network");
-                if install.on_hover_text(help).clicked() {
-                    self.host.install();
+        });
+    }
+
+    /// What the wide header shows at once.
+    fn menu(&mut self, ui: &mut Ui) {
+        self.tools(ui);
+        ui.label(RichText::new(tr("Language:")).color(theme::MUTED));
+        ui.horizontal(|ui| {
+            for language in Language::ALL {
+                let button = theme::choice(language.name(), language == Language::current());
+                if ui.add(button).clicked() {
+                    self.choose_language(language);
+                    ui.close();
                 }
             }
         });
+        self.install_button(ui);
+        ui.separator();
+        ui.label(RichText::new(tr(VERSION)).small().color(theme::MUTED));
+        let caution = RichText::new(tr(CAUTION)).small().color(theme::MUTED);
+        ui.add(egui::Label::new(caution).wrap());
+    }
+
+    fn tools(&mut self, ui: &mut Ui) {
+        let open = ui.button(tr("Open settings…"));
+        let help = tr("Uses the settings of a .json file, such as one that you exported");
+        if open.on_hover_text(help).clicked() {
+            self.host.choose_settings();
+            ui.close();
+        }
+        let (undoable, redoable) = self.studio.history();
+        let undo = ui.add_enabled(undoable > 0, egui::Button::new(tr("Undo")));
+        if undo.clicked() {
+            self.studio.undo();
+        }
+        let redo = ui.add_enabled(redoable > 0, egui::Button::new(tr("Redo")));
+        if redo.clicked() {
+            self.studio.redo();
+        }
+        let settings = ui.button(tr("Settings"));
+        let help = tr("Save, load and export your settings");
+        if settings.on_hover_text(help).clicked() {
+            self.saved_page.is_open = true;
+            ui.close();
+        }
+        if self.host.has_assistant() {
+            let toggle = ui.checkbox(&mut self.is_assisted, tr("Assistant"));
+            let toggle = toggle.on_hover_text(tr(
+                "Lets the AI assistant of your browser see and change this document. What it \
+                 sees may leave your computer. You can undo its changes.",
+            ));
+            if toggle.changed() {
+                let tools = self.is_assisted.then(assistant::tools);
+                self.host.offer(&tools.unwrap_or_default());
+                if !self.is_assisted && self.waiting.is_some() {
+                    self.perform(Request::Cancel);
+                }
+                self.studio.say(if self.is_assisted {
+                    "The assistant of your browser can use this page now."
+                } else {
+                    "The assistant cannot use this page any more."
+                });
+            }
+        }
+    }
+
+    fn language(&mut self, ui: &mut Ui) {
+        let mut language = Language::current();
+        let label = ui.label(tr("Language:"));
+        let choice = egui::ComboBox::from_id_salt("language")
+            .width(84.0)
+            .selected_text(language.name());
+        let choice = choice.show_ui(ui, |ui| {
+            for other in Language::ALL {
+                let option = ui.selectable_value(&mut language, other, other.name());
+                if option.clicked() {
+                    // Only the pointer closes it by itself.
+                    ui.close();
+                }
+            }
+        });
+        choice.response.labelled_by(label.id);
+        if language != Language::current() {
+            self.choose_language(language);
+        }
+    }
+
+    fn chat_button(&mut self, ui: &mut Ui) {
+        let chat = ui.add(theme::choice(&tr("Chat"), self.is_chat_open));
+        if chat
+            .on_hover_text(tr("Claude makes and changes parts for you"))
+            .clicked()
+        {
+            self.is_chat_open = !self.is_chat_open;
+        }
+    }
+
+    fn install_button(&mut self, ui: &mut Ui) {
+        if self.host.can_install() {
+            let install = ui.button(tr("Install app"));
+            let help = tr("Opens Slicerin in its own window, also without a network");
+            if install.on_hover_text(help).clicked() {
+                self.host.install();
+            }
+        }
+    }
+
+    /// Goes to a page. On a small screen it takes the place of the chat.
+    fn go_to(&mut self, page: Page, hides_chat: bool) {
+        self.page = page;
+        self.is_chat_open &= !hides_chat;
+    }
+
+    fn is_done(&mut self, page: Page) -> bool {
+        let has_part = self.studio.part().is_some();
+        match page {
+            Page::Model => has_part,
+            Page::Result => self.studio.is_result_current(),
+            _ => has_part && self.studio.problems().is_empty(),
+        }
+    }
+
+    fn steps(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui::landmark(ui, egui::Role::Navigation, &tr("Steps"));
-            let has_part = self.studio.part().is_some();
-            let is_sliced = self.studio.is_result_current();
             for (index, page) in Page::ALL.into_iter().enumerate() {
-                let is_done = match page {
-                    Page::Model => has_part,
-                    Page::Result => is_sliced,
-                    _ => has_part && self.studio.problems().is_empty(),
-                };
-                if ui::step(ui, index + 1, page, self.page == page, is_done) {
-                    self.page = page;
+                if ui::step(ui, index + 1, page, self.page == page, self.is_done(page)) {
+                    self.go_to(page, Room::of(ui.ctx().content_rect().size()) != Room::Wide);
                 }
             }
         });
     }
 
-    fn footer(&mut self, ui: &mut Ui) {
+    /// The steps of a phone, all of the same width.
+    fn tabs(&mut self, ui: &mut Ui) {
+        ui::landmark(ui, egui::Role::Navigation, &tr("Steps"));
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.horizontal(|ui| {
+            let width = ui.available_width() / Page::ALL.len() as f32;
+            for (index, page) in Page::ALL.into_iter().enumerate() {
+                let is_current = self.page == page && !self.is_chat_open;
+                let is_done = self.is_done(page);
+                if ui::tab(ui, width, index + 1, page, is_current, is_done) {
+                    self.go_to(page, true);
+                }
+            }
+        });
+    }
+
+    fn footer(&mut self, ui: &mut Ui, room: Room) {
         // The page with the result has a larger one.
         if let Some(progress) = self.studio.progress().filter(|_| self.page != Page::Result) {
             ui.horizontal(|ui| {
@@ -670,7 +844,7 @@ impl SlicerinApp {
                     self.perform(Request::Cancel);
                 }
                 let bar = egui::ProgressBar::new(progress as f32).show_percentage();
-                ui.add(bar.desired_width(200.0));
+                ui.add(bar.desired_width(ui.available_width().min(200.0)));
             });
         }
         let Status { text, is_error } = self.studio.status();
@@ -682,6 +856,9 @@ impl SlicerinApp {
             tr(text)
         };
         ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+        if room != Room::Wide {
+            return; // The menu has the rest.
+        }
         let caution = RichText::new(tr(CAUTION)).small().color(theme::MUTED);
         ui.add(egui::Label::new(caution).wrap());
     }
@@ -696,6 +873,7 @@ impl SlicerinApp {
                 match request {
                     Some(ModelRequest::Open) => self.host.choose_files(),
                     Some(ModelRequest::TakePhoto) => self.host.take_photo(),
+                    Some(ModelRequest::ChoosePhotos) => self.host.choose_photos(),
                     Some(ModelRequest::Save(name, content)) => {
                         self.host.save_file(&name, &content);
                     }
@@ -756,23 +934,42 @@ impl SlicerinApp {
         }
     }
 
-    fn scene(&mut self, ui: &mut Ui) {
+    fn scene(&mut self, ui: &mut Ui, room: Room) {
         let sliced = self.studio.result().filter(|_| self.page == Page::Result);
         let sliced = sliced.map(Arc::clone);
         if let Some(sliced) = &sliced {
             egui::Panel::bottom("layers")
-                .frame(theme::bar())
-                .show(ui, |ui| self.result_page.navigate(ui, sliced));
+                .frame(theme::bar_in(room))
+                .show(ui, |ui| self.result_page.navigate(ui, sliced, room));
         }
         let options = sliced
             .as_ref()
             .map(|sliced| self.result_page.visible(sliced));
         let layers = sliced.as_ref().zip(options);
-        let layers = layers.map(|(sliced, options)| Layers { sliced, options });
-        let rect = self.view.show(ui, &mut self.studio, layers);
+        let marks = sliced
+            .as_ref()
+            .map(|sliced| self.result_page.marks(sliced))
+            .unwrap_or_default();
+        let layers = layers.map(|(sliced, options)| Layers {
+            sliced,
+            options,
+            marks: &marks,
+        });
+        if let Some((center, radius)) = self.result_page.take_focus() {
+            self.view.focus(center, radius);
+        }
+        let (rect, pressed) = self.view.show(ui, &mut self.studio, layers);
+        if let Some((place, sliced)) = pressed.zip(sliced.as_ref()) {
+            self.result_page.reveal(place, sliced);
+            ui.ctx().request_repaint();
+        }
         let corner = rect.shrink(12.0);
         let mut over = ui.new_child(egui::UiBuilder::new().max_rect(corner));
-        over.horizontal(|ui| {
+        over.horizontal_wrapped(|ui| {
+            if room != Room::Wide {
+                // They hide less of the scene.
+                ui.spacing_mut().button_padding.x = 10.0;
+            }
             if ui.button(tr("Fit")).clicked() {
                 self.view.fit(&self.studio);
             }

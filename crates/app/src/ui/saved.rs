@@ -160,7 +160,7 @@ impl SavedPage {
             return None;
         }
         let mut request = None;
-        let list = egui::ScrollArea::vertical().max_height(260.0);
+        let list = theme::scroll(ui).max_height(260.0);
         list.show(ui, |ui| {
             for name in names {
                 let is_current = saved.current() == Some(&name);

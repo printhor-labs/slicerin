@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::f64::consts::PI;
 
-use eframe::egui::{self, Button, DragValue, RichText, Ui};
+use eframe::egui::{self, Button, DragValue, ProgressBar, RichText, Ui};
 use slicerin_engine::{DefectName, ModelFormat, ObjectId, Placement, Rotation3, Vec3};
 
 use super::help::muted;
@@ -33,6 +33,8 @@ pub enum ModelRequest {
     Open,
     /// To take a photo.
     TakePhoto,
+    /// To choose photos that were taken before.
+    ChoosePhotos,
     /// To save a file with this name and content.
     Save(String, Vec<u8>),
 }
@@ -57,16 +59,31 @@ impl ModelPage {
         has_camera: bool,
     ) -> Option<ModelRequest> {
         let Some(part) = studio.part().cloned() else {
+            // Who collects photos does not need the rest now.
+            let is_collecting = !studio.photos().is_empty();
+            let asked = if is_collecting || has_camera {
+                photos(ui, studio, has_camera)
+            } else {
+                None
+            };
             let opens = card(ui, "Choose a model", |ui| {
-                ui.label(tr("Open the parts to print: 3MF, STL or PLY files, or the points of a 3D scan. You \
-                             can also drop them here."));
+                ui.label(tr(if has_camera {
+                    "Open the parts to print: 3MF, STL or PLY files, or the points of a 3D scan."
+                } else {
+                    "Open the parts to print: 3MF, STL or PLY files, or the points of a 3D scan. You \
+                     can also drop them here."
+                }));
                 muted(
                     ui,
                     "Files stay on your computer: everything is calculated here.",
                 );
                 ui.add(theme::primary(&tr("Choose files…"))).clicked()
             });
-            let asked = photos(ui, studio, has_camera);
+            let asked = if is_collecting || has_camera {
+                asked
+            } else {
+                photos(ui, studio, has_camera)
+            };
             shapes::create(ui, studio);
             return opens.then_some(ModelRequest::Open).or(asked);
         };
@@ -84,7 +101,7 @@ impl ModelPage {
         theme::card(ui, &part.summary.name, |ui| {
             self.rename(ui, studio, &part);
             describe(ui, &part);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let one = Some(part.summary.object);
                 if let Some(file) = export(ui, studio, one) {
                     request = Some(file);
@@ -133,13 +150,12 @@ impl ModelPage {
         let is_done = Cell::new(false);
         let edit = |ui: &mut Ui, name: &str, value: &mut f64, speed: f64, unit: &str| {
             let widget = DragValue::new(value)
-                .speed(speed)
                 .max_decimals(3)
                 .custom_formatter(|value, _| tidy(value).to_string())
                 .update_while_editing(false)
                 .suffix(unit.to_owned());
             let label = ui.label(RichText::new(tr(name)).color(theme::MUTED));
-            let response = ui.add_sized([82.0, 30.0], widget).labelled_by(label.id);
+            let response = theme::number(ui, 82.0, speed, widget).labelled_by(label.id);
             let has_ended = response.changed() && !response.dragged() || response.drag_stopped();
             is_done.set(is_done.get() || has_ended);
             response.changed()
@@ -177,13 +193,13 @@ impl ModelPage {
     }
 
     fn turn(&mut self, ui: &mut Ui, studio: &mut Studio, part: &Part, view: &mut View) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let label = ui.label(RichText::new(tr("Turn by")).color(theme::MUTED));
             let angle = DragValue::new(&mut self.angle)
                 .range(-360.0..=360.0)
                 .max_decimals(2)
                 .suffix("°");
-            ui.add_sized([58.0, 30.0], angle).labelled_by(label.id);
+            theme::number(ui, 58.0, 1.0, angle).labelled_by(label.id);
             for (name, axis, color) in [
                 ("X", Vec3::X, theme::AXES[0]),
                 ("Y", Vec3::Y, theme::AXES[1]),
@@ -294,6 +310,9 @@ fn list(ui: &mut Ui, studio: &mut Studio, selected: &Part) -> Option<ModelReques
     })
 }
 
+/// The fewest photos that usually give a good result.
+const ENOUGH_PHOTOS: usize = 20;
+
 /// The photos of an object that will become a part, or how to take them.
 fn photos(ui: &mut Ui, studio: &mut Studio, has_camera: bool) -> Option<ModelRequest> {
     let count = studio.photos().len();
@@ -307,38 +326,107 @@ fn photos(ui: &mut Ui, studio: &mut Studio, has_camera: bool) -> Option<ModelReq
         if count > 0 {
             let text = format!("{count} photos. From 20 to 40 give the best result.");
             ui.label(tr(&text));
+            let share = (count as f32 / ENOUGH_PHOTOS as f32).min(1.0);
+            let is_enough = count >= ENOUGH_PHOTOS;
+            let color = if is_enough { theme::OK } else { theme::ACCENT };
+            let bar = ProgressBar::new(share).fill(color).desired_height(8.0);
+            ui.add(bar).widget_info(|| {
+                let text = format!("{count} of {ENOUGH_PHOTOS} photos");
+                egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, tr(&text))
+            });
         } else {
             ui.label(tr(
                 "Print the sheet with marks, put a real object on it and take photos all around. \
                          They become a part of the same size.",
             ));
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(tr("Save the sheet with marks")).clicked() {
-                match studio.photo_sheet() {
-                    Ok(content) => {
-                        request = Some(ModelRequest::Save("photo-sheet.pdf".to_owned(), content));
-                    }
-                    Err(error) => studio.complain(error),
-                }
+        // On a phone, one button below the other, as wide as the card.
+        let wide = |ui: &mut Ui, button: Button<'_>| {
+            let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+            ui.add_sized(size, button).clicked()
+        };
+        if has_camera {
+            if count == 0 {
+                request = sheet(ui, studio, wide);
             }
-            if has_camera && ui.button(tr("Take a photo")).clicked() {
+            let camera = tr("Take a photo");
+            let make = tr("Make the part");
+            let is_enough = count >= ENOUGH_PHOTOS;
+            // The next step is the one that stands out.
+            if is_enough && wide(ui, theme::primary(&make)) {
+                studio.use_photos();
+            }
+            let button = if is_enough {
+                Button::new(&camera)
+            } else {
+                theme::primary(&camera)
+            };
+            if wide(ui, button) {
                 request = Some(ModelRequest::TakePhoto);
             }
+            if wide(ui, Button::new(tr("Choose photos of the gallery"))) {
+                request = Some(ModelRequest::ChoosePhotos);
+            }
+            muted(
+                ui,
+                "It is quicker to take all photos with the camera app, and then choose them together.",
+            );
+            if count > 0 && !is_enough && wide(ui, Button::new(&make)) {
+                studio.use_photos();
+            }
+            if count > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(tr("Remove the last one")).clicked() {
+                        studio.discard_last_photo();
+                    }
+                    discard(ui, studio);
+                });
+                ui.collapsing(tr("The sheet with marks"), |ui| {
+                    if let Some(file) = sheet(ui, studio, wide) {
+                        request = Some(file);
+                    }
+                });
+            }
+            return request;
+        }
+        ui.horizontal_wrapped(|ui| {
+            request = sheet(ui, studio, |ui, button| ui.add(button).clicked());
             if ui.button(tr("Add photos…")).clicked() {
-                request = Some(ModelRequest::Open);
+                request = Some(ModelRequest::ChoosePhotos);
             }
             if count > 0 {
                 if ui.add(theme::primary(&tr("Make the part"))).clicked() {
                     studio.use_photos();
                 }
-                if ui.button(tr("Discard them")).clicked() {
-                    studio.discard_photos();
-                }
+                discard(ui, studio);
             }
         });
         request
     })
+}
+
+fn discard(ui: &mut Ui, studio: &mut Studio) {
+    if ui.button(tr("Discard them")).clicked() {
+        studio.discard_photos();
+    }
+}
+
+/// The button that saves the sheet for the photos.
+fn sheet(
+    ui: &mut Ui,
+    studio: &mut Studio,
+    add: impl Fn(&mut Ui, Button<'_>) -> bool,
+) -> Option<ModelRequest> {
+    if !add(ui, Button::new(tr("Save the sheet with marks"))) {
+        return None;
+    }
+    match studio.photo_sheet() {
+        Ok(content) => Some(ModelRequest::Save("photo-sheet.pdf".to_owned(), content)),
+        Err(error) => {
+            studio.complain(error);
+            None
+        }
+    }
 }
 
 fn describe(ui: &mut Ui, part: &Part) {

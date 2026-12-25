@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
     <title>Slicerin</title>
     <meta name="description" content="Turns 3D models into G-code for printers, entirely in the browser." />
     <meta name="theme-color" content="#0e131c" />
@@ -19,13 +19,16 @@
     <link data-trunk rel="copy-file" href="web/update.js" />
     <link data-trunk rel="copy-file" href="web/text-view.js" />
     <link data-trunk rel="copy-file" href="web/install.js" />
+    <link data-trunk rel="copy-file" href="web/phone.js" />
     <style>
       html { height: 100%; background: #0b0f16; color: #e6ebf3; }
       body { margin: 0; min-height: 100%; font: 100%/1.5 system-ui, sans-serif; }
       #drawn { position: fixed; inset: 0; }
-      #app { position: absolute; display: block; width: 100%; height: 100%; }
+      /* Fingers move what is drawn, never the page. */
+      #app { position: absolute; display: block; width: 100%; height: 100%; touch-action: none; }
+      html[data-view="drawn"] body { overscroll-behavior: none; overflow: hidden; }
       #start { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 1rem; }
-      #error { position: fixed; inset: 0 0 auto; z-index: 3; padding: 1rem; color: #fff; background: #910f0f; }
+      #error { position: fixed; inset: 0 0 auto; z-index: 3; padding: 1rem; color: #fff; background: #910f0f; white-space: pre-wrap; overflow-wrap: anywhere; }
       #error:empty { display: none; }
       /* Only for screen readers. */
       #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -72,8 +75,8 @@
         "Slicerin as a drawing. A screen reader needs the accessible version. The key F6 goes to its link.":
           "Slicerin como dibujo. Un lector de pantalla necesita la versión accesible. La tecla F6 lleva a su enlace.",
         "Slicerin needs JavaScript and WebAssembly.": "Slicerin necesita JavaScript y WebAssembly.",
-        "Slicerin could not start. The browser console has the details.":
-          "Slicerin no se pudo iniciar. La consola del navegador tiene los detalles.",
+        "Slicerin could not start. The reason:": "Slicerin no se pudo iniciar. El motivo:",
+        "Browser:": "Navegador:",
       };
       let language = navigator.language;
       try {
@@ -95,10 +98,23 @@
       if ("serviceWorker" in navigator) {
         navigator.serviceWorker.register("sw.js").catch((error) => console.warn("no offline mode:", error));
       }
-      addEventListener("TrunkApplicationStartupFailed", () => {
-        document.getElementById("error").textContent =
-          translated("Slicerin could not start. The browser console has the details.");
-      });
+      // The page itself gives the reason, because a phone has no console.
+      const explain = (reason) => {
+        const error = document.getElementById("error");
+        // The program knows more about a crash of its own.
+        if (!error || error.textContent) return;
+        const message = typeof WebAssembly === "object"
+          ? `${translated("Slicerin could not start. The reason:")} ${reason}`
+          : translated("Slicerin needs JavaScript and WebAssembly.");
+        error.textContent = `${message}\n${translated("Browser:")} ${navigator.userAgent}`;
+      };
+      addEventListener("TrunkApplicationStartupFailed", (event) => explain(event.detail.error));
+      // A script that does not load, or that an old browser does not understand, never gets that far.
+      addEventListener("error", (event) => {
+        if (!document.getElementById("start")) return;
+        if (event.target instanceof HTMLScriptElement) explain(event.target.src || "script");
+        else if (event instanceof ErrorEvent) explain(event.message);
+      }, true);
     </script>
   </head>
   <body>
@@ -144,6 +160,7 @@
       document.getElementById("drawn").inert = isText;
     </script>
     <script src="install.js"></script>
+    <script src="phone.js"></script>
     <script src="text-view.js"></script>
     <script type="module" src="update.js"></script>
   </body>

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use slicerin_engine::{
     Bytes, DefectName, DiagnosticGroup, ImportModel, InspectObject, ListObjects, NamedFile,
-    ObjectId, ObjectSummary, OperationError, SectionObject, Session, is_photo,
+    ObjectId, ObjectSummary, OperationError, SectionObject, Session, Severity, is_photo,
 };
 use thiserror::Error;
 
@@ -181,16 +181,21 @@ pub fn section(args: &SectionArgs, output: &mut impl Write) -> Result<(), Comman
     Ok(())
 }
 
-/// Logs what the user should know about a result.
+/// Logs what the user should know about a result. What is harmless only appears with
+/// `RUST_LOG=info`.
 pub fn warn(diagnostics: &[DiagnosticGroup]) {
     for group in diagnostics {
         let [x, y] = group.first_position_mm;
-        tracing::warn!(
-            "{}: {} times, first in layer {} at {x:.3}, {y:.3}",
-            group.message,
-            group.count,
-            group.first_layer
+        let text = format!(
+            "{}: {} times, first in layer {} at {x:.3}, {y:.3}. {}",
+            group.message, group.count, group.first_layer, group.cause
         );
+        match group.severity {
+            Severity::Harmless => tracing::info!("{text}"),
+            Severity::Warning => {
+                tracing::warn!("{text} {}", group.advice.as_deref().unwrap_or_default());
+            }
+        }
     }
 }
 
