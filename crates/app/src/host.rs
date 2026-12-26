@@ -11,6 +11,7 @@ use crate::assistant::{Answer, RequestId, Tool};
 use crate::claude::{Call, CallId, Heard};
 use crate::job::{Job, JobEvent, JobRunner, RunId};
 use crate::language::Language;
+use crate::printer::Printer;
 
 /// A file that the user chose or dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +107,16 @@ pub trait Host: JobRunner {
             self.save_file(&photo.name, &photo.content);
         }
     }
+    /// Whether a printer can be reached from here.
+    fn can_print(&self) -> bool {
+        false
+    }
+    /// Lets the user choose a printer and carries the bytes between it and [`Printer`] until it
+    /// is closed. This does not depend on the frames of the interface, which stop while its window is
+    /// hidden.
+    fn connect_printer(&mut self, _printer: Printer, _baud_rate: u32) {}
+    /// Sends what [`Printer`] has to say after the user pressed something.
+    fn wake_printer(&mut self) {}
     /// Tells people who do not see the canvas what happened.
     fn announce(&mut self, _status: &str) {}
     /// The tag of the language that the user prefers, such as `es-ES`.

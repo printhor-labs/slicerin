@@ -5,7 +5,7 @@ struct Scene {
     // A direction towards the light.
     light: vec4<f32>,
     // The colours of the kinds of movement; the last one is for travels.
-    kinds: array<vec4<f32>, 9>,
+    kinds: array<vec4<f32>, 10>,
     // From the slowest to the fastest.
     speeds: array<vec4<f32>, 3>,
     // The slowest and the fastest speed, whether colours show the speed, and whether travels
@@ -141,7 +141,7 @@ fn bead_vertex(
     @location(3) kind: f32,
 ) -> Varying {
     let number = u32(kind + 0.5);
-    let is_travel = number == 8u;
+    let is_travel = number == 9u;
     let is_followed = scene.top.z == 1u && piece >= scene.top.x;
     if is_travel && scene.options.w < 0.5 && !is_followed {
         // Outside of the picture.

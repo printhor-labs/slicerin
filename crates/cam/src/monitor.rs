@@ -182,7 +182,8 @@ impl Diagnostic {
             DiagnosticCode::OpenSurface
             | DiagnosticCode::ThinFeature
             | DiagnosticCode::Floating
-            | DiagnosticCode::ShortLayer => Severity::Warning,
+            | DiagnosticCode::ShortLayer
+            | DiagnosticCode::NoRoomToPrime => Severity::Warning,
         }
     }
 }
@@ -212,6 +213,8 @@ pub enum DiagnosticCode {
     Floating,
     /// The layer is so small that it is hot when the next one starts.
     ShortLayer,
+    /// Something else is where the prime line would be.
+    NoRoomToPrime,
 }
 
 impl DiagnosticCode {
@@ -263,6 +266,10 @@ impl DiagnosticCode {
                  minimum time. The plastic is still soft when the next layer starts, so small \
                  parts may lose their shape."
             }
+            Self::NoRoomToPrime => {
+                "Something of the first layer is in the way of the prime line, or the bed is too \
+                 small for it. The nozzle is not cleaned before the print."
+            }
         }
     }
 
@@ -288,6 +295,10 @@ impl DiagnosticCode {
             Self::ShortLayer => Some(
                 "Print several parts at the same time, so that each layer takes longer, or make \
                  the smallest print speed lower.",
+            ),
+            Self::NoRoomToPrime => Some(
+                "Choose another side of the bed for the prime line, make it shorter, or move the \
+                 parts.",
             ),
         }
     }
@@ -318,6 +329,7 @@ impl fmt::Display for DiagnosticCode {
             Self::ThinFeature => "the part is too thin here, so it was left out",
             Self::Floating => "a part of the layer starts in the air",
             Self::ShortLayer => "the layer has less time to cool than requested",
+            Self::NoRoomToPrime => "the prime line has no room, so it was left out",
         })
     }
 }

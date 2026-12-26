@@ -82,6 +82,9 @@ pub enum Role {
     Brim,
     /// A line around the part, which fills the nozzle before the part starts.
     Skirt,
+    /// Thick lines at a side of the bed before everything else, which clean and fill the nozzle.
+    /// They are removed afterwards.
+    PrimeLine,
 }
 
 /// A value that changes linearly with the length along a curve.

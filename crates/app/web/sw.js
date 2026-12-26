@@ -11,6 +11,7 @@ const FIXED = [
   "install.js",
   "phone.js",
   "camera.js",
+  "serial.js",
   "manifest.webmanifest",
   "icons/slicerin-icon.svg",
   "icons/icon-192.png",

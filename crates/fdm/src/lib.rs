@@ -20,6 +20,7 @@ mod infill;
 mod layer;
 mod parallel;
 mod plan;
+mod prime;
 mod route;
 mod settings;
 mod support;
@@ -31,5 +32,5 @@ pub use parallel::run as plan_prepared;
 pub use plan::{FdmInput, FdmPart, PlanError, Preparation, plan};
 pub use settings::{
     FdmSettings, Firmware, InfillPattern, InvalidSetting, MachineSettings, MaterialSettings,
-    ProcessSettings, Seam,
+    PrimeLine, ProcessSettings, Seam,
 };

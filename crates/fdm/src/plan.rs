@@ -11,7 +11,8 @@ use slicerin_motion::{Program, Role};
 use thiserror::Error;
 
 use crate::layer::{LayerPlan, LayerPlanner};
-use crate::route::Route;
+use crate::prime;
+use crate::route::{Route, Task};
 use crate::settings::{FdmSettings, InvalidSetting};
 use crate::support;
 
@@ -217,6 +218,10 @@ impl Preparation {
     ) -> bool {
         let section = &self.sections[index];
         let below = index.checked_sub(1).map(|below| &self.sections[below]);
+        if index == 0 {
+            // Before the layer, so that it does not count as time to cool down.
+            self.prime(&plan, route, monitor);
+        }
         route.start_layer(index, section, below);
         for diagnostic in &plan.diagnostics {
             monitor.diagnostic(*diagnostic);
@@ -259,6 +264,35 @@ impl Preparation {
             });
         }
         is_part
+    }
+
+    /// Prints the prime line, unless something of the first layer is in its way.
+    fn prime(&self, plan: &LayerPlan, route: &mut Route, monitor: &dyn Monitor) {
+        let top = self.layers[0].top;
+        let Some(prime) = prime::task(&self.settings, top) else {
+            return;
+        };
+        let place = |task: &Task| {
+            let bounds = task.path.bounds(self.tolerance.output);
+            bounds.expanded(task.bead.width / 2.0).unwrap_or(bounds)
+        };
+        let islands = plan.islands.iter().flat_map(|island| &island.tasks);
+        let mut others = islands.flatten().chain(&plan.supports).chain(&plan.skirt);
+        let own = place(&prime);
+        let bed = self.settings.machine().work_area;
+        let is_on_bed = own.min().x >= bed.min().x
+            && own.min().y >= bed.min().y
+            && own.max().x <= bed.max().x
+            && own.max().y <= bed.max().y;
+        if !is_on_bed || others.any(|other| place(other).intersects(own)) {
+            let size = own.size();
+            monitor.diagnostic(Diagnostic {
+                size: Some([size.x, size.y]),
+                ..Diagnostic::new(DiagnosticCode::NoRoomToPrime, 0, own.center())
+            });
+            return;
+        }
+        route.print(vec![prime], top);
     }
 
     /// Shows the intermediate results of a layer to the monitor.
@@ -584,6 +618,63 @@ mod tests {
         // The skirt keeps its distance to the brim.
         assert!((front(Role::Skirt)[0] - (10.0 * spacing + 5.0 + 0.225)).abs() < 0.01);
         assert!(brim.iter().all(|work| work.curve.start().z < 0.21));
+    }
+
+    #[test]
+    fn a_prime_line_comes_first_and_stays_away_from_the_part() {
+        use crate::settings::PrimeLine;
+        for side in [
+            PrimeLine::Front,
+            PrimeLine::Back,
+            PrimeLine::Left,
+            PrimeLine::Right,
+        ] {
+            let mut settings = FdmSettings::default();
+            settings.process.prime_line = side;
+            let program = planned(&cube(10.0), &settings, &()).unwrap();
+            let roles: Vec<_> = work(&program).map(|work| work.role).collect();
+            let count = roles.iter().filter(|role| **role == Role::PrimeLine);
+            // Two passes and the short way between them.
+            assert_eq!(count.count(), 3);
+            assert!(roles[..3].iter().all(|role| *role == Role::PrimeLine));
+            let line = work(&program).next().unwrap();
+            assert!((line.curve.start().distance(line.curve.end()) - 100.0).abs() < 1e-9);
+            assert_eq!(line.speed, 15.0);
+            let (at, bed) = (line.curve.point(0.5), 220.0);
+            let from_edge = match side {
+                PrimeLine::Front => at.y,
+                PrimeLine::Back => bed - at.y,
+                PrimeLine::Left => at.x,
+                _ => bed - at.x,
+            };
+            // The nearest way from the start may begin with the inner pass.
+            assert!((5.4..6.3).contains(&from_edge), "{side:?} {from_edge}");
+            slicerin_motion::verify(&program, &settings.machine(), &Tolerance::default()).unwrap();
+        }
+        assert!(
+            work(&planned(&cube(10.0), &FdmSettings::default(), &()).unwrap())
+                .all(|work| work.role != Role::PrimeLine)
+        );
+    }
+
+    #[test]
+    fn a_prime_line_without_room_is_left_out_and_reported() {
+        let mut settings = FdmSettings::default();
+        settings.process.prime_line = crate::settings::PrimeLine::Front;
+        // The part is at 50 mm, and its skirt a little before.
+        settings.process.prime_line_margin_mm = 43.0;
+        let watcher = Recorder::default();
+        let program = planned(&cube(10.0), &settings, &watcher).unwrap();
+        assert!(work(&program).all(|work| work.role != Role::PrimeLine));
+        let found = watcher.diagnostics.borrow();
+        assert!(
+            found
+                .iter()
+                .any(|one| one.code == DiagnosticCode::NoRoomToPrime)
+        );
+        // A bed without space for it.
+        settings.process.prime_line_margin_mm = 110.0;
+        assert!(planned(&cube(10.0), &settings, &()).is_ok());
     }
 
     /// A gate: two posts of 5 mm with a bar of 20 mm across.

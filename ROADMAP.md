@@ -182,6 +182,7 @@ arcs enabled and disabled.
 - [x] Solid top and bottom detected by comparing neighbouring layers.
 - [x] Rectilinear sparse infill.
 - [x] Skirt, retraction, temperatures, fan, start and end sequences.
+- [x] Prime line along a side of the bed, off at first.
 - [x] Simple ordering: islands, then nearest neighbour.
 - [x] `engine` with `Monitor`, job files and stage dumps; `slicerin slice`.
 - [x] First services of `engine` (documents, exchange, inspection, planning, verification, output) with the rules of the
@@ -208,6 +209,9 @@ The physical prints are left for the end; see [Printed tests](#printed-tests).
       tools and the average speed.
 - [x] Warnings with the numbers behind them, which can be hidden and lead to their segment of the path; discard a result.
 - [x] The real model, cut open where the layer below the visible one ends, to compare it with the filament of that layer.
+- [x] Print by USB from the browser, with a dry run and step by step
+      ([decision 0018](docs/decisions/0018-printing-by-usb.md)); tested with a simulated printer.
+- [x] Pause, cancel, home and disconnect the printer, and follow the nozzle in the scene while it prints; tested with a simulated printer.
 - [ ] Parity test and headless browser smoke test in CI. Both exist and pass locally (`tests/browser/smoke.mjs`); CI has not
       run yet.
 - [ ] Deployment as a static site. The workflow for GitHub Pages is ready (`.github/workflows/pages.yml`), but has not
@@ -405,6 +409,7 @@ until they are done, nobody knows how the G-code really prints, and the document
 - [ ] Print a 20 mm calibration cube (`fixtures/cube.stl`) and a part with holes (`fixtures/plate.stl`), and record their
       measurements (milestone 6).
 - [ ] Print a published set of test parts acceptably on at least two different printers (milestone 8).
+- [ ] Print by USB on a real printer: first a dry run step by step, then a dry run, then a part (milestone 7).
 
 ## Next step
 

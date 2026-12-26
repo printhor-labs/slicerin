@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Monitor;
 use slicerin_fdm::Firmware;
-use slicerin_gcode::{Dialect, Retraction, Settings, write};
+use slicerin_gcode::{Dialect, Retraction, Settings, write_with_lines};
 use slicerin_kernel::Tolerance;
 use slicerin_motion::{Role, Verified};
 
@@ -117,11 +117,16 @@ impl Operation for WriteGcode {
 
     fn run(&self, session: &mut Session, _: &dyn Monitor) -> Result<Gcode, OperationError> {
         let plan = session.find_plan(self.plan)?;
-        gcode(plan, &plan.verify(&session.tolerance)?, &session.tolerance)
+        Ok(gcode(plan, &plan.verify(&session.tolerance)?, &session.tolerance)?.0)
     }
 }
 
-fn gcode(plan: &Plan, verified: &Verified, tolerance: &Tolerance) -> Result<Gcode, OperationError> {
+/// The G-code, and the number of its lines up to the end of each step.
+fn gcode(
+    plan: &Plan,
+    verified: &Verified,
+    tolerance: &Tolerance,
+) -> Result<(Gcode, Vec<u32>), OperationError> {
     let (machine, material) = (&plan.settings.machine, &plan.settings.material);
     let settings = Settings {
         dialect: match machine.firmware {
@@ -136,10 +141,9 @@ fn gcode(plan: &Plan, verified: &Verified, tolerance: &Tolerance) -> Result<Gcod
             speed: machine.retraction_speed_mm_s,
         },
     };
-    Ok(Gcode {
-        text: write(verified, &settings, tolerance)?,
-        report: report(verified, material.filament_diameter_mm),
-    })
+    let (text, lines) = write_with_lines(verified, &settings, tolerance)?;
+    let report = report(verified, material.filament_diameter_mm);
+    Ok((Gcode { text, report }, lines))
 }
 
 impl Session {
@@ -148,8 +152,8 @@ impl Session {
     pub fn write_with_preview(&self, plan: PlanId) -> Result<(Gcode, Preview), OperationError> {
         let plan = self.find_plan(plan)?;
         let verified = plan.verify(&self.tolerance)?;
-        let gcode = gcode(plan, &verified, &self.tolerance)?;
-        let preview = Preview::new(&verified, &plan.tops, &self.tolerance);
+        let (gcode, lines) = gcode(plan, &verified, &self.tolerance)?;
+        let preview = Preview::new(&verified, &plan.tops, &lines, &self.tolerance);
         Ok((gcode, preview))
     }
 }

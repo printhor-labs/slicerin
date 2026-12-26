@@ -5,7 +5,9 @@
 use std::f64::consts::TAU;
 
 use proptest::{collection::vec, prelude::*};
-use slicerin_gcode::{Command, Dialect, Move, Retraction, Settings, WriteError, parse, write};
+use slicerin_gcode::{
+    Command, Dialect, Move, Retraction, Settings, WriteError, parse, rehearse, write,
+};
 use slicerin_kernel::{
     Arc2, Arc3, Bezier, Bounds3, Curve, Curve2, Curve3, Frame, Line, MotionLimits, Nurbs, Point2,
     Point3, Rotation3, Tolerance, Vec3,
@@ -411,4 +413,34 @@ fn impossible_settings_are_rejected() {
     };
     let error = write(&verified, &settings(true), &fine).unwrap_err();
     assert_eq!(error, WriteError::ToleranceTooFine { output: 0.002 });
+}
+
+#[test]
+fn a_dry_run_follows_the_same_path_at_the_same_speeds() {
+    let ring = ring();
+    let program = verify(&ring, &machine(), &Tolerance::default()).unwrap();
+    for dialect in [Dialect::Marlin, Dialect::Klipper, Dialect::Printhor] {
+        let settings = Settings {
+            dialect,
+            ..settings(true)
+        };
+        let text = write(&program, &settings, &Tolerance::default()).unwrap();
+        let moves = |text: &str| {
+            let commands = parse(text, DIAMETER).unwrap().into_iter();
+            let moves = commands.filter_map(|command| match command {
+                Command::Move(movement) => Some(movement),
+                Command::Event(Event::Temperature { celsius, .. }) => {
+                    assert!(celsius == 0.0 || text.contains('E'));
+                    None
+                }
+                Command::Event(_) => None,
+            });
+            moves.collect::<Vec<_>>()
+        };
+        let (wet, dry) = (moves(&text), moves(&rehearse(&text).unwrap()));
+        assert!(wet.len() > 4 && wet.len() == dry.len());
+        for (wet, dry) in wet.into_iter().zip(dry) {
+            assert_eq!(dry, Move { volume: 0.0, ..wet });
+        }
+    }
 }

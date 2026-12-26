@@ -66,8 +66,10 @@ pub use slicerin_cam::monitor::{
 };
 pub use slicerin_fdm::{
     FdmSettings, Firmware, InfillPattern, InvalidSetting, MachineSettings, MaterialSettings,
-    ProcessSettings, Seam,
+    PrimeLine, ProcessSettings, Seam,
 };
+// A host carries the bytes between it and the printer.
+pub use slicerin_gcode::{Outcome, RehearsalError, Stream, StreamState};
 // Hosts that draw or let the user point at something need some geometry.
 pub use slicerin_kernel::{
     Affine3, Bounds3, InfiniteLine, Intersection, Plane, Point2, Point3, Rotation3, Vec3,

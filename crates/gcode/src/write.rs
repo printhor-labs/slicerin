@@ -112,6 +112,16 @@ pub fn write(
     settings: &Settings,
     tolerance: &Tolerance,
 ) -> Result<String, WriteError> {
+    Ok(write_with_lines(program, settings, tolerance)?.0)
+}
+
+/// The same as [`write()`], and for each step of the program the number of lines up to its end. So
+/// what a machine does can be found in the program.
+pub fn write_with_lines(
+    program: &Verified,
+    settings: &Settings,
+    tolerance: &Tolerance,
+) -> Result<(String, Vec<u32>), WriteError> {
     let diameter = settings.filament_diameter;
     if !(diameter.is_finite() && diameter > 0.0) {
         return Err(WriteError::FilamentDiameter { diameter });
@@ -162,14 +172,28 @@ pub fn write(
          G90 ; absolute coordinates\n\
          M83 ; relative filament\n",
     );
+    let count = |text: &str| text.bytes().filter(|byte| *byte == b'\n').count() as u32;
+    let mut lines = count(&writer.text);
+    let mut ends = Vec::with_capacity(steps.len());
     for step in steps {
+        let is_event = matches!(step, Step::Event(_));
+        if let Some(end) = ends
+            .last_mut()
+            .filter(|_| !is_event && writer.position.is_none())
+        {
+            // The way to the start of the first movement is not part of it.
+            *end = lines + 1;
+        }
+        let before = writer.text.len();
         match step {
             Step::Travel(travel) => writer.follow(&travel.curve, travel.speed, None),
             Step::Work(work) => writer.work(work),
             Step::Event(event) => writer.event(*event),
         }
+        lines += count(&writer.text[before..]);
+        ends.push(lines);
     }
-    Ok(writer.text)
+    Ok((writer.text, ends))
 }
 
 /// Writes commands and remembers what the machine knows.

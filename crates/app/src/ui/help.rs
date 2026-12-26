@@ -6,7 +6,7 @@ use crate::language::tr;
 use crate::theme;
 
 /// The instructions of a card, by its title.
-const HELP: [(&str, &str); 11] = [
+const HELP: [(&str, &str); 12] = [
     (
         "Choose a model",
         "1. Choose one or more 3MF, STL or PLY files, or drop them on the window. STL files have no \
@@ -77,6 +77,21 @@ const HELP: [(&str, &str); 11] = [
          3. Download the G-code and take it to the printer.\n\
          “Save job” keeps the parts, their places and the settings in a file, to repeat the print \
          another day.",
+    ),
+    (
+        "Print by USB",
+        "1. Connect the printer to this computer with a USB cable, and turn it on.\n\
+         2. Try it first with “Dry run” and “Step by step”: the machine moves without filament and \
+         without heat, one command at a time.\n\
+         3. Connect, choose the port of the printer, and start. The connection stays open for the \
+         next print until you disconnect.\n\
+         4. Keep this page open and the computer awake until the end. If the connection is lost, the \
+         print cannot go on, and the heaters may stay on.\n\
+         “Pause” finishes the movements that the printer has already accepted, pulls the filament \
+         back and raises the nozzle a little. The heaters stay on. “Cancel print” drops the movements \
+         and turns off the heaters. The emergency stop halts the \
+         printer, which then has to be turned off and on again. The switch of the printer is always \
+         the safest way.",
     ),
     (
         "Printer",

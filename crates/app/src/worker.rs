@@ -435,11 +435,14 @@ fn read_result(message: &Array) -> Option<Sliced> {
     let pieces: Float32Array = message.get(4).dyn_into().ok()?;
     let layers: Uint32Array = message.get(5).dyn_into().ok()?;
     let [movements, changes, instants] = [6, 7, 8].map(|index| message.get(index));
-    let movements = read_records(movements, |[pieces, start, end, distance]| Movement {
-        pieces: pieces as u32,
-        start,
-        end,
-        distance,
+    let movements = read_records(movements, |[pieces, start, end, distance, before, last]| {
+        Movement {
+            pieces: pieces as u32,
+            start,
+            end,
+            distance,
+            lines: [before as u32, last as u32],
+        }
     });
     let changes = read_records(changes, |[count, time, fan, nozzle_c, bed_c, retracted]| {
         let tools = Tools {
@@ -591,7 +594,15 @@ fn send_result(
     // In the order in which `read_result` reads them.
     for list in [
         write_records(&preview.movements, |one| {
-            [f64::from(one.pieces), one.start, one.end, one.distance]
+            let [before, last] = one.lines.map(f64::from);
+            [
+                f64::from(one.pieces),
+                one.start,
+                one.end,
+                one.distance,
+                before,
+                last,
+            ]
         }),
         write_records(
             &preview.changes,

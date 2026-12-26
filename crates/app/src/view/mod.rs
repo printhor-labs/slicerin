@@ -179,7 +179,10 @@ impl View {
             }),
             Some(camera),
         ) = (layers, &self.camera)
-            && let Some(point) = options.moment.and_then(|at| sliced.preview.position(at))
+            && let Some(point) = options
+                .moment
+                .or(options.nozzle)
+                .and_then(|at| sliced.preview.position(at))
             && let Some([x, y]) = camera.project(point, aspect(rect))
         {
             // The tip of the nozzle, always of the same size.

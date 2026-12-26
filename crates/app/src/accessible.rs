@@ -437,6 +437,12 @@ impl PageTexts {
                 tr("A wall that leans outwards, with little or nothing below it."),
             ),
             (
+                tr("Prime line"),
+                tr(
+                    "Thick lines at a side of the bed that clean and fill the nozzle before the print.",
+                ),
+            ),
+            (
                 tr("Retraction"),
                 tr(
                     "Pulling the filament back a little, so that nothing drips while the nozzle travels.",

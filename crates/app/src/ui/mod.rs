@@ -4,6 +4,7 @@ pub mod chat;
 mod help;
 mod model;
 mod photos;
+pub mod printer;
 pub mod result;
 pub mod saved;
 mod settings;

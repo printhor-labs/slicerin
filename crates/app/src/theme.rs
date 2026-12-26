@@ -54,7 +54,7 @@ pub const AXES: [Color32; 3] = [
 ];
 /// The kinds of movement, in the order of [`Preview`](slicerin_engine::Preview): the roles
 /// and then the travels.
-pub const KINDS: [Color32; 9] = [
+pub const KINDS: [Color32; 10] = [
     Color32::from_rgb(0xf7, 0xb5, 0x4b),
     Color32::from_rgb(0x9b, 0xc5, 0xff),
     Color32::from_rgb(0x61, 0xd8, 0x8e),
@@ -63,6 +63,7 @@ pub const KINDS: [Color32; 9] = [
     Color32::from_rgb(0xff, 0x8f, 0x8f),
     Color32::from_rgb(0xb8, 0xae, 0x8a),
     Color32::from_rgb(0x3f, 0x9e, 0xb5),
+    Color32::from_rgb(0xc9, 0x7b, 0x52),
     Color32::from_rgb(0x7f, 0x8b, 0xa3),
 ];
 /// From the slowest to the fastest movement.

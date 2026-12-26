@@ -177,6 +177,7 @@ fn describe(
             Role::Bridge => "bridges",
             Role::Support => "supports",
             Role::Brim => "brim",
+            Role::PrimeLine => "prime line",
         };
         writeln!(output, "  {name:<13}{:.1} mm³", deposit.volume_mm3)?;
     }

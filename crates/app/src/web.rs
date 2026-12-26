@@ -11,7 +11,7 @@ use eframe::web_sys::{
 use js_sys::{Array, Promise, Uint8Array, Uint8ClampedArray};
 use slicerin_app::{
     Answer, Call, Caller, Frame, Host, Job, JobRunner, Language, Message, OpenedFile, Outbox,
-    RequestId, SlicerinApp, Tool, tr,
+    Printer, RequestId, SlicerinApp, Tool, tr,
 };
 use tracing_subscriber::{EnvFilter, prelude::*};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -87,6 +87,7 @@ struct Browser {
     looker: Option<WorkerRunner>,
     /// The way to an AI assistant, if this browser has one.
     tools: Option<PageTools>,
+    printer: Option<Printer>,
 }
 
 impl Browser {
@@ -102,6 +103,7 @@ impl Browser {
             runner,
             looker: None,
             tools,
+            printer: None,
         }
     }
 
@@ -183,12 +185,34 @@ impl Browser {
 
 /// Calls a function of `web/camera.js`. `None` if it has no result.
 fn camera(function: &str, arguments: &[JsValue]) -> Option<JsValue> {
+    call_script("slicerinCamera", function, arguments)
+}
+
+/// Calls a function of `web/serial.js`. `None` if it has no result.
+fn serial(function: &str, arguments: &[JsValue]) -> Option<JsValue> {
+    call_script("slicerinSerial", function, arguments)
+}
+
+/// Sends what the printer has to get, and closes the port at the end.
+fn feed(printer: &Printer) {
+    let (output, is_closed) = printer.with(|stream| (stream.take_output(), stream.is_closed()));
+    if !output.is_empty() {
+        serial("write", &[Uint8Array::from(&*output).into()]);
+    }
+    if is_closed {
+        // After everything was written.
+        serial("close", &[]);
+    }
+}
+
+/// Calls a function of an object that a script of the page defines. `None` if it has no result.
+fn call_script(object: &str, function: &str, arguments: &[JsValue]) -> Option<JsValue> {
     let window = JsValue::from(web_sys::window()?);
-    let camera = js_sys::Reflect::get(&window, &"slicerinCamera".into()).ok()?;
-    let function = js_sys::Reflect::get(&camera, &function.into()).ok()?;
+    let object = js_sys::Reflect::get(&window, &object.into()).ok()?;
+    let function = js_sys::Reflect::get(&object, &function.into()).ok()?;
     let function: js_sys::Function = function.dyn_into().ok()?;
-    let result = function.apply(&camera, &arguments.iter().collect::<Array>());
-    let result = result.inspect_err(|error| tracing::error!(?error, "the camera failed"));
+    let result = function.apply(&object, &arguments.iter().collect::<Array>());
+    let result = result.inspect_err(|error| tracing::error!(?error, "a script failed"));
     result
         .ok()
         .filter(|result| !result.is_null() && !result.is_undefined())
@@ -413,6 +437,48 @@ impl Host for Browser {
                 outbox.send(Message::Failed(text));
             }
         });
+    }
+
+    fn can_print(&self) -> bool {
+        serial("can", &[]).is_some_and(|can| can.is_truthy())
+    }
+
+    fn connect_printer(&mut self, printer: Printer, baud_rate: u32) {
+        self.printer = Some(printer.clone());
+        let (outbox, listener) = (self.outbox.clone(), printer.clone());
+        // Nothing means that the printer had the time to start.
+        let heard = Closure::<dyn FnMut(JsValue)>::new(move |bytes: JsValue| {
+            listener.with(|stream| match bytes.dyn_ref::<Uint8Array>() {
+                Some(bytes) => stream.receive(&bytes.to_vec()),
+                None => stream.greet(),
+            });
+            feed(&listener);
+            outbox.wake();
+        });
+        let outbox = self.outbox.clone();
+        let ended = Closure::<dyn FnMut(JsValue)>::new(move |reason: JsValue| {
+            let reason = reason.as_string().unwrap_or_default();
+            tracing::warn!(reason, "the connection to the printer ended");
+            let text = match reason.as_str() {
+                "NotFoundError" => "No printer was chosen.",
+                "lost" => {
+                    "The connection to the printer was lost. Its heaters may still be on: check it now."
+                }
+                _ => {
+                    "The port of the printer cannot be opened. Another program or page may be using it."
+                }
+            };
+            printer.with(|stream| stream.lose(text));
+            outbox.wake();
+        });
+        let (heard, ended) = (heard.into_js_value(), ended.into_js_value());
+        serial("open", &[baud_rate.into(), heard, ended]);
+    }
+
+    fn wake_printer(&mut self) {
+        if let Some(printer) = &self.printer {
+            feed(printer);
+        }
     }
 
     fn announce(&mut self, status: &str) {

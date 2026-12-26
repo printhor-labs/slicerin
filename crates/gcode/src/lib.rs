@@ -1,7 +1,8 @@
 //! G-code: what the controllers of machines understand.
 //!
 //! [`write()`] turns a verified program into text, and [`parse`] reads the same commands
-//! back, to check the result.
+//! back, to check the result. [`Stream`] sends it to a printer, and [`rehearse`] leaves out
+//! filament and heat.
 //!
 //! # References
 //!
@@ -10,10 +11,14 @@
 
 mod lower;
 mod parse;
+mod rehearse;
+mod stream;
 mod write;
 
 pub use parse::{Command, Move, ParseError, ParseErrorKind, parse};
-pub use write::{Dialect, Retraction, Settings, WriteError, write};
+pub use rehearse::{RehearsalError, rehearse};
+pub use stream::{Outcome, Stream, StreamState};
+pub use write::{Dialect, Retraction, Settings, WriteError, write, write_with_lines};
 
 /// Area of the section of a round filament, in mm².
 fn filament_area(diameter: f64) -> f64 {

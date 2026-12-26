@@ -356,6 +356,45 @@ fn a_diagnostic_leads_to_a_bead_of_its_layer() {
     assert_eq!(Some(preview.movement_near(&found)), infill);
 }
 
+/// Someone who follows a printer sees the nozzle where the last command took it.
+#[test]
+fn each_line_of_the_gcode_has_its_place_in_the_preview() {
+    let mut session = Session::default();
+    import(&mut session, "a.stl");
+    let plan = session.run(&PlanObjects::default(), &()).unwrap();
+    let (gcode, preview) = session.write_with_preview(plan.plan).unwrap();
+    let mut at = [None; 3];
+    let mut count = 0;
+    for (number, line) in (1..).zip(gcode.text.lines()) {
+        let code = line.split(';').next().unwrap();
+        if !["G0 ", "G1 "].iter().any(|start| code.starts_with(start)) {
+            continue;
+        }
+        for word in code.split_whitespace() {
+            for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate() {
+                if let Some(value) = word.strip_prefix(name) {
+                    at[axis] = Some(value.parse::<f64>().unwrap());
+                }
+            }
+        }
+        let [Some(x), Some(y), Some(z)] = at else {
+            continue;
+        };
+        let moment = preview.moment_at(preview.time_after(number));
+        let nozzle = preview.position(moment).unwrap();
+        let distance = (nozzle.x - x).hypot(nozzle.y - y).hypot(nozzle.z - z);
+        // Between the lines of the same movement, the place is only estimated.
+        let is_end = preview.movements.iter().any(|one| one.lines[1] == number);
+        let limit = if is_end { 0.01 } else { 0.1 };
+        assert!(
+            distance < limit,
+            "line {number}: {line}, {distance} mm away"
+        );
+        count += 1;
+    }
+    assert!(count > 100);
+}
+
 #[test]
 fn a_print_can_be_followed() {
     let mut session = Session::default();
@@ -363,7 +402,16 @@ fn a_print_can_be_followed() {
     let plan = session.run(&PlanObjects::default(), &()).unwrap();
     let report = session.run(&VerifyPlan { plan: plan.plan }, &()).unwrap();
     let preview = session.preview(plan.plan).unwrap();
-    let (gcode, same) = session.write_with_preview(plan.plan).unwrap();
+    let (gcode, mut same) = session.write_with_preview(plan.plan).unwrap();
+    // Without the G-code, its lines are not known.
+    assert!(
+        same.movements
+            .iter()
+            .all(|one| one.lines[0] <= one.lines[1])
+    );
+    for movement in &mut same.movements {
+        movement.lines = [0, 0];
+    }
     assert_eq!(same, preview);
     assert_eq!(
         gcode,

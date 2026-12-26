@@ -159,6 +159,30 @@ repeats, next to the model:
 slicerin slice --job part.json -o part.gcode
 ```
 
+### Prime line
+
+The setting `prime_line` prints thick lines along a side of the bed (`front`, `back`, `left` or `right`) before everything else, to clean and
+fill the nozzle. It is `off` at first. Its length, width, passes, margin and speed can be changed too. If a part, its skirt or its supports
+are in the way, the line is left out and a warning says so.
+
+### Print by USB
+
+In Chrome or Edge on a computer, the card **Print by USB** sends the G-code to a printer with Marlin or Printhor. Connect it with a USB cable, press
+**Connect to the printer**, choose its port, and then press **Print now**. Two switches, both off at first, help to try it safely:
+
+- **Dry run** makes the same movements without extruding and without heating.
+- **Step by step** shows and explains each command, and waits for you before it is sent. You can turn it on and off during the print.
+
+**Home the axes** and **Disconnect** work while the printer is free. During a print, **Pause print**, **Cancel print** and **Emergency stop**
+stay visible on every page. A pause raises the nozzle a little and keeps the heaters on; cancelling turns them off.
+
+**Show path in realtime** makes the scene follow the nozzle, with whole layers or along the path. The printer does not tell where it is
+between two commands, so that place is an estimate; step by step and in a pause it is exact.
+
+Keep the page open and the computer awake until the end, and
+stay near the machine. This was tested with a simulated printer only, so begin with a dry run step by step. Printers with Klipper
+do not take G-code by USB.
+
 The page of the model renames a part and saves it, with all its changes, as 3MF or STL. Prefer 3MF: it is an open standard, and keeps the
 unit, the names and the exact coordinates.
 

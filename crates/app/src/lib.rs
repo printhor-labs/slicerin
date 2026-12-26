@@ -12,6 +12,7 @@ mod host;
 mod job;
 mod language;
 mod photos;
+mod printer;
 mod saved;
 mod simple;
 mod studio;
@@ -36,6 +37,7 @@ pub use job::{
     investigate, slice, work,
 };
 pub use language::{Language, tr};
+pub use printer::Printer;
 #[cfg(not(target_arch = "wasm32"))]
 pub use thread::ThreadRunner;
 
@@ -238,6 +240,7 @@ impl SlicerinApp {
         self.studio.part().is_some()
             || !self.studio.photos().is_empty()
             || !self.chat.entries().is_empty()
+            || self.result_page.printer.is_working()
     }
 
     fn guard(&mut self, has_work: bool) {
@@ -251,6 +254,7 @@ impl SlicerinApp {
     pub fn show(&mut self, ui: &mut Ui) {
         self.work_for_chat(ui);
         self.receive(ui);
+        self.follow_printer(ui);
         self.call_claude();
         self.use_shortcuts(ui);
         self.guard(self.has_work());
@@ -266,7 +270,8 @@ impl SlicerinApp {
                     self.small_header(ui, room);
                 }
             });
-        if self.is_outdated {
+        // A new page would end the print.
+        if self.is_outdated && !self.result_page.printer.is_working() {
             let frame = theme::bar_in(room).fill(theme::ACCENT_SOFT);
             egui::Panel::top("update").frame(frame).show(ui, |ui| {
                 ui::landmark(ui, egui::Role::Region, &tr("New version"));
@@ -329,6 +334,29 @@ impl SlicerinApp {
         self.announce();
     }
 
+    /// Tells the user what the printer does, once.
+    fn follow_printer(&mut self, ui: &Ui) {
+        self.result_page.printer.is_possible = self.host.can_print();
+        match self.result_page.printer.news() {
+            Some(Ok(text)) => self.studio.say(text),
+            Some(Err(text)) => self.studio.complain(text),
+            None => {}
+        }
+        self.result_page.follow_printer(ui, self.studio.result());
+    }
+
+    /// Sends the result to the printer.
+    fn print(&mut self) {
+        let is_current = self.studio.is_result_current();
+        let Some(sliced) = self.studio.result().filter(|_| is_current) else {
+            return self.studio.complain("Slice the parts first.");
+        };
+        match self.result_page.printer.print(sliced) {
+            Ok(()) => self.host.wake_printer(),
+            Err(error) => self.studio.complain(error.to_string()),
+        }
+    }
+
     /// Turns the camera of the page on or off.
     fn film(&mut self, is_on: bool) {
         self.host.film(is_on);
@@ -377,7 +405,9 @@ impl SlicerinApp {
             // This frame has already begun with the other sizes.
             ui.set_style(ui.ctx().global_style());
         }
-        let is_busy = self.studio.progress().is_some() || self.studio.photos().is_filming();
+        let is_busy = self.studio.progress().is_some()
+            || self.studio.photos().is_filming()
+            || self.result_page.printer.is_working();
         if self.is_busy != is_busy {
             self.is_busy = is_busy;
             self.host.keep_awake(is_busy);
@@ -925,6 +955,9 @@ impl SlicerinApp {
     }
 
     fn footer(&mut self, ui: &mut Ui, room: Room) {
+        if let Some(request) = self.result_page.printer.brakes(ui) {
+            self.perform(request);
+        }
         // The page with the result has a larger one.
         if let Some(progress) = self.studio.progress().filter(|_| self.page != Page::Result) {
             ui.horizontal(|ui| {
@@ -1024,6 +1057,12 @@ impl SlicerinApp {
                     None => self.studio.complain("Slice the parts first."),
                 }
             }
+            Request::ConnectPrinter => {
+                let (printer, baud_rate) = self.result_page.printer.connect();
+                self.host.connect_printer(printer, baud_rate);
+            }
+            Request::Print => self.print(),
+            Request::WakePrinter => self.host.wake_printer(),
             Request::SaveJob => {
                 let job = self.studio.job_file();
                 let text = job.and_then(|job| serde_json::to_vec_pretty(&job).ok());

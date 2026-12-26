@@ -16,7 +16,7 @@ use egui_kittest::{
 use slicerin_app::accessible::{Act, Element, Entry, Mirror};
 use slicerin_app::{
     Access, Answer, Call, Frame, Heard, Host, Job, JobEvent, JobRunner, Message, OpenedFile,
-    Outbox, RequestId, Server, SlicerinApp, Task, Tool, investigate, slice, work,
+    Outbox, Printer, RequestId, Server, SlicerinApp, Task, Tool, investigate, slice, work,
 };
 use slicerin_engine::{FdmSettings, InfillPattern, JobFile};
 #[cfg(target_arch = "wasm32")]
@@ -56,6 +56,10 @@ struct Asked {
     answers: Vec<(RequestId, Answer)>,
     calls: Vec<Call>,
     stopped: usize,
+    can_print: bool,
+    /// The printers with the speeds of their ports, and how often they had to send something.
+    printers: Vec<(Printer, u32)>,
+    wakes: usize,
 }
 
 /// A host that only takes notes.
@@ -108,6 +112,15 @@ impl Host for Notes {
     fn save_file(&mut self, name: &str, content: &[u8]) {
         let file = (name.to_owned(), content.to_vec());
         self.0.borrow_mut().saved.push(file);
+    }
+    fn can_print(&self) -> bool {
+        self.0.borrow().can_print
+    }
+    fn connect_printer(&mut self, printer: Printer, baud_rate: u32) {
+        self.0.borrow_mut().printers.push((printer, baud_rate));
+    }
+    fn wake_printer(&mut self) {
+        self.0.borrow_mut().wakes += 1;
     }
     fn announce(&mut self, status: &str) {
         self.0.borrow_mut().announced.push(status.to_owned());
@@ -2000,4 +2013,273 @@ fn the_path_advances_in_real_time() {
         (advanced - seconds).abs() < 0.15,
         "{advanced} s in {seconds} s"
     );
+}
+
+/// Someone who has sliced a part, with a printer in reach.
+fn ready_to_print() -> User {
+    let mut user = User::new();
+    user.asked.borrow_mut().can_print = true;
+    user.open(&[("step.stl", STEP)]);
+    user.harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    user.harness.run();
+    user.finish_job();
+    user
+}
+
+impl User {
+    /// The printer answers everything with `ok`, until nothing comes any more. Returns the
+    /// commands without their numbers.
+    fn printer_obeys(&mut self) -> Vec<String> {
+        let printer = self.printer();
+        let mut heard = Vec::new();
+        loop {
+            let output = printer.with(slicerin_engine::Stream::take_output);
+            let text = String::from_utf8(output).unwrap();
+            if text.is_empty() {
+                break;
+            }
+            for line in text.lines() {
+                let code = line.split('*').next().unwrap();
+                let numbered = code.strip_prefix('N').and_then(|code| code.split_once(' '));
+                heard.push(numbered.map_or(code, |(_, code)| code).to_owned());
+                printer.with(|stream| stream.receive(b"ok\n"));
+            }
+        }
+        self.harness.run();
+        heard
+    }
+
+    /// Connects with a printer that answers at once.
+    fn connect(&mut self) {
+        self.click("Connect to the printer");
+        assert!(self.sees("Waiting for the printer"));
+        self.printer().with(slicerin_engine::Stream::greet);
+        assert_eq!(self.printer_obeys(), ["M110 N0"]);
+    }
+
+    /// The printer accepts so many commands.
+    fn printer_accepts(&mut self, count: usize) {
+        for _ in 0..count {
+            self.printer().with(|stream| {
+                stream.take_output();
+                stream.receive(b"ok\n");
+            });
+        }
+        self.harness.run_steps(2);
+    }
+
+    fn is_enabled(&self, label: &str) -> bool {
+        let node = self.harness.get_by_label(label);
+        !node.accesskit_node().is_disabled()
+    }
+
+    fn printer(&self) -> Printer {
+        let asked = self.asked.borrow();
+        asked.printers.last().unwrap().0.clone()
+    }
+
+    fn is_on(&self, label: &str) -> bool {
+        let toggled = self.harness.get_by_label(label).accesskit_node().toggled();
+        toggled == Some(eframe::egui::accesskit::Toggled::True)
+    }
+}
+
+#[test]
+fn a_part_is_printed_directly_and_both_modes_are_off_at_first() {
+    let mut user = ready_to_print();
+    assert!(!user.is_on("Dry run") && !user.is_on("Step by step"));
+    assert!(!user.sees("Print now"));
+    user.connect();
+    assert_eq!(user.asked.borrow().printers.last().unwrap().1, 115_200);
+    assert!(!user.asked.borrow().is_awake);
+    // The same connection prints twice.
+    for _ in 0..2 {
+        user.click("Print now");
+        // A second print cannot begin, and the page stays awake and guarded.
+        assert!(!user.sees("Print now"));
+        assert!(user.asked.borrow().is_awake && user.asked.borrow().is_guarded);
+        let sent = user.printer_obeys();
+        user.click("Download G-code");
+        let (_, gcode) = user.saved();
+        let code = gcode
+            .lines()
+            .map(|line| line.split(';').next().unwrap().trim());
+        let expected: Vec<_> = code.filter(|line| !line.is_empty()).collect();
+        assert_eq!(sent[..sent.len() - 1], expected);
+        assert_eq!(sent.last().unwrap(), "M400");
+        assert!(user.sees("The print is complete."));
+        assert!(!user.asked.borrow().is_awake);
+    }
+    assert_eq!(user.asked.borrow().printers.len(), 1);
+}
+
+#[test]
+fn the_axes_are_homed_and_the_printer_is_disconnected() {
+    let mut user = ready_to_print();
+    user.connect();
+    user.click("Home the axes");
+    assert!(user.sees("The machine is looking for its origin."));
+    assert!(user.asked.borrow().wakes > 0 && user.sees("Stop homing"));
+    assert!(!user.is_enabled("Home the axes") && !user.is_enabled("Disconnect"));
+    assert_eq!(user.printer_obeys(), ["G28"]);
+    assert!(user.sees("The machine has found its origin."));
+    user.click("Home the axes");
+    user.printer_obeys();
+    // Not during a print, where they would do harm.
+    user.click("Print now");
+    assert!(!user.is_enabled("Home the axes") && !user.is_enabled("Disconnect"));
+    user.click("Cancel print");
+    user.printer_obeys();
+    user.click("Disconnect");
+    assert!(user.sees("The printer is disconnected.") && user.sees("Connect to the printer"));
+    assert!(user.printer().with(|stream| stream.is_closed()));
+}
+
+#[test]
+fn a_print_is_paused_and_goes_on() {
+    let mut user = ready_to_print();
+    user.connect();
+    user.click("Print now");
+    user.printer_accepts(60);
+    user.click("Pause print");
+    let away = user.printer_obeys();
+    assert_eq!(away.last().unwrap(), "M400");
+    assert!(user.sees("The print is paused. The heaters stay on."));
+    // Someone who waits next to a hot printer still needs the page.
+    assert!(user.asked.borrow().is_awake && user.sees("Cancel print"));
+    user.click("Resume");
+    user.printer_obeys();
+    assert!(user.sees("The print is complete."));
+}
+
+#[test]
+fn the_scene_follows_the_printer() {
+    let mut user = ready_to_print();
+    assert!(!user.sees("Show path in realtime"));
+    user.connect();
+    user.click("Step by step");
+    user.click("Dry run");
+    user.click("Start the dry run");
+    let offline = ["Play", "Back", "Next"];
+    user.click("Path");
+    assert!(offline.iter().all(|label| user.is_enabled(label)));
+    user.click("Show path in realtime");
+    assert!(offline.iter().all(|label| !user.is_enabled(label)));
+    // Step by step the place is exact: that of the last command.
+    let sliced = slice(user.asked.borrow().jobs.last().unwrap(), &()).unwrap();
+    let preview = &sliced.preview;
+    let mut places = Vec::new();
+    for _ in 0..40 {
+        user.click("Send the next command");
+        user.printer_obeys();
+        let line = user.printer().with(|stream| stream.line(0));
+        let moment = preview.moment_at(preview.time_after(line));
+        let number = format!("{} of {}", moment.movement + 1, preview.movements.len());
+        assert!(user.sees(&number), "line {line}: {number}");
+        places.push(moment.movement);
+    }
+    // The program heats, but not this dry run.
+    assert!(preview.tools_at(0.0).nozzle_c > 0.0 && !user.sees("210 °C"));
+    assert!(places.is_sorted() && places.last() > places.first());
+    // Whole layers show the layer of the nozzle, and what decides the place stays off.
+    user.click("Whole layers");
+    let layer = user
+        .harness
+        .get_by_role_and_label(eframe::egui::accesskit::Role::SpinButton, "Layer");
+    assert!(layer.accesskit_node().is_disabled());
+    assert!(user.is_enabled("Path") && user.is_enabled("Only this one"));
+    user.click("Show path in realtime");
+    let layer = user
+        .harness
+        .get_by_role_and_label(eframe::egui::accesskit::Role::SpinButton, "Layer");
+    assert!(!layer.accesskit_node().is_disabled());
+    // It ends with the print.
+    user.click("Show path in realtime");
+    user.click("Cancel print");
+    user.printer_obeys();
+    assert!(!user.sees("Show path in realtime"));
+}
+
+#[test]
+fn a_dry_run_goes_step_by_step() {
+    let mut user = ready_to_print();
+    user.click("Dry run");
+    user.click("Step by step");
+    user.connect();
+    user.click("Start the dry run");
+    assert!(user.sees("Turns off the heat of the nozzle"));
+    for command in ["M104 S0", "M140 S0", "G21"] {
+        user.click("Send the next command");
+        assert!(user.asked.borrow().wakes > 0);
+        assert_eq!(user.printer_obeys(), [command, "M400"]);
+    }
+    // What is sent cannot change any more, but the steps can end.
+    user.click("Dry run");
+    assert!(user.is_on("Dry run"));
+    user.click("Step by step");
+    let rest = user.printer_obeys();
+    let is_movement = |line: &&String| line.starts_with("G0 ") || line.starts_with("G1 ");
+    assert!(rest.iter().filter(is_movement).count() > 100);
+    assert!(rest.iter().all(|line| !line.contains('E')));
+    let heats = ["M104", "M109", "M140", "M190"];
+    assert!(
+        !rest
+            .iter()
+            .any(|line| heats.iter().any(|heat| line.starts_with(heat)))
+    );
+    assert!(user.sees("The dry run is complete."));
+}
+
+#[test]
+fn a_print_is_cancelled_or_fails() {
+    let mut user = ready_to_print();
+    user.connect();
+    user.click("Print now");
+    user.click("Cancel print");
+    let sent = user.printer_obeys();
+    assert_eq!(sent[1..], ["M108", "M410", "M104 S0", "M140 S0", "M107"]);
+    assert!(user.sees("The print was cancelled."));
+
+    user.click("Print now");
+    user.printer().with(slicerin_engine::Stream::take_output);
+    user.click("Emergency stop");
+    let output = user.printer().with(slicerin_engine::Stream::take_output);
+    assert_eq!(output, b"M112\n");
+    assert!(user.sees("Turn the printer off and on again"));
+    assert!(user.sees("Connect to the printer"));
+}
+
+#[test]
+fn printing_needs_a_browser_that_can_do_it() {
+    let mut user = ready_to_print();
+    user.asked.borrow_mut().can_print = false;
+    user.harness.run();
+    assert!(user.sees("Only the web app can reach a printer") && !user.sees("Print now"));
+}
+
+#[test]
+fn the_stop_buttons_are_visible_on_every_page() {
+    for (width, height) in [(1200.0, 700.0), (360.0, 560.0), (780.0, 340.0)] {
+        let mut user = ready_to_print();
+        user.asked.borrow_mut().has_camera = true;
+        user.harness.set_size(vec2(width, height));
+        user.harness.run();
+        let connect = user.harness.get_by_label("Connect to the printer");
+        connect.scroll_to_me();
+        user.harness.run();
+        user.connect();
+        user.harness.get_by_label("Print now").scroll_to_me();
+        user.harness.run();
+        user.click("Print now");
+        for page in ["Printer", "Filament", "Process", "Model", "Slice"] {
+            user.click(page);
+            for label in ["Pause print", "Cancel print", "Emergency stop"] {
+                assert_reachable(&user, label);
+            }
+        }
+        user.click("Cancel print");
+        user.printer_obeys();
+        assert!(!user.sees("Emergency stop"));
+    }
 }

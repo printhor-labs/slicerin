@@ -20,6 +20,7 @@ const APP: &[&str] = &[
     include_str!("../ui/chat.rs"),
     include_str!("../ui/model.rs"),
     include_str!("../ui/photos.rs"),
+    include_str!("../ui/printer.rs"),
     include_str!("../ui/result.rs"),
     include_str!("../ui/saved.rs"),
     include_str!("../ui/settings.rs"),
@@ -44,6 +45,7 @@ const BELOW: &[&str] = &[
     include_str!("../../../fdm/src/settings.rs"),
     include_str!("../../../motion/src/verify.rs"),
     include_str!("../../../kernel/src/geometry/solid.rs"),
+    include_str!("../../../gcode/src/rehearse.rs"),
 ];
 
 /// Where the warnings of a plan are written.
@@ -53,6 +55,7 @@ const WARNINGS: &str = include_str!("../../../cam/src/monitor.rs");
 const SAME: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "NotAllowedError",
+    "NotFoundError",
     "AbortError",
     "InvalidStateError",
     "Claude",
@@ -188,9 +191,16 @@ fn needed() -> BTreeSet<String> {
     needed.extend(crate::ui::texts());
     let tools = crate::assistant::chat_tools().into_iter();
     needed.extend(tools.map(|tool| tool.name.replace('_', " ")));
+    // Codes such as `G28`.
+    let is_code = |text: &str| {
+        let number = text.strip_prefix(['G', 'M']);
+        number.is_some_and(|number| number.parse::<u32>().is_ok())
+    };
     needed.retain(|text| {
         let letters = text.replace("{}", "");
-        letters.contains(|c: char| c.is_alphabetic()) && !SAME.contains(&text.as_str())
+        letters.contains(|c: char| c.is_alphabetic())
+            && !is_code(text)
+            && !SAME.contains(&text.as_str())
     });
     needed
 }

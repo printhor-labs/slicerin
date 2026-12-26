@@ -203,6 +203,13 @@ impl Walk {
         }
     }
 
+    /// Goes to a time since the start of the print, in seconds. From now on it advances in time.
+    pub fn go_to_time(&mut self, time: f64, preview: &Preview) {
+        self.is_playing = false;
+        self.measure_in(Unit::Time, preview);
+        self.advance(time - self.time, preview);
+    }
+
     /// Advances by itself for some real seconds, and stops at the end.
     pub fn play(&mut self, seconds: f64, preview: &Preview) {
         let (_, rate) = self.unit.rates()[self.rate];
@@ -294,6 +301,7 @@ mod tests {
                 start,
                 end: start + 1.0,
                 distance: 10.0 * (index + 1) as f64,
+                lines: [0, 0],
             });
             let distance = 10.0 * index as f64;
             if index == 2 {
@@ -316,6 +324,17 @@ mod tests {
         });
         preview.clock = Clock { instants };
         preview
+    }
+
+    #[test]
+    fn it_goes_to_any_time() {
+        let preview = preview();
+        let mut walk = Walk::default();
+        walk.measure_in(Unit::Segments, &preview);
+        for (time, layer) in [(0.5, 0), (3.5, 1), (1.5, 0), (5.0, 1)] {
+            walk.go_to_time(time, &preview);
+            assert_eq!((walk.time(&preview), walk.layer), (time, layer));
+        }
     }
 
     #[test]

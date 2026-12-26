@@ -44,6 +44,9 @@ pub struct Movement {
     pub end: f64,
     /// The length of the whole path up to its end, in mm.
     pub distance: f64,
+    /// The lines of the G-code before its first one, and up to its last one. Both are zero if no
+    /// G-code was written with it.
+    pub lines: [u32; 2],
 }
 
 /// The state of the tools from some moment on.
@@ -88,7 +91,7 @@ impl Preview {
     pub const STRIDE: usize = 10;
 
     /// The kinds of movement that lay down material. The number of a kind is its position.
-    pub const ROLES: [Role; 8] = [
+    pub const ROLES: [Role; 9] = [
         Role::OuterWall,
         Role::InnerWall,
         Role::SolidInfill,
@@ -97,12 +100,18 @@ impl Preview {
         Role::Bridge,
         Role::Support,
         Role::Brim,
+        Role::PrimeLine,
     ];
 
     /// The number of the movements without material.
     pub const TRAVEL: usize = Self::ROLES.len();
 
-    pub(crate) fn new(verified: &Verified, tops: &[f64], tolerance: &Tolerance) -> Self {
+    pub(crate) fn new(
+        verified: &Verified,
+        tops: &[f64],
+        lines: &[u32],
+        tolerance: &Tolerance,
+    ) -> Self {
         let (program, timeline) = (verified.program(), verified.timeline());
         let mut preview = Self {
             clock: timeline.clock.clone(),
@@ -112,7 +121,7 @@ impl Preview {
         let mut start = 0.0;
         // The number of pieces up to the last one with material.
         let mut worked = 0;
-        for (step, end) in program.steps.iter().zip(&timeline.ends) {
+        for (index, (step, end)) in program.steps.iter().zip(&timeline.ends).enumerate() {
             let start = std::mem::replace(&mut start, end.time);
             if let Step::Event(event) = step
                 && tools.update(*event)
@@ -160,6 +169,12 @@ impl Preview {
                 start,
                 end: end.time,
                 distance: end.distance,
+                lines: {
+                    let up_to = |step: Option<usize>| {
+                        step.and_then(|step| lines.get(step)).copied().unwrap_or(0)
+                    };
+                    [up_to(index.checked_sub(1)), up_to(Some(index))]
+                },
             });
         }
         preview.layers.resize(tops.len(), preview.len());
@@ -267,6 +282,37 @@ impl Preview {
             rest -= chord;
         }
         self.moment_after(movement + 1)
+    }
+
+    /// When the first `lines` lines of the G-code are done, in seconds. All lines of a movement
+    /// count as equally long, which is so for beads whose width changes. The time is found by
+    /// halving, because the tool never goes back on its path.
+    ///
+    /// # References
+    ///
+    /// - [Bisection method](https://en.wikipedia.org/wiki/Bisection_method)
+    pub fn time_after(&self, lines: u32) -> f64 {
+        let done = self.movements.partition_point(|one| one.lines[1] <= lines);
+        let before = done.checked_sub(1);
+        let before = before.map_or(0.0, |index| self.movements[index].end);
+        match self.movements.get(done) {
+            Some(one) if lines > one.lines[0] => {
+                let [first, last] = one.lines.map(f64::from);
+                let share = (f64::from(lines) - first) / (last - first);
+                let wanted = one.distance - self.length(done) * (1.0 - share);
+                let (mut early, mut late) = (one.start, one.end);
+                for _ in 0..40 {
+                    let middle = f64::midpoint(early, late);
+                    if self.clock.distance_at(middle) < wanted {
+                        early = middle;
+                    } else {
+                        late = middle;
+                    }
+                }
+                late
+            }
+            _ => before,
+        }
     }
 
     /// Where a piece starts and ends.
@@ -395,6 +441,7 @@ fn kind(role: Role) -> usize {
         Role::Bridge => 5,
         Role::Support => 6,
         Role::Brim => 7,
+        Role::PrimeLine => 8,
     }
 }
 
@@ -409,7 +456,7 @@ impl Session {
     pub fn preview(&self, plan: PlanId) -> Result<Preview, OperationError> {
         let plan = self.find_plan(plan)?;
         let verified = plan.verify(&self.tolerance)?;
-        Ok(Preview::new(&verified, &plan.tops, &self.tolerance))
+        Ok(Preview::new(&verified, &plan.tops, &[], &self.tolerance))
     }
 
     /// The triangles of an object, scaled and turned, to draw them. The origin is on the bed,

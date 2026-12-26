@@ -5,6 +5,7 @@
 // 2. stops the server and loads the page again, which must keep the settings;
 // 3. opens a model, slices it, downloads the G-code and compares it with that of the command line;
 //    It does the same with the points of a scan and with photos of an object;
+//    It sends the first one to a printer as a dry run, through a stand-in for the USB port;
 // 4. cancels a larger job, starts it again, and checks that the page answers in the meantime;
 // 5. lets an assistant use the page, through a stand-in for the interface that a browser with an
 //    assistant has (WebMCP);
@@ -211,6 +212,50 @@ const ASSISTANT = `window.toolManager = {
   },
 };`;
 
+// A printer at a USB port, in the place of https://wicg.github.io/serial/. It checks the numbers and
+// checksums, and asks for one line again as if it had been damaged.
+const PRINTER = `Object.defineProperty(navigator, "serial", { value: {
+  lines: [], errors: [], held: [], isHeld: false, last: 0, isOpen: false, damaged: 5, holdAt: -1,
+  async requestPort() {
+    const printer = this;
+    let [answers, text] = [null, ""];
+    const say = (line) => answers.enqueue(new TextEncoder().encode(line + "\\n"));
+    this.release = () => { this.isHeld = false; this.held.splice(0).forEach(say); };
+    const obey = (line) => {
+      const [, number, code, sum] = line.match(/^N(\\d+) (.*)\\*(\\d+)$/) ?? [];
+      const right = [...line.split("*")[0]].reduce((all, letter) => all ^ letter.charCodeAt(), 0);
+      if (code === "M110 N0") printer.last = 0;
+      else if (Number(number) !== printer.last + 1 || Number(sum) !== right) return printer.errors.push(line);
+      else if (printer.damaged === Number(number)) {
+        printer.damaged = 0;
+        return say("Error:checksum mismatch, Last Line: " + printer.last + "\\nResend: " + number + "\\nok");
+      } else {
+        printer.last += 1;
+        printer.lines.push(code);
+      }
+      if (printer.lines.length === printer.holdAt) printer.isHeld = true;
+      printer.isHeld ? printer.held.push("ok") : say("ok");
+    };
+    return {
+      async open({ baudRate }) {
+        printer.isOpen = true;
+        printer.baudRate = baudRate;
+        this.readable = new ReadableStream({ start: (controller) => { answers = controller; } });
+        this.writable = new WritableStream({ write(bytes) {
+          const lines = (text + new TextDecoder().decode(bytes)).split("\\n");
+          text = lines.pop();
+          lines.forEach(obey);
+        } });
+        say("start");
+      },
+      async close() {
+        if (this.readable.locked || this.writable.locked) throw new Error("the port is in use");
+        printer.isOpen = false;
+      },
+    };
+  },
+} });`;
+
 // Tells when a worker says something, before the page does anything with it.
 const WORKERS = `window.Worker = class extends Worker {
   constructor(...args) {
@@ -225,6 +270,7 @@ async function main(browser, server) {
   await Promise.all(["Page", "Runtime", "Audits"].map((domain) => send(`${domain}.enable`)));
   await send("Page.addScriptToEvaluateOnNewDocument", { source: ASSISTANT });
   await send("Page.addScriptToEvaluateOnNewDocument", { source: WORKERS });
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: PRINTER });
   await send("Page.addScriptToEvaluateOnNewDocument", {
     source: `localStorage.getItem("slicerin.language") ?? localStorage.setItem("slicerin.language", "en")` });
   const downloads = join(folder, "downloads");
@@ -334,6 +380,66 @@ async function main(browser, server) {
     await showText(false);
   };
 
+  // Sends G-code to a printer: a dry run, at first step by step and then alone.
+  const printed = async (gcode) => {
+    const commands = () => run("navigator.serial.lines");
+    await pressNamed("Dry run");
+    await pressNamed("Step by step");
+    await pressNamed("Connect to the printer");
+    await says("The printer is ready");
+    await pressNamed("Home the axes");
+    await says("The machine has found its origin");
+    check((await commands()).join() === "G28", "the axes are homed when the user wants it");
+    await run("navigator.serial.lines.length = 0");
+    await pressNamed("Start the dry run");
+    await pressNamed("Show path in realtime");
+    for (const count of [2, 4, 6]) {
+      await pressNamed("Send the next command");
+      await until(async () => (await commands()).length === count, `the printer has ${count} commands`);
+    }
+    await sleep(300);
+    check((await commands()).join() === "M104 S0,M400,M140 S0,M400,G21,M400", "each step waits for the user");
+    await showText(true);
+    await examine("a print by USB");
+    await picture("text-printer");
+    await showText(false);
+    await picture("printer");
+    await run("navigator.serial.isHeld = true");
+    await pressNamed("Step by step");
+    await run("navigator.serial.holdAt = 700; navigator.serial.release()");
+    await until(() => run("navigator.serial.lines.length === 700"), "the printer is in the middle of a layer");
+    await sleep(500);
+    await picture("printer-layers");
+    await pressNamed("Path");
+    await sleep(300);
+    await picture("printer-path");
+    // A hidden page draws nothing, and the printer must not wait for it.
+    await run(`(() => {
+      const draw = window.requestAnimationFrame;
+      const later = [];
+      window.requestAnimationFrame = (call) => later.push(call);
+      window.drawAgain = () => {
+        window.requestAnimationFrame = draw;
+        later.forEach((call) => draw.call(window, call));
+      };
+      navigator.serial.release();
+    })()`);
+    await until(() => run("navigator.serial.lines.at(-1) === 'M400' && navigator.serial.lines.length > 100"), "the whole print is sent");
+    await run("window.drawAgain()");
+    await says("The dry run is complete");
+    const got = (await commands()).slice(6, -1);
+    check(await run("navigator.serial.isOpen"), "the connection stays open after the print");
+    await pressNamed("Disconnect");
+    await until(() => run("!navigator.serial.isOpen"), "the port is closed when the user disconnects");
+    const heats = /^M(104|109|140|190) /;
+    const places = (lines) => lines.filter((line) => /^G[0-35] .*[XYZ]/.test(line))
+      .map((line) => line.split(" ").filter((word) => /^[GXYZIJPQ]/.test(word)).join(" ")).join("\n");
+    check(places(got) === places(gcode.split("\n")), `a dry run follows the whole path, also while the page is hidden (${got.length} commands)`);
+    check(!got.some((line) => heats.test(line) || / E/.test(line)), "a dry run neither heats nor extrudes");
+    check(await run("navigator.serial.errors.length === 0 && navigator.serial.damaged === 0 && navigator.serial.baudRate === 115200"),
+      "a damaged line is sent again, and all numbers and checksums are right");
+  };
+
   await load();
   await run("navigator.serviceWorker.ready.then(() => true)");
   await until(() => run(`caches.keys().then(async (names) => {
@@ -404,6 +510,7 @@ async function main(browser, server) {
   const expected = join(folder, "expected.gcode");
   execFileSync(cli, ["slice", join(FIXTURES, "plate.stl"), "--settings", settings, "-o", expected]);
   check(found.equals(readFileSync(expected)), "the G-code is that of the command line, with the settings kept");
+  await printed(found.toString());
 
   await press("z", "KeyZ", 90);
   await drop("trio.3mf", readFileSync(join(FIXTURES, "trio.3mf")));

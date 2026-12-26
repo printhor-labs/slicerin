@@ -20,6 +20,7 @@ order of work. These decision records explain the reasons and alternatives:
 - [0012](decisions/0012-chat-with-claude.md): a chat with Claude in the app, with the key of the user.
 - [0016](decisions/0016-own-ai-server.md): a server of the user in the place of Claude, with simpler tools.
 - [0017](decisions/0017-exact-faces-and-work-away-from-the-page.md): exact faces of solids, and no long work on the thread of the interface.
+- [0018](decisions/0018-printing-by-usb.md): printing by USB, with a dry run and step by step.
 
 Slicerin turns geometry into machine motion. It targets FDM printing first, then cutting (laser, plasma, drag knife) and
 milling, at first with 3 axes and later with 5. It is written in Rust and runs entirely in the browser as WebAssembly:
@@ -554,6 +555,7 @@ in [0005](decisions/0005-browser-app.md).
 | `view` | Camera, picking and the `wgpu` scene |
 | `native`, `thread` | The host of the native window |
 | `web`, `worker` | The host in the browser |
+| `printer`, `ui/printer`, `web/serial.js` | A print by USB: the shared `Stream` of `gcode`, its card, and the port of the browser |
 | `language` | Translations of the interface; everything else is in English |
 | `accessible`, `text_view`, `web/text-view.js` | The interface as HTML elements, made from the tree of AccessKit |
 | `saved`, `ui/saved` | Settings that the user keeps under a name |

@@ -420,6 +420,7 @@ impl<'a> Route<'a> {
             Role::Infill => process.infill_speed_mm_s,
             Role::Bridge => process.bridge_speed_mm_s,
             Role::Support => process.support_speed_mm_s,
+            Role::PrimeLine => process.prime_line_speed_mm_s,
             Role::Brim | Role::Skirt => process.first_layer_speed_mm_s,
         };
         let melted = self.settings.material.max_flow_mm3_s / task.bead.area();

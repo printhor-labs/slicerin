@@ -8,6 +8,7 @@ use slicerin_engine::{
     Preview, Role, Severity, Tools,
 };
 
+use super::printer::PrinterPage;
 use super::walk::{Unit, Walk};
 use super::{Room, card, fact, warning};
 use crate::job::Sliced;
@@ -29,6 +30,12 @@ pub enum Request {
     SaveGcode,
     /// Get the job file.
     SaveJob,
+    /// Choose a printer and connect with it.
+    ConnectPrinter,
+    /// Send the G-code to the printer.
+    Print,
+    /// Send what the printer has to get after the user pressed something.
+    WakePrinter,
 }
 
 /// What the scene should show.
@@ -41,7 +48,7 @@ pub enum Focus {
 }
 
 /// The page of the result.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ResultPage {
     /// How the layers are shown.
     options: BeadOptions,
@@ -67,6 +74,10 @@ pub struct ResultPage {
     shows_notes: bool,
     /// The kind of diagnostic whose places are all listed.
     expanded: Option<DiagnosticCode>,
+    /// The printer. What it does goes on with another result.
+    pub printer: PrinterPage,
+    /// Whether the scene follows the printer.
+    is_live: bool,
 }
 
 /// How many places of a diagnostic are listed at first.
@@ -82,6 +93,7 @@ impl Default for ResultPage {
                 travels: false,
                 shows_model: false,
                 moment: None,
+                nozzle: None,
             },
             only_one: false,
             is_path: false,
@@ -94,6 +106,8 @@ impl Default for ResultPage {
             shows_warnings: true,
             shows_notes: true,
             expanded: None,
+            printer: PrinterPage::default(),
+            is_live: false,
         }
     }
 }
@@ -105,6 +119,7 @@ impl ResultPage {
         self.options.layers = [0, layers.saturating_sub(1)];
         self.only_one = false;
         self.is_path = false;
+        self.is_live = false;
         self.walk = Walk::default();
         self.selected = None;
         self.focus = None;
@@ -134,18 +149,49 @@ impl ResultPage {
         };
     }
 
+    /// Goes to where the printer is now, if the user wants to see that.
+    pub fn follow_printer(&mut self, ui: &Ui, sliced: Option<&Arc<Sliced>>) {
+        let time = self.printer.time(ui);
+        let Some(sliced) = sliced.filter(|sliced| self.printer.is_printing_this(sliced)) else {
+            self.is_live = false;
+            return;
+        };
+        if let Some(time) = time.filter(|_| self.is_live) {
+            self.walk.go_to_time(time, &sliced.preview);
+            if !self.is_path {
+                self.options.layers[1] = self.walk.layer;
+                self.options.layers[0] = if self.only_one { self.walk.layer } else { 0 };
+            }
+        }
+    }
+
     /// Draws the page.
     pub fn show(&mut self, ui: &mut Ui, studio: &mut Studio, room: Room) -> Option<Request> {
         let mut request = None;
         let is_current = studio.is_result_current();
         if let Some(sliced) = studio.result().filter(|_| self.is_path) {
             card(ui, "Movement", |ui| {
-                movement(ui, &self.walk, &sliced.preview);
+                // A dry run does not heat, whatever the program says.
+                let is_cold = self.is_live && self.printer.is_dry();
+                movement(ui, &self.walk, &sliced.preview, is_cold);
+            });
+        }
+        let firmware = studio.settings().machine.firmware;
+        let is_printing = self.printer.is_working();
+        let is_near = self.printer.is_connected() || is_current && self.printer.is_possible;
+        if is_printing {
+            card(ui, "Print by USB", |ui| {
+                request = self.printer.show(ui, firmware, is_current);
             });
         }
         card(ui, "G-code", |ui| {
-            request = actions(ui, studio, is_current);
+            request = request.or(actions(ui, studio, is_current));
         });
+        if !is_printing && is_near {
+            card(ui, "Print by USB", |ui| {
+                request = request.or(self.printer.show(ui, firmware, is_current));
+            });
+        }
         let Some(sliced) = studio.result().map(Arc::clone) else {
             return request;
         };
@@ -158,6 +204,12 @@ impl ResultPage {
                 self.model_choice(ui);
             }
         });
+        if is_current && !is_near {
+            // It only says why this is not possible here.
+            card(ui, "Print by USB", |ui| {
+                self.printer.show(ui, firmware, is_current);
+            });
+        }
         request
     }
 
@@ -438,6 +490,8 @@ impl ResultPage {
             let last = self.walk.layer;
             options.layers = [if self.only_one { last } else { 0 }, last];
             options.moment = Some(self.walk.moment(&sliced.preview));
+        } else if self.is_live {
+            options.nozzle = Some(self.walk.moment(&sliced.preview));
         }
         if options.shows_model {
             // The parts take the place of the layers below.
@@ -447,7 +501,9 @@ impl ResultPage {
     }
 
     /// The controls below the scene: whole layers, or the path of the nozzle.
-    pub fn navigate(&mut self, ui: &mut Ui, sliced: &Sliced, room: Room) {
+    ///
+    /// While the scene follows the printer, only what changes the picture can be used.
+    pub fn navigate(&mut self, ui: &mut Ui, sliced: &Arc<Sliced>, room: Room) {
         let preview = &sliced.preview;
         let count = preview.layers.len();
         if count == 0 {
@@ -463,6 +519,13 @@ impl ResultPage {
         // The space for what follows a slider.
         let rest = if is_upright { 150.0 } else { 270.0 };
         ui.horizontal_wrapped(|ui| {
+            if self.printer.is_printing_this(sliced) {
+                let button = ui.add(theme::choice(&tr("Show path in realtime"), self.is_live));
+                let help = "Follows the printer. The place between two answers of the printer is estimated.";
+                if button.on_hover_text(tr(help)).clicked() {
+                    self.is_live = !self.is_live;
+                }
+            }
             for (name, is_path) in [("Whole layers", false), ("Path", true)] {
                 let button = ui.add(theme::choice(&tr(name), self.is_path == is_path));
                 if button.clicked() && self.is_path != is_path {
@@ -479,9 +542,13 @@ impl ResultPage {
                 if !is_upright {
                     ui.separator();
                 }
+                if self.is_live {
+                    ui.disable();
+                }
                 self.play(ui, sliced);
             }
         });
+        let is_free = !self.is_live;
         let mut layer = if self.is_path {
             self.walk.layer
         } else {
@@ -491,7 +558,7 @@ impl ResultPage {
         ui.horizontal(|ui| {
             let text = format!("of {count}");
             slider(ui, "Layer", rest, |ui| {
-                ui.add(Slider::new(&mut layer, 1..=count).integer())
+                ui.add_enabled(is_free, Slider::new(&mut layer, 1..=count).integer())
             });
             ui.label(RichText::new(tr(&text)).color(theme::MUTED));
             if !is_upright {
@@ -519,7 +586,7 @@ impl ResultPage {
         ui.horizontal(|ui| {
             slider(ui, name, rest, |ui| {
                 let slider = Slider::new(&mut place, 0.0..=size);
-                ui.add(slider.fixed_decimals(digits).step_by(0.0))
+                ui.add_enabled(is_free, slider.fixed_decimals(digits).step_by(0.0))
             });
             ui.label(RichText::new(tr(&text)).color(theme::MUTED));
         });
@@ -533,7 +600,10 @@ impl ResultPage {
     fn change_mode(&mut self, preview: &Preview) {
         self.is_path = !self.is_path;
         self.walk.is_playing = false;
-        if self.is_path {
+        if self.is_live {
+            // The printer decides the place.
+            self.options.layers[1] = self.walk.layer;
+        } else if self.is_path {
             let layer = self.options.layers[1];
             let is_last = layer + 1 >= preview.layers.len();
             self.walk
@@ -546,9 +616,9 @@ impl ResultPage {
     /// The buttons that advance along the path.
     fn play(&mut self, ui: &mut Ui, sliced: &Sliced) {
         let preview = &sliced.preview;
-        let walk = &mut self.walk;
         // A widget with the focus uses these keys itself.
-        let is_free = ui.memory(|memory| memory.focused().is_none());
+        let is_free = !self.is_live && ui.memory(|memory| memory.focused().is_none());
+        let walk = &mut self.walk;
         let presses = |key| {
             let none = egui::Modifiers::NONE;
             let count = |input: &mut egui::InputState| input.count_and_consume_key(none, key);
@@ -820,7 +890,7 @@ fn slider(ui: &mut Ui, name: &str, rest: f32, add: impl FnOnce(&mut Ui) -> egui:
 }
 
 /// What the machine does at a place of the path.
-fn movement(ui: &mut Ui, walk: &Walk, preview: &Preview) {
+fn movement(ui: &mut Ui, walk: &Walk, preview: &Preview, is_cold: bool) {
     let moment = walk.moment(preview);
     let Some(numbers) = preview
         .pieces
@@ -829,7 +899,11 @@ fn movement(ui: &mut Ui, walk: &Walk, preview: &Preview) {
     else {
         return;
     };
-    let [now, before] = walk.tools(preview);
+    let [now, before] = walk.tools(preview).map(|tools| Tools {
+        nozzle_c: if is_cold { 0.0 } else { tools.nozzle_c },
+        bed_c: if is_cold { 0.0 } else { tools.bed_c },
+        ..tools
+    });
     let kind = numbers[9] as usize;
     let (color, text) = if moment.is_waiting {
         (theme::MUTED, "Waiting for the filament".to_owned())
@@ -1037,6 +1111,7 @@ fn name(role: Role) -> &'static str {
         Role::Bridge => "Bridges",
         Role::Support => "Supports",
         Role::Brim => "Brim",
+        Role::PrimeLine => "Prime line",
     }
 }
 

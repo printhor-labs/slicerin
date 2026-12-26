@@ -83,6 +83,8 @@ pub struct BeadOptions {
     /// What is done, if the user follows the path. The last layer ends there, and shows its
     /// movements without material.
     pub moment: Option<Moment>,
+    /// Where the nozzle is, if it is visible but not all that it has not printed yet is hidden.
+    pub nozzle: Option<Moment>,
 }
 
 /// The same as in `scene.wgsl`.
@@ -91,7 +93,7 @@ pub struct BeadOptions {
 struct Uniforms {
     projection: [[f32; 4]; 4],
     light: [f32; 4],
-    kinds: [[f32; 4]; 9],
+    kinds: [[f32; 4]; 10],
     speeds: [[f32; 4]; 3],
     options: [f32; 4],
     top: [u32; 4],
@@ -766,6 +768,7 @@ mod tests {
                 travels: false,
                 shows_model,
                 moment: None,
+                nozzle: None,
             };
             let content = Content::Beads {
                 preview: Arc::clone(&preview),

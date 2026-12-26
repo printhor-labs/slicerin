@@ -94,6 +94,23 @@ pub enum InfillPattern {
     Gyroid,
 }
 
+/// Where thick lines are printed before everything else, to clean and fill the nozzle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrimeLine {
+    /// Without them.
+    #[default]
+    Off,
+    /// Along the front of the bed.
+    Front,
+    /// Along the back of the bed.
+    Back,
+    /// Along the left side of the bed.
+    Left,
+    /// Along the right side of the bed.
+    Right,
+}
+
 /// A filament.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -159,6 +176,19 @@ pub struct ProcessSettings {
     pub skirt_loops: u32,
     /// Distance between the part and the skirt, in mm.
     pub skirt_distance_mm: f64,
+    /// The side of the bed for the prime line: thick lines that clean and fill the nozzle before
+    /// the print starts. They are left out if something else is there.
+    pub prime_line: PrimeLine,
+    /// Length of the prime line, in mm. It gets shorter if the bed is smaller.
+    pub prime_line_length_mm: f64,
+    /// Width of the prime line, in mm. A thick one pushes more filament through the nozzle.
+    pub prime_line_width_mm: f64,
+    /// How many times the prime line goes from one end to the other.
+    pub prime_line_passes: u32,
+    /// Distance between the prime line and the edges of the bed, in mm.
+    pub prime_line_margin_mm: f64,
+    /// Speed of the prime line, in mm/s.
+    pub prime_line_speed_mm_s: f64,
     /// Width of the brim in mm: lines that touch the part in the first layer, so that it
     /// sticks better to the bed. Zero leaves it out.
     pub brim_width_mm: f64,
@@ -251,6 +281,12 @@ impl Default for ProcessSettings {
             min_retraction_travel_mm: 1.5,
             skirt_loops: 2,
             skirt_distance_mm: 5.0,
+            prime_line: PrimeLine::Off,
+            prime_line_length_mm: 100.0,
+            prime_line_width_mm: 0.8,
+            prime_line_passes: 2,
+            prime_line_margin_mm: 5.0,
+            prime_line_speed_mm_s: 15.0,
             brim_width_mm: 0.0,
             seam: Seam::Hidden,
             min_bead_width_mm: 0.3,
@@ -477,6 +513,36 @@ impl FdmSettings {
             (
                 "material.min_print_speed_mm_s",
                 material.min_print_speed_mm_s,
+                0.1,
+                LARGE,
+            ),
+            (
+                "process.prime_line_length_mm",
+                process.prime_line_length_mm,
+                1.0,
+                LARGE,
+            ),
+            (
+                "process.prime_line_width_mm",
+                process.prime_line_width_mm,
+                0.5 * nozzle.min(LARGE),
+                4.0 * nozzle,
+            ),
+            (
+                "process.prime_line_passes",
+                count(process.prime_line_passes),
+                1.0,
+                20.0,
+            ),
+            (
+                "process.prime_line_margin_mm",
+                process.prime_line_margin_mm,
+                0.0,
+                1000.0,
+            ),
+            (
+                "process.prime_line_speed_mm_s",
+                process.prime_line_speed_mm_s,
                 0.1,
                 LARGE,
             ),

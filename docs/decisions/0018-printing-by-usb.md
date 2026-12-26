@@ -1,0 +1,52 @@
+# 0018: Printing by USB
+
+Status: accepted and implemented. Tested with a simulated printer, also in Chrome; not yet with a real one.
+Date: 2026-12-26.
+
+## Decision
+
+1. **The page sends the G-code to the printer through the Web Serial API.** Only Chrome, Edge and similar browsers on computers have it.
+   Elsewhere, and in the native window, the card says so and the G-code can be downloaded.
+2. **The protocol is in `gcode` (`Stream`), without input or output.** Bytes go in and out, so all of it is tested without a printer. The host
+   only carries them (`web/serial.js`, `Host::print`).
+3. **One line at a time**, with a number and a checksum. The next one waits for `ok`. A damaged line is sent again, at most ten times.
+4. **The host answers the printer without the interface.** A hidden page draws no frames, and a printer that waits leaves a hot nozzle on the
+   part.
+5. **Two modes, both off at first and never kept for the next visit:**
+   - *Dry run* (`rehearse`): the same path and speeds without filament and heat. Heaters that were on are turned off. Only known commands
+     pass; any other one is an error, and nothing is sent.
+   - *Step by step*: each command is shown and explained before it is sent. `M400` follows it, because `ok` only says that a movement was
+     accepted, not that it ended. The mode can change during a print.
+6. **Whatever is wrong ends the print and turns off the heaters**: a command that the printer refuses, a line that is missing, a printer that
+   started again. The commands that stop do not wait for each other, so a lost answer cannot leave a heater on.
+7. **Pause, cancel and the emergency stop (`M112`) are visible on every page** while the printer is at work.
+8. **The connection outlives a print.** The user connects once, homes the axes, prints as often as wanted, and disconnects. Homing and
+   disconnecting need a printer without work: `G28` would drive the nozzle into the part, and nobody could turn off the heaters of a
+   printer that was left alone. After a cancelled print that gets no answer, disconnecting is possible.
+9. **A pause** ends what the printer has accepted (`M400`), pulls the filament back by 1 mm and raises the nozzle by 5 mm, but never above the
+   highest place of the program, which the machine is known to reach. It does not move sideways, where it could hit another part. The
+   heaters stay on, because a part that cools down comes off the bed. Resuming undoes this and restores the speed.
+10. **The scene can follow the printer.** `write_with_lines` tells which lines of the G-code belong to each step, and `Preview::time_after`
+    turns the last line that was sent into a time of the program. A printer accepts movements before it makes them, so the place is an
+    estimate: it advances in real time, never beyond the last accepted command and never more than 32 commands behind it. With steps
+    and in a pause the machine stands still, and the place is exact.
+
+`gcode::write` still needs a `Verified` program. A dry run only takes things away from its text.
+
+## Alternatives
+
+| Alternative | Why not |
+|---|---|
+| OctoPrint, Moonraker or PrusaLink | They need a server, its key and its permission for the page (CORS), and a page with `https` cannot call one with `http`. It is the way for Klipper, and can come later |
+| Several lines on their way | Faster for very short segments, but more is lost or repeated after an error. To be measured with a real printer |
+| `M114` to ask for the position | In Marlin it usually tells the end of the planned movements, not where the nozzle is, and each question takes time from the print |
+| `M0`, `M25` or `M600` to pause | They depend on the firmware, a memory card or a screen |
+| `M37`, the dry run of Printhor | Other firmware does not have it, and here the page can prove what it sends |
+| A crate for the native window | The web is the product, and `serialport` binds libraries of the system |
+| A tool for AI clients | A machine that heats up is started by a person next to it |
+
+## Consequences
+
+- The page must stay open and the computer awake. If the connection is lost, nobody can turn off the heaters but the printer itself.
+- After cancelling, the nozzle stays where it is. Raising it could be wrong before homing or at the top of the machine.
+- A pause leaves a hot nozzle above the part. The page says that the heaters stay on, but does not limit the time.
