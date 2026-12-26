@@ -225,6 +225,7 @@ const PRINTER = `Object.defineProperty(navigator, "serial", { value: {
       if (line === "M112") {
         printer.held = [];
         printer.isHeld = false;
+        printer.holdAt = -1;
         printer.isHalted = true;
         return say("Error:Printer halted. kill() called!\\nok");
       }

@@ -92,7 +92,9 @@ fn light(place: Point2) -> f64 {
     let from = Point3::new(place.x, place.y, 0.01);
     let mut along = 0.0;
     let mut nearest = f64::INFINITY;
-    while along < 120.0 {
+    // Most ways to the light do not come close to the object.
+    let is_near = way.cross(Point3::new(0.0, 0.0, 20.0) - from).norm() < 36.0;
+    while is_near && along < 120.0 {
         let step = distance(from + way * along);
         nearest = nearest.min(step);
         if step < 1e-3 {

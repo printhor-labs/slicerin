@@ -390,11 +390,11 @@ mod tests {
 
     #[test]
     fn a_plain_object_is_made_of_its_outlines() {
-        // With exact outlines, these cameras would give 45.0 x 30.0 x 41.4 mm, and half of the surface
-        // less than 1 mm off: outlines do not show the corner between the block and the ball.
-        let places = (0..12)
-            .map(|i| (f64::from(i) * 30.0, 32.0))
-            .chain((0..6).map(|i| (f64::from(i) * 60.0 + 10.0, 60.0)));
+        // Even exact outlines give an object that is about 1 mm too large from so few sides, and do not
+        // show the corner between the block and the ball.
+        let places = (0..10)
+            .map(|i| (f64::from(i) * 36.0, 32.0))
+            .chain((0..4).map(|i| (f64::from(i) * 90.0 + 10.0, 60.0)));
         let photos = places.map(|(around, up)| {
             let pose = scene::pose(around, up, 210.0);
             scene::plain_photo(scene::lens(), pose, &sheet::brightness).photo

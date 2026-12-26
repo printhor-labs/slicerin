@@ -70,7 +70,7 @@ with long shadows. Matching alone found 444 points, which became a splinter of 8
 part of 27.2 x 69.8 x 51.8 mm with legs, ears and tail, in 31 s natively with one thread. Its real size is not known. Its back has a ridge like a
 roof, because no photo was taken from higher up. The photos belong to the project owner and are not in the repository.
 
-**Calculated photos of a plain, shiny object** (test `a_plain_object_is_made_of_its_outlines`), with a cast shadow and uneven light: 18 photos of
+**Calculated photos of a plain, shiny object** (as in the test `a_plain_object_is_made_of_its_outlines`, which has 14 photos), with a cast shadow and uneven light: 18 photos of
 640 x 480 pixels give 46.5 x 30.9 x 41.1 mm instead of 44 x 30 x 40 mm. Exact outlines from the same cameras would give 45.0 x 30.0 x 41.4 mm.
 
 **Calculated photos** of a block of 44 x 30 x 20 mm with a ball on it, on our sheet, with a bent lens, noise and changing focus:
