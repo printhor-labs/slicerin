@@ -42,6 +42,9 @@ pub struct PhotoReport {
     /// Typical distance of a measured point from the real surface, in mm. It follows from how far
     /// the pairs that see it disagree.
     pub error: f64,
+    /// The part of the points that were not measured, but follow from the outlines of the object, from
+    /// 0 to 1.
+    pub outlines: f64,
 }
 
 /// What a photo was good for.
@@ -70,11 +73,11 @@ pub enum PhotoError {
         /// How many there are.
         photos: usize,
     },
-    /// Nothing stands on the sheet, or it has no texture.
+    /// Nothing stands on the sheet, or it looks like the sheet.
     #[error(
-        "no object was found on the sheet. Its surface needs a visible texture and must not shine: \
-         spots of a pen, tape or powder help. It must stand on the sheet, and neighbouring photos \
-         should be 10° to 20° apart"
+        "no object was found on the sheet. It must stand in the middle of the sheet, with marks all \
+         around it in each photo, and look different from the white and black of the sheet: spots of \
+         a pen, tape or powder help. Neighbouring photos should be 10° to 20° apart"
     )]
     NoObject,
     /// The points do not make a surface.
@@ -108,19 +111,38 @@ pub fn reconstruct_photos(
             photos: uses.len(),
         });
     }
-    let object = match options.within {
-        Some(within) => within,
-        None => {
-            found(&views, &mut |part| report(0.15 + 0.15 * part))?.ok_or(PhotoError::NoObject)?
+    let rough = hull::rough(&views).map(|(points, step)| {
+        let is_wanted = |point: &Point3| options.within.is_none_or(|box_| box_.contains(*point));
+        let points: Vec<Point3> = points.into_iter().filter(is_wanted).collect();
+        (points, step)
+    });
+    let hull = match rough {
+        Some((rough, step)) => {
+            hull::hull(&views, &rough, step, &mut |part| report(0.15 + 0.25 * part))?
         }
+        None => None,
+    };
+    let outlined = hull.as_ref().and_then(|hull| hull.cloud.bounds());
+    let object = match options.within.or(outlined) {
+        Some(object) => object,
+        None => found(&views, &mut |part| report(0.3 + 0.1 * part))?.ok_or(PhotoError::NoObject)?,
     };
     /// Pixels along the longer side of the object.
     const PIXELS: usize = 600;
     let Measured {
-        cloud,
+        mut cloud,
         error,
+        spacing,
         pairs,
-    } = measure(&views, object, PIXELS, &mut |part| report(0.3 + 0.4 * part))?;
+    } = measure(&views, object, PIXELS, &mut |part| report(0.4 + 0.3 * part))?;
+    let mut outlines = 0.0;
+    let mut finest = 0.0;
+    if let Some(hull) = &hull {
+        (cloud, outlines) = hull.complete(&cloud, spacing);
+        // Between the places where the outlines were calculated, nothing is known.
+        finest = 1.5 * hull.step * outlines;
+    }
+    drop(hull);
     let cloud = mirrored(&views, &cloud, table(error));
     drop(views);
     if cloud.points.is_empty() {
@@ -131,7 +153,9 @@ pub fn reconstruct_photos(
         .map_or(0.0, |bounds| bounds.size().max_norm());
     let options = Options {
         // The points are close together, and their error is what limits the details.
-        detail: options.detail.or(Some((3.5 * error).max(size / 200.0))),
+        detail: options
+            .detail
+            .or(Some((3.5 * error).max(size / 200.0).max(finest))),
         // No camera sees the inside.
         without_cavities: true,
         ..Options::default()
@@ -162,6 +186,7 @@ pub fn reconstruct_photos(
             photos: uses,
             pairs,
             error,
+            outlines,
         },
     ))
 }
@@ -296,7 +321,6 @@ mod tests {
 
     use super::*;
     use crate::photos::scene;
-    #[cfg(not(target_arch = "wasm32"))]
     use crate::photos::sheet;
 
     /// The photos of `fixtures`, which `write_photos` made, smaller.
@@ -362,6 +386,42 @@ mod tests {
         errors.sort_by(f64::total_cmp);
         assert!(errors[errors.len() / 2] < 0.15);
         assert!(errors[errors.len() * 9 / 10] < 0.5);
+    }
+
+    #[test]
+    fn a_plain_object_is_made_of_its_outlines() {
+        // With exact outlines, these cameras would give 45.0 x 30.0 x 41.4 mm, and half of the surface
+        // less than 1 mm off: outlines do not show the corner between the block and the ball.
+        let places = (0..12)
+            .map(|i| (f64::from(i) * 30.0, 32.0))
+            .chain((0..6).map(|i| (f64::from(i) * 60.0 + 10.0, 60.0)));
+        let photos = places.map(|(around, up)| {
+            let pose = scene::pose(around, up, 210.0);
+            scene::plain_photo(scene::lens(), pose, &sheet::brightness).photo
+        });
+        let (made, report) = reconstruct_photos(
+            photos.collect(),
+            &PhotoOptions::default(),
+            &Tolerance::default(),
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        assert!(report.outlines > 0.5, "{}", report.outlines);
+        assert!(made.solid.is_closed() && made.solid.shells() == 1);
+        let size = made.solid.bounds().size();
+        let mut errors: Vec<f64> = made
+            .solid
+            .mesh()
+            .vertices()
+            .iter()
+            .map(|p| scene::distance(*p).abs())
+            .collect();
+        errors.sort_by(f64::total_cmp);
+        let [half, most] = [errors[errors.len() / 2], errors[errors.len() * 9 / 10]];
+        assert!(
+            (size - scene::bounds().size()).max_norm() < 2.6 && half < 0.6 && most < 3.5,
+            "{size:?} {half} {most}"
+        );
     }
 
     /// Writes photos as a phone would take them, to try all hosts. `PHOTOS` is the folder.
@@ -508,12 +568,19 @@ mod tests {
             rough.len(),
             Bounds3::from_points(rough.iter().copied())
         );
-        let cloud = hull::hull(&views, &rough, step, &mut |_| Ok(())).unwrap();
+        let hull = hull::hull(&views, &rough, step, &mut |_| Ok(())).unwrap();
+        let hull = hull.unwrap();
         println!(
-            "hull {:.1} s, {} points in {:?}",
+            "hull {:.1} s, {:?}",
             start.elapsed().as_secs_f64(),
-            cloud.points.len(),
-            cloud.bounds()
+            hull.cloud.bounds()
+        );
+        let measured = measure(&views, hull.cloud.bounds().unwrap(), 600, &mut |_| Ok(())).unwrap();
+        let (_, outlines) = hull.complete(&measured.cloud, measured.spacing);
+        println!(
+            "measured {:.1} s, error {:.3}, outlines {outlines:.2}",
+            start.elapsed().as_secs_f64(),
+            measured.error
         );
     }
 

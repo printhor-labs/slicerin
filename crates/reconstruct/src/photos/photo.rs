@@ -141,7 +141,8 @@ impl Photo {
     }
 }
 
-fn halved_colour(colour: &[[u8; 2]], size: [usize; 2], next: [usize; 2]) -> Vec<[u8; 2]> {
+/// Colours of a picture with half the width and height, or one more.
+pub fn halved_colour(colour: &[[u8; 2]], size: [usize; 2], next: [usize; 2]) -> Vec<[u8; 2]> {
     let at = |x: usize, y: usize| colour[y.min(size[1] - 1) * size[0] + x.min(size[0] - 1)];
     let places = (0..next[1]).flat_map(|y| (0..next[0]).map(move |x| (2 * x, 2 * y)));
     let means = places.map(|(x, y)| {

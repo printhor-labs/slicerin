@@ -459,9 +459,8 @@ impl Stream {
         if self.awaited == 0 || matches!(self.state, StreamState::Stopping(_)) {
             return;
         }
-        if matches!(self.state, StreamState::Greeting | StreamState::Clearing) {
-            self.is_repeated = true;
-        } else if number == self.number {
+        let is_greeting = matches!(self.state, StreamState::Greeting | StreamState::Clearing);
+        if is_greeting || number == self.number {
             self.is_repeated = true;
         } else if number != self.number + 1 {
             let text =

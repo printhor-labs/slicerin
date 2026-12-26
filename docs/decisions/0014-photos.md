@@ -1,7 +1,7 @@
 # 0014: objects from photos
 
-Status: accepted and implemented. Photos taken with a phone are the goal, because the project owner has no stereo camera. **Not yet
-tried with a real phone and this sheet**; see "What is missing".
+Status: accepted and implemented. Photos taken with a phone are the goal, because the project owner has no stereo camera. Tried with
+one set of real photos and this sheet; **their exactness has not been measured**, see "What is missing".
 
 ## Decision
 
@@ -31,6 +31,16 @@ tried with a real phone and this sheet**; see "What is missing".
    compared. The page shows the verdict with a button to discard the photo, and a circle with the sides that are missing. Photos that the
    page took itself and that cannot be used go away without asking. What is found in a photo takes a few kB, so a new one is compared
    with all others without reading them again. A second worker does this, so it never waits for a part.
+10. **Outlines complete what matching cannot see.** A plain or shiny surface has nothing that two photos could recognise, and its
+    reflections move with the camera. Its edge in front of the sheet is visible all the same:
+    - Places that hide the sheet in nearly all photos give the rough position of the object (`hull::rough`, after Kutulakos and Seitz 2000).
+    - Each photo is divided into object and background by a minimal cut (`outline.rs`, `cut.rs`), after GrabCut (Rother et al. 2004) with
+      the algorithm of Boykov and Kolmogorov (2004). The colours of the paper and the ink are learned from the same photo, also those in
+      the shadow, so uneven light and cast shadows do not matter. The edges of the printed marks are known and do not attract the cut.
+    - The space inside all outlines is the visual hull (Laurentini 1994). It takes the place of measured points where they are too few or
+      not smooth. Measured points stay where they are dense, because only they show hollows.
+
+    The summary says how much comes from outlines (`outlines`), and the hosts show it.
 
 ## Alternatives
 
@@ -40,6 +50,8 @@ tried with a real phone and this sheet**; see "What is missing".
 | Other photos for each pixel, as in COLMAP: J. L. Schönberger et al. (2016), *Pixelwise View Selection for Unstructured Multi-View Stereo*, [doi:10.1007/978-3-319-46487-9_31](https://doi.org/10.1007/978-3-319-46487-9_31) | It finds more in photos without a plan, but needs far more time without a graphics card |
 | Neural networks for pairs, such as *FoundationStereo* (2025), [doi:10.48550/arXiv.2501.09898](https://doi.org/10.48550/arXiv.2501.09898) | They lead the benchmarks, but need large trained models and a graphics card. We found no measurements of them in a browser |
 | Neural networks for all photos at once (DUSt3R, VGGT) | They do well with fewer than ten photos, but their cameras get worse with more of them, so they do not replace classic methods. This was measured with photos from the air: *An Evaluation of DUSt3R/MASt3R/VGGT 3D Reconstruction on Photogrammetric Aerial Blocks* (2025), [doi:10.48550/arXiv.2507.14798](https://doi.org/10.48550/arXiv.2507.14798) |
+| A neural network that separates the object from the background | It needs a large trained model. The background is our own sheet, so its colours and marks are known |
+| Only outlines, for all objects | They never show hollows |
 | Moving a small patch until it fits best (Furukawa and Ponce) | We tried it: twice the time for little gain |
 
 We found no comparison of all of these on small objects. Matching is a separate step, so another method can replace it.
@@ -52,6 +64,14 @@ The test `middlebury` of `crates/reconstruct/src/photos/matching.rs` measures it
 **Public photos of objects** with known cameras ([Middlebury multi-view](https://vision.middlebury.edu/mview/data/), `templeRing` and
 `dinoRing`, 47 and 48 photos of 640 x 480 pixels): both give closed, recognisable objects. Their exact shape is not public, so there
 is no error to report.
+
+**Real photos** of a phone: 17 of 1920 x 2560 pixels, one ring at about 35° to 40°, of a plain, shiny orange toy cow in the light of a window,
+with long shadows. Matching alone found 444 points, which became a splinter of 8.6 x 6.3 x 22.4 mm. With outlines the result is one closed
+part of 27.2 x 69.8 x 51.8 mm with legs, ears and tail, in 31 s natively with one thread. Its real size is not known. Its back has a ridge like a
+roof, because no photo was taken from higher up. The photos belong to the project owner and are not in the repository.
+
+**Calculated photos of a plain, shiny object** (test `a_plain_object_is_made_of_its_outlines`), with a cast shadow and uneven light: 18 photos of
+640 x 480 pixels give 46.5 x 30.9 x 41.1 mm instead of 44 x 30 x 40 mm. Exact outlines from the same cameras would give 45.0 x 30.0 x 41.4 mm.
 
 **Calculated photos** of a block of 44 x 30 x 20 mm with a ball on it, on our sheet, with a bent lens, noise and changing focus:
 
@@ -68,7 +88,9 @@ worker; it took 32 s and 430 MiB.
 
 ## Limits
 
-- Plain, shiny and transparent surfaces give no points. The advice is to add spots or powder.
+- Plain and shiny surfaces get their shape from outlines only: hollows do not appear, and a top that no photo shows from above gets a
+  ridge. The advice is to take a second ring from about 60°, or to add spots or powder.
+- An object that is white or black like the sheet, or transparent, can still fail.
 - The underside is always flat, and deep holes are guessed.
 - Sharp edges become round by about the size of a detail.
 - A sheet that was printed in another size gives an object of another size. The line of 100 mm on it is there to check that.

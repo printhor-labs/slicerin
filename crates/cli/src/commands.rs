@@ -107,6 +107,13 @@ pub fn describe(
                 "photos     {} used in {} pairs, marks {:.2} pixels off, points about {:.3} mm off",
                 photos.used, photos.pairs, photos.marks_error_px, photos.error_mm
             )?;
+            if photos.outlines >= 0.01 {
+                let share = 100.0 * photos.outlines;
+                writeln!(
+                    output,
+                    "outlines   {share:.0} % of the points come only from them"
+                )?;
+            }
             for photo in &photos.left_out {
                 writeln!(output, "left out   {}: {}", photo.file, photo.reason)?;
             }

@@ -249,11 +249,12 @@ the app, can change them. Areas that the scanner did not see are closed with a s
 ## Photos
 
 Photos of an object from all sides become a part too, for example from a phone. A printed sheet with marks under the object tells
-the program its size and where each photo was taken. **This has only been tried with calculated photos so far**, not with those of a real phone.
+the program its size and where each photo was taken. **It has been tried with only one set of photos of a real phone**, and how exact that part is was not measured.
 
 1. Get the sheet, with "Copy an object from photos" in the app or with `slicerin photo-sheet`. Print it on white, matt A4 paper in actual
    size (100 %), and check that its line is 100 mm long.
-2. Lay it flat, put the object in the middle, and do not move them any more. A plain surface needs spots: a pen, tape or chalk. Shiny and transparent
+2. Lay it flat, put the object in the middle, and do not move them any more. A plain or shiny object gets its shape from its
+   outlines, which do not show hollows, and it must not be white or black like the sheet. Spots of a pen, tape or chalk help, and transparent
    objects need a matt powder.
 3. In the app, use the camera and go slowly around the object. The page says what to do, takes each photo when it is a good one, and shows
    which sides are missing. The camera needs a page with HTTPS, such as the published one, or `localhost`.

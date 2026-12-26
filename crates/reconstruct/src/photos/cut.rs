@@ -262,9 +262,9 @@ mod tests {
             let link = |a: usize, b: usize, _| costs[a.min(b) * COUNT + a.max(b)];
             let cost = |inside: &dyn Fn(usize) -> bool| {
                 let mut sum = 0;
-                for index in 0..COUNT {
-                    let is_granted = inside(index) == (wish[index] > 0);
-                    sum += if is_granted { 0 } else { wish[index].abs() };
+                for (index, wish) in wish.iter().enumerate() {
+                    let is_granted = inside(index) == (*wish > 0);
+                    sum += if is_granted { 0 } else { wish.abs() };
                     let (x, y) = (index % SIZE[0], index / SIZE[0]);
                     for [dx, dy] in &STEPS[4..] {
                         let (nx, ny) = (x.wrapping_add_signed(*dx), y.wrapping_add_signed(*dy));

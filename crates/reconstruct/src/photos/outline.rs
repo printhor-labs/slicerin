@@ -5,6 +5,7 @@ use slicerin_kernel::{Bounds2, Bounds3, Point2, Point3, Vec2};
 use super::camera::{Lens, Pose};
 use super::cut::{Cut, STEPS};
 use super::pair::View;
+use super::photo::halved_colour;
 use super::picture::Picture;
 use super::sheet::{HALF, is_black};
 
@@ -22,7 +23,7 @@ enum Ground {
     Other,
 }
 
-/// The part of a photo around the object, with half of its pixels in each direction.
+/// The part of a photo around the object, with half of its pixels in each direction or less.
 pub struct Scene {
     lens: Lens,
     pose: Pose,
@@ -90,10 +91,17 @@ impl Colours {
 }
 
 impl Scene {
-    /// The part of a photo that shows a box. `None` if it does not show it.
-    pub fn new(view: &View, object: Bounds3) -> Option<Self> {
-        let lens = view.lens.scaled(0.5);
-        let (picture, colour) = view.photo.small();
+    /// The part of a photo that shows a box, with a half of its pixels in each direction, or with a
+    /// quarter. `None` if it does not show it.
+    pub fn new(view: &View, object: Bounds3, is_small: bool) -> Option<Self> {
+        let mut lens = view.lens.scaled(0.5);
+        let (mut picture, mut colour) = view.photo.small();
+        if is_small {
+            lens = lens.scaled(0.5);
+            let size = [picture.width(), picture.height()];
+            picture = picture.halved();
+            colour = halved_colour(&colour, size, [picture.width(), picture.height()]);
+        }
         let whole = [picture.width(), picture.height()];
         let (low, high) = (object.min(), object.max());
         let corners = (0..8).filter_map(|corner| {
@@ -260,7 +268,44 @@ impl Scene {
             let wish = wish.collect();
             is_object = self.divided(wish);
         }
+        self.fill(&mut is_object);
         is_object
+    }
+
+    /// Fills small holes, and larger ones that do not show both the paper and the ink of the sheet, such as
+    /// a dark eye that looks like a mark.
+    fn fill(&self, is_object: &mut [bool]) {
+        /// The largest holes of both kinds, as parts of the object.
+        const LARGEST: [f64; 2] = [0.002, 0.03];
+        /// The part of a hole that must have each colour.
+        const SHOWN: usize = 10;
+        let count = is_object.iter().filter(|is_object| **is_object).count();
+        let largest = LARGEST.map(|part| (part * count as f64) as usize);
+        let mut is_done = is_object.to_vec();
+        for start in 0..is_done.len() {
+            if std::mem::replace(&mut is_done[start], true) {
+                continue;
+            }
+            let mut hole = vec![start];
+            let mut next = 0;
+            while let Some(index) = hole.get(next).copied() {
+                next += 1;
+                for (_, other) in self.near(index) {
+                    if !std::mem::replace(&mut is_done[other], true) {
+                        hole.push(other);
+                    }
+                }
+            }
+            let is_sheet = [Ground::White, Ground::Black].iter().all(|kind| {
+                let shown = hole.iter().filter(|index| self.ground[**index] == *kind);
+                SHOWN * shown.count() >= hole.len()
+            });
+            if hole.len() <= largest[usize::from(!is_sheet)] {
+                for index in hole {
+                    is_object[index] = true;
+                }
+            }
+        }
     }
 
     fn brightness(&self, index: usize) -> f32 {

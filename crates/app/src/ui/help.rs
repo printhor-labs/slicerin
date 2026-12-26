@@ -30,8 +30,9 @@ const HELP: [(&str, &str); 12] = [
          4. Or add sharp JPEG photos that you took before: 20 to 40, with 10° to 20° between \
          neighbours and without zoom. Each one is checked at once.\n\
          5. Make the part. This takes from some seconds to minutes.\n\
-         Even light without flash is best. The surface needs a texture: on a plain one, make spots \
-         with a pen, tape or chalk. Shiny and transparent objects need a matt powder.",
+         Even light without flash is best. A plain or shiny object gets its shape from its outlines, \
+         which do not show hollows, and it must not be white or black like the sheet. Spots of a pen, \
+         tape or chalk help, and transparent objects need a matt powder.",
     ),
     (
         "Make a part",

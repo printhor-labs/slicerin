@@ -7,7 +7,9 @@
 //! 4. [`matching`]: the place of each pixel in the other photo gives its distance.
 //! 5. [`views`]: the points of all pairs are compared, and those that others confirm are kept.
 //! 6. [`clear`]: where a photo shows the sheet, nothing can be in front of it.
-//! 7. [`object`]: they become a solid that stands on the sheet.
+//! 7. [`outline`] finds the edge of the object in each photo with a [`cut`], and [`hull`] the space
+//!    inside all of them. Where a plain or shiny surface gives too few points, it takes their place.
+//! 8. [`object`]: they become a solid that stands on the sheet.
 //!
 //! [`sight`] tells whether a single photo is good, while they are taken.
 

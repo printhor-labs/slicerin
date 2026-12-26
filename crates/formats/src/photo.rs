@@ -175,7 +175,7 @@ fn colour(rgb: &[u8], width: usize) -> Vec<[u8; 2]> {
         for x in (0..row).step_by(6) {
             let (mut sums, mut count) = ([0_i32; 3], 0);
             for row in rows.chunks(row) {
-                for pixel in row[x..row.len().min(x + 6)].chunks_exact(3) {
+                for pixel in row[x..row.len().min(x + 6)].as_chunks::<3>().0 {
                     for (sum, value) in sums.iter_mut().zip(pixel) {
                         *sum += i32::from(*value);
                     }

@@ -382,7 +382,7 @@ fn each_line_of_the_gcode_has_its_place_in_the_preview() {
         };
         let moment = preview.moment_at(preview.time_after(number));
         let nozzle = preview.position(moment).unwrap();
-        let distance = (nozzle.x - x).hypot(nozzle.y - y).hypot(nozzle.z - z);
+        let distance = nozzle.distance(slicerin_kernel::Point3::new(x, y, z));
         // Between the lines of the same movement, the place is only estimated.
         let is_end = preview.movements.iter().any(|one| one.lines[1] == number);
         let limit = if is_end { 0.01 } else { 0.1 };

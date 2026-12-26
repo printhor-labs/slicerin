@@ -350,6 +350,15 @@ fn describe(ui: &mut Ui, part: &Part) {
                 "Points are off by about",
                 format!("{:.2} mm", photos.error_mm),
             );
+            if photos.outlines >= 0.1 {
+                let share = 100.0 * photos.outlines;
+                let text = format!(
+                    "{share:.0} % of the points come only from the outlines of the object, because its \
+                     surface is plain or shiny. Hollows do not appear there. Photos from higher up make \
+                     its top more exact."
+                );
+                warning(ui, &text);
+            }
             if !photos.left_out.is_empty() {
                 let names = photos
                     .left_out

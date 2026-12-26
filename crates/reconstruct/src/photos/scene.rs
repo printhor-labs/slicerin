@@ -70,8 +70,48 @@ fn hit(from: Point3, way: Vec3, end: f64) -> Option<Point3> {
     None
 }
 
-/// What a camera sees along a direction: the first hit of the object, or `floor` at height zero.
-fn look(from: Point3, way: Vec3, floor: &dyn Fn(Point2) -> f64) -> f64 {
+/// Where the light of the plain object comes from. It is low, so the shadow is long.
+const LIGHT: Vec3 = Vec3::new(0.7, 0.5, 0.6);
+
+/// A smooth, shiny surface without any texture, seen along a direction.
+fn plain(point: Point3, way: Vec3) -> f64 {
+    let far = 1e-3;
+    let slope = |step: Vec3| distance(point + step * far) - distance(point - step * far);
+    let normal = Vec3::new(slope(Vec3::X), slope(Vec3::Y), slope(Vec3::Z));
+    let normal = normal.normalized().unwrap_or(Vec3::Z);
+    let light = LIGHT.normalized().unwrap();
+    let mirrored = way - normal * (2.0 * way.dot(normal));
+    let shine = libm::pow(mirrored.dot(light).max(0.0), 30.0);
+    55.0 + 75.0 * normal.dot(light).max(0.0) + 110.0 * shine
+}
+
+/// How much light a place of the sheet gets beside the plain object: less far from the window and in
+/// the shadow.
+fn light(place: Point2) -> f64 {
+    let way = LIGHT.normalized().unwrap();
+    let from = Point3::new(place.x, place.y, 0.01);
+    let mut along = 0.0;
+    let mut nearest = f64::INFINITY;
+    while along < 120.0 {
+        let step = distance(from + way * along);
+        nearest = nearest.min(step);
+        if step < 1e-3 {
+            break;
+        }
+        along += step;
+    }
+    let shadow = 0.45 + 0.55 * (nearest / 2.0).clamp(0.0, 1.0);
+    shadow * (0.75 + 0.002 * place.x).clamp(0.5, 1.0)
+}
+
+/// What a camera sees along a direction: the first hit of the object with its `cover`, or `floor` at
+/// height zero. Also whether it is the object.
+fn look(
+    from: Point3,
+    way: Vec3,
+    cover: &dyn Fn(Point3, Vec3) -> f64,
+    floor: &dyn Fn(Point2) -> f64,
+) -> (f64, bool) {
     let way = way.normalized().unwrap();
     let ground = if way.z < 0.0 {
         -from.z / way.z
@@ -83,13 +123,13 @@ fn look(from: Point3, way: Vec3, floor: &dyn Fn(Point2) -> f64) -> f64 {
     if way.cross(middle).norm() < 36.0
         && let Some(point) = hit(from, way, ground)
     {
-        return brightness(point);
+        return (cover(point, way), true);
     }
     if ground < 2000.0 {
         let point = from + way * ground;
-        floor(Point2::new(point.x, point.y))
+        (floor(Point2::new(point.x, point.y)), false)
     } else {
-        128.0
+        (128.0, false)
     }
 }
 
@@ -127,11 +167,36 @@ pub fn photo(lens: Lens, pose: Pose, floor: &dyn Fn(Point2) -> f64) -> View {
 }
 
 pub fn photo_of_size(
-    [width, height]: [usize; 2],
+    size: [usize; 2],
     lens: Lens,
     pose: Pose,
     floor: &dyn Fn(Point2) -> f64,
 ) -> View {
+    let (photo, _) = taken(size, lens, pose, &|point, _| brightness(point), floor);
+    View { photo, lens, pose }
+}
+
+/// The same object of shiny orange plastic, in the light of a window from one side.
+pub fn plain_photo(lens: Lens, pose: Pose, floor: &dyn Fn(Point2) -> f64) -> View {
+    let floor = |place: Point2| floor(place) * light(place);
+    let (photo, is_object) = taken([640, 480], lens, pose, &plain, &floor);
+    let colours = is_object.iter().map(|is_object| match is_object {
+        true => [80, 170],
+        false => [128, 128],
+    });
+    let photo = photo.with_colour(640, 480, colours.collect()).unwrap();
+    View { photo, lens, pose }
+}
+
+/// A photo, and which squares of four pixels show the object.
+fn taken(
+    [width, height]: [usize; 2],
+    lens: Lens,
+    pose: Pose,
+    cover: &dyn Fn(Point3, Vec3) -> f64,
+    floor: &dyn Fn(Point2) -> f64,
+) -> (Photo, Vec<bool>) {
+    let mut is_object = vec![false; width.div_ceil(2) * height.div_ceil(2)];
     let back = pose.rotation.inverse();
     let mut noise = 1_u32;
     let mut pixel = |x: usize, y: usize| {
@@ -146,7 +211,10 @@ pub fn photo_of_size(
                 let square = flat.norm_squared();
                 flat = bent / (1.0 + square * (lens.bend[0] + square * lens.bend[1]));
             }
-            sum += look(pose.position, back * Vec3::new(flat.x, flat.y, 1.0), floor) / 4.0;
+            let way = back * Vec3::new(flat.x, flat.y, 1.0);
+            let (seen, is_hit) = look(pose.position, way, cover, floor);
+            sum += seen / 4.0;
+            is_object[y / 2 * width.div_ceil(2) + x / 2] |= is_hit;
         }
         noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (sum + f64::from(noise >> 24) / 64.0 - 2.0)
@@ -156,5 +224,5 @@ pub fn photo_of_size(
     let pixels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
     let brightness = pixels.map(|(x, y)| pixel(x, y)).collect();
     let photo = Photo::new(width, height, brightness, 0).unwrap();
-    View { photo, lens, pose }
+    (photo, is_object)
 }

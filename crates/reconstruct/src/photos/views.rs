@@ -17,6 +17,8 @@ pub struct Measured {
     /// Typical distance of a point from the real surface, in mm. It follows from how far the pairs
     /// that see it disagree.
     pub error: f64,
+    /// Distance between neighbouring points where the surface was measured completely, in mm.
+    pub spacing: f64,
     /// Pairs of photos that were compared.
     pub pairs: usize,
 }
@@ -59,7 +61,8 @@ pub fn measure(
         ..Measured::default()
     };
     let pixels = maps.iter().map(|(pair, _)| pair.pixel(object.center()));
-    let mut cells = Cells::new(CELL * median(pixels.collect()));
+    measured.spacing = CELL * median(pixels.collect());
+    let mut cells = Cells::new(measured.spacing);
     for (number, (pair, map)) in maps.iter().enumerate() {
         report(0.8 + 0.2 * number as f64 / maps.len() as f64)?;
         for y in 0..map.height {

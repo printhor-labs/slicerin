@@ -398,8 +398,9 @@ Lay it flat and put the object in the middle. Do not move either of them afterwa
 Take 20 to 40 sharp JPEG photos in a circle around it: one ring from about 30° above the table and one from \
 about 60°, with 10° to 20° between neighbours. Keep the same lens and do not zoom. The object should fill a \
 third to half of each photo, with many marks around it. Even light without flash is best. \
-The surface needs a texture: on a plain one, make spots with a pen, tape or chalk. Shiny and transparent \
-objects do not work without a matt powder.";
+On a surface with a texture, all of the shape is measured. A plain or shiny object gets its shape from its \
+outlines, which do not show hollows, and it must not be white or black like the sheet. Spots of a pen, tape \
+or chalk help, and transparent objects need a matt powder.";
 
 impl Operation for MakePhotoSheet {
     type Response = PhotoSheet;

@@ -456,7 +456,7 @@ async function main(browser, server) {
     await pressNamed("Resume");
     await held();
     await pressNamed("Emergency stop");
-    await says("The printer is in alarm");
+    await says("Emergency stop.");
     await picture("printer-alarm");
     const halted = (await commands()).length;
     await pressNamed("Clear the alarm (M999)");

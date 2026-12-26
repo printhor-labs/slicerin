@@ -138,6 +138,10 @@ pub struct PhotoSummary {
     /// Typical distance of a measured point from the real surface, in mm, as an estimate from how
     /// far the photos disagree. It does not include a sheet that was printed in a wrong size.
     pub error_mm: f64,
+    /// The part of the points that were not measured, but follow from the outlines of the object in
+    /// the photos, from 0 to 1. This happens on plain and shiny surfaces. Hollows do not appear
+    /// there, and `error_mm` does not apply.
+    pub outlines: f64,
     /// How far the marks of the sheet usually are from where they should be in the photos, in
     /// pixels.
     pub marks_error_px: f64,
@@ -555,6 +559,7 @@ fn summary(request: &ScanRequest, report: &PhotoReport) -> PhotoSummary {
         left_out,
         pairs: report.pairs,
         error_mm: report.error,
+        outlines: report.outlines,
         marks_error_px: errors.get(errors.len() / 2).copied().unwrap_or(0.0),
     }
 }

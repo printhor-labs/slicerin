@@ -77,6 +77,31 @@ impl Picture {
         Some(above + (below - above) * y)
     }
 
+    /// Mixes each pixel with those around it, up to about `far` pixels away.
+    ///
+    /// Repeating a small binomial filter gives almost a normal distribution, whose variance is the sum of
+    /// all.
+    ///
+    /// # References
+    ///
+    /// - [Gaussian blur](https://en.wikipedia.org/wiki/Gaussian_blur)
+    /// - [Binomial distribution: normal approximation](https://en.wikipedia.org/wiki/Binomial_distribution#Normal_approximation)
+    pub fn blurred(&self, far: f64) -> Self {
+        // The variance of the weights 1, 4, 6, 4 and 1 is one.
+        let times = (far * far).round() as usize;
+        let mut picture = self.clone();
+        for _ in 0..times {
+            for [dx, dy] in [[1, 0], [0, 1]] {
+                picture = Self::from_fn(self.width, self.height, |x, y| {
+                    let (x, y) = (x as isize, y as isize);
+                    let at = |far: isize| picture.near(x + far * dx, y + far * dy);
+                    (at(-2) + at(2) + 4.0 * (at(-1) + at(1)) + 6.0 * at(0)) / 16.0
+                });
+            }
+        }
+        picture
+    }
+
     /// Half as wide and high. Each pixel is the mean of four.
     pub fn halved(&self) -> Self {
         let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));

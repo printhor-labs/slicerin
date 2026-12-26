@@ -3,6 +3,8 @@
 //! This does not need anything on the surface of the object that could be recognised, so it also works
 //! for plain and shiny ones. It cannot see hollows that no outline shows.
 
+use std::collections::{HashMap, HashSet};
+
 use slicerin_kernel::{Bounds3, Point2, Point3, PointCloud, Vec3};
 
 use super::clear::Looks;
@@ -11,6 +13,7 @@ use super::pair::View;
 use super::picture::Picture;
 use super::sheet::HALF;
 use crate::Stopped;
+use crate::symmetric::eigen;
 
 /// Places in a box, with a value for each.
 struct Grid {
@@ -214,11 +217,16 @@ struct Outlined {
 
 impl Outlined {
     fn new(scene: Scene, may_be: &[bool]) -> Self {
+        /// How far the edge is smoothed, as a part of the picture.
+        const SMOOTH: f64 = 0.007;
         let is_object = scene.outline(may_be);
         let [width, height] = scene.size();
         let depths = depths(width, &is_object);
+        let depths = Picture::from_fn(width, height, |x, y| depths[y * width + x]);
+        // Shiny objects show the marks in their surface, which makes small teeth in the outline.
+        let far = SMOOTH * width.max(height) as f64;
         Self {
-            depths: Picture::from_fn(width, height, |x, y| depths[y * width + x]),
+            depths: depths.blurred(far),
             scene,
         }
     }
@@ -230,7 +238,102 @@ impl Outlined {
     }
 }
 
-/// The space inside all outlines, as points on its surface with their directions.
+/// The space inside all outlines of an object.
+pub struct Hull {
+    /// Points on its surface with their directions.
+    pub cloud: PointCloud,
+    /// Distance between the points, in mm.
+    pub step: f64,
+    outlined: Vec<Outlined>,
+}
+
+impl Hull {
+    /// Whether a point is in all outlines, or at most this many mm beside one.
+    pub fn contains(&self, point: Point3, slack: f64) -> bool {
+        let depths = self.outlined.iter().filter_map(|one| one.depth(point));
+        depths.fold(f64::INFINITY, f64::min) >= -slack
+    }
+
+    /// Completes measured points with those of the outlines, where too few were measured. Returns the
+    /// points and which part of them comes from the outlines.
+    ///
+    /// The surface is measured where neighbouring points are close together. Single points on a plain
+    /// surface are usually reflections, which move with the camera. Between a measured place and the
+    /// camera there is nothing, so the outlines do not count there: it is a hollow that they do not
+    /// show.
+    pub fn complete(&self, measured: &PointCloud, spacing: f64) -> (PointCloud, f64) {
+        /// Side of the cells in which the points are counted, in distances between points.
+        const CELL: f64 = 8.0;
+        /// The part of a flat piece of surface in a cell that must have points.
+        const COVERED: f64 = 0.4;
+        /// How far they may be from a plane, in distances between points.
+        const ROUGH: f64 = 0.4;
+        /// How many of the 26 cells around must also be measured.
+        const AROUND: usize = 3;
+        let size = (CELL * spacing).max(2.0 * self.step);
+        let key =
+            |point: Point3| [point.x, point.y, point.z].map(|value| (value / size).floor() as i64);
+        let mut cells: HashMap<[i64; 3], Vec<Point3>> = HashMap::new();
+        for point in &measured.points {
+            cells.entry(key(*point)).or_default().push(*point);
+        }
+        let enough = COVERED * (size / spacing) * (size / spacing);
+        let flat = |points: &Vec<Point3>| {
+            points.len() as f64 >= enough && roughness(points) <= ROUGH * spacing
+        };
+        let flat_cells = cells.iter().filter(|(_, points)| flat(points));
+        let mut covered: HashSet<[i64; 3]> = flat_cells.map(|(key, _)| *key).collect();
+        // A piece of surface goes on in the cells around, and a reflection does not.
+        for _ in 0..2 {
+            let goes_on = |[x, y, z]: &[i64; 3]| {
+                let near = (0..27).map(|i| [x + i % 3 - 1, y + i / 3 % 3 - 1, z + i / 9 - 1]);
+                near.filter(|near| covered.contains(near)).count() > AROUND
+            };
+            covered = covered.iter().filter(|key| goes_on(key)).copied().collect();
+        }
+        // A surface that only touches a cell has few points there, but many next to it.
+        let is_covered = |point: Point3| {
+            (0..8).any(|shift| {
+                let part = |bit: usize| if shift >> bit & 1 == 0 { -0.5 } else { 0.5 };
+                let near = point + Vec3::new(part(0), part(1), part(2)) * size;
+                covered.contains(&key(near))
+            })
+        };
+        let mut result = PointCloud::default();
+        let mut is_free: HashSet<[i64; 3]> = HashSet::new();
+        let far = self
+            .cloud
+            .bounds()
+            .map_or(0.0, |bounds| bounds.size().norm());
+        for (point, way) in measured.points.iter().zip(&measured.normals) {
+            if !is_covered(*point) || !self.contains(*point, spacing) {
+                continue;
+            }
+            result.points.push(*point);
+            result.normals.push(*way);
+            let way = way.normalized().unwrap_or(Vec3::ZERO);
+            let steps = (far / (0.5 * size)) as usize;
+            for step in 0..=steps {
+                let place = *point + way * (0.5 * size * step as f64);
+                if step > 2 && !self.contains(place, size) {
+                    break;
+                }
+                is_free.insert(key(place));
+            }
+        }
+        let own = result.points.len();
+        for (point, normal) in self.cloud.points.iter().zip(&self.cloud.normals) {
+            if !is_free.contains(&key(*point)) {
+                result.points.push(*point);
+                result.normals.push(*normal);
+            }
+        }
+        let part = 1.0 - own as f64 / result.points.len().max(1) as f64;
+        (result, part)
+    }
+}
+
+/// Finds the outlines of an object in all photos, and the space inside all of them.
 ///
 /// First the object is only known roughly. This tells each photo where it can be, and the outlines
 /// give a better shape, which does the same once more.
@@ -244,22 +347,22 @@ pub fn hull(
     rough: &[Point3],
     step: f64,
     report: &mut dyn FnMut(f64) -> Result<(), Stopped>,
-) -> Result<PointCloud, Stopped> {
+) -> Result<Option<Hull>, Stopped> {
     /// Cells along the longest side, each time.
     const CELLS: [f64; 2] = [70.0, 160.0];
     let mut points = rough.to_vec();
     let mut radius = 1.2 * step;
-    let mut cloud = PointCloud::default();
     for (round, cells) in CELLS.into_iter().enumerate() {
         let Some(object) = Bounds3::from_points(points.iter().copied()) else {
-            return Ok(PointCloud::default());
+            return Ok(None);
         };
         let object = object.expanded(radius + 1.0).unwrap_or(object);
+        let is_last = round + 1 == CELLS.len();
         let mut outlined = Vec::with_capacity(views.len());
         for (number, view) in views.iter().enumerate() {
             let part = (number as f64 / views.len() as f64 + round as f64) / CELLS.len() as f64;
             report(part)?;
-            if let Some(scene) = Scene::new(view, object) {
+            if let Some(scene) = Scene::new(view, object, !is_last) {
                 let may_be = shown(&scene, &points, radius);
                 outlined.push(Outlined::new(scene, &may_be));
             }
@@ -271,7 +374,7 @@ pub fn hull(
                 let is = (0..width * height).map(|i| one.depths.row(i / width)[i % width] > 0.0);
                 let picture = one.scene.shown(&is.collect::<Vec<_>>());
                 let name = format!("{folder}/outline-{round}-{number:02}.png");
-                picture.save(name).unwrap();
+                picture.save(name).expect("the folder exists");
             }
         }
         let step = object.size().max_norm() / cells;
@@ -283,7 +386,6 @@ pub fn hull(
             .unwrap_or(object),
             step,
         );
-        let is_last = round + 1 == CELLS.len();
         let values: Vec<f32> = (0..grid.len())
             .map(|index| {
                 let place = grid.place(index);
@@ -296,16 +398,41 @@ pub fn hull(
             })
             .collect();
         if is_last {
-            cloud = surface(&grid, &values);
-        } else {
-            points = (0..grid.len())
-                .filter(|index| values[*index] > 0.0)
-                .map(|index| grid.place(index))
-                .collect();
-            radius = 1.2 * step + 0.01 * object.size().max_norm();
+            let cloud = surface(&grid, &values);
+            return Ok((!cloud.points.is_empty()).then_some(Hull {
+                cloud,
+                step,
+                outlined,
+            }));
+        }
+        points = (0..grid.len())
+            .filter(|index| values[*index] > 0.0)
+            .map(|index| grid.place(index))
+            .collect();
+        radius = 1.2 * step + 0.01 * object.size().max_norm();
+    }
+    Ok(None)
+}
+
+/// The typical distance of some points from the plane through them.
+///
+/// # References
+///
+/// - [Principal component analysis](https://en.wikipedia.org/wiki/Principal_component_analysis)
+fn roughness(points: &[Point3]) -> f64 {
+    let middle = Point3::mean(points.iter().copied()).unwrap_or(Point3::ORIGIN);
+    let mut spread = [[0.0; 3]; 3];
+    for point in points {
+        let way = *point - middle;
+        let way = [way.x, way.y, way.z];
+        for (row, a) in spread.iter_mut().zip(way) {
+            for (entry, b) in row.iter_mut().zip(way) {
+                *entry += a * b;
+            }
         }
     }
-    Ok(cloud)
+    let [(least, _), ..] = eigen(spread);
+    (least.max(0.0) / points.len().max(1) as f64).sqrt()
 }
 
 /// The points where the value is zero between two nodes, with the directions in which it falls.
