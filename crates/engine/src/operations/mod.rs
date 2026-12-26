@@ -6,6 +6,7 @@ mod exchange;
 mod inspection;
 mod modelling;
 mod output;
+mod photos;
 mod pictures;
 mod planning;
 mod printability;
@@ -35,6 +36,10 @@ pub use modelling::{
     RecipeResponse, Side, SplitObject, StepChange, StepSummary,
 };
 pub use output::{Deposit, Gcode, Report, VerifyPlan, WriteGcode};
+pub use photos::{
+    CheckPhotos, CheckedPhoto, PhotoCheck, PhotoGap, PhotoHint, PhotoLook, PhotoPlace, PhotoStep,
+    PhotoVerdict, SmallPicture, check_looks, look_at_frame, look_at_photo,
+};
 pub use pictures::{DrawLayer, DrawObjects, LegendEntry, Picture};
 pub use planning::{
     DiagnosticGroup, DiagnosticPlace, Occurrence, PlanId, PlanObjects, PlanSummary, PreparedPlan,
@@ -149,6 +154,7 @@ const OPERATIONS: &[Entry] = &[
     entry::<ImportModel>(),
     entry::<ExportModel>(),
     entry::<MakePhotoSheet>(),
+    entry::<CheckPhotos>(),
     entry::<CreateObject>(),
     entry::<GetRecipe>(),
     entry::<ListEdges>(),
@@ -198,6 +204,7 @@ of the object, turn it with `turn_object` or `lay_object`. It is a surface witho
 a part with exact holes and faces, measure the scan and make a new part with a recipe.
 Photos of an object also become a part, with one step, photos. The object must stand on the printed \
 sheet for photos, which gives the real size, and its instructions say how to take them. \
+Check the photos before you make the part: this tells at once which ones to take again and which sides are missing. \
 `inspect_object` tells which photos were left out and how exact the points are. If too much is a guess, \
 ask for more photos of that side.";
 

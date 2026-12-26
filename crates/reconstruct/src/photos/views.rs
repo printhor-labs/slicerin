@@ -180,13 +180,15 @@ fn confirmed(
     })
 }
 
+/// The smallest, the best and the largest angle between two photos that are compared, in radians:
+/// about 4°, 15° and 35°.
+pub const ANGLES: [f64; 3] = [0.07, 0.26, 0.6];
+
 /// The pairs of photos to compare: each one with those that see the object from a slightly
 /// different side.
 ///
 /// A small angle makes the distance uncertain, and with a large one the photos look too different.
 fn neighbours(views: &[View], object: Point3) -> Vec<[usize; 2]> {
-    /// In radians: about 4°, 15° and 35°.
-    const ANGLES: [f64; 3] = [0.07, 0.26, 0.6];
     /// Neighbours of each photo.
     const MOST: usize = 3;
     let ways: Vec<Vec3> = views

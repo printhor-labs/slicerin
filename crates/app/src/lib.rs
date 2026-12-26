@@ -11,6 +11,7 @@ mod claude;
 mod host;
 mod job;
 mod language;
+mod photos;
 mod saved;
 mod simple;
 mod studio;
@@ -29,7 +30,7 @@ use slicerin_engine::{FdmSettings, ObjectId, Vec3};
 
 pub use assistant::{Answer, RequestId, Tool};
 pub use claude::{Access, Call, CallId, Caller, Heard, Server, listen};
-pub use host::{Host, Message, OpenedFile, Outbox};
+pub use host::{Frame, Host, Message, OpenedFile, Outbox};
 pub use job::{
     Job, JobEvent, JobRunner, Question, RunId, SharedJob, Shares, Sliced, Summary, Task,
     investigate, slice, work,
@@ -44,7 +45,7 @@ use studio::{Status, Studio};
 use ui::chat::{ChatPage, ChatRequest};
 use ui::saved::{SavedPage, SavedRequest};
 use ui::{
-    Editor, ModelPage, ModelRequest, Page, ResultPage, Room,
+    Cameras, Editor, ModelPage, ModelRequest, Page, ResultPage, Room,
     result::{Focus, Request},
 };
 use view::{Layers, View};
@@ -317,6 +318,7 @@ impl SlicerinApp {
             });
         }
         self.show_saved(ui);
+        self.look_at_photos(ui);
         if let Some(job) = self.studio.take_job() {
             // It takes the place of what the assistant wanted to know about the old document.
             if self.studio.is_run_of_user() && self.is_asking {
@@ -325,6 +327,45 @@ impl SlicerinApp {
             self.host.start(job);
         }
         self.announce();
+    }
+
+    /// Turns the camera of the page on or off.
+    fn film(&mut self, is_on: bool) {
+        self.host.film(is_on);
+        self.studio.photos_mut().film(is_on);
+        self.model_page.forget_film();
+    }
+
+    /// Looks at new photos, and at what the camera shows.
+    fn look_at_photos(&mut self, ui: &Ui) {
+        /// Longest side of the picture on the screen, and of the one that is looked at, in pixels.
+        const SHOWN: u32 = 640;
+        const LOOKED_AT: u32 = 1120;
+        /// Time between two pictures.
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(60);
+        if let Some(job) = self.studio.photos_mut().next_job() {
+            self.host.look(job);
+        }
+        if !self.studio.photos().is_filming() {
+            return;
+        }
+        let is_visible = self.page == Page::Model && self.studio.is_free();
+        if !is_visible {
+            return self.film(false);
+        }
+        if self.studio.photos_mut().take_wish() {
+            self.host.shoot();
+        }
+        if let Some(frame) = self.host.frame(SHOWN) {
+            self.model_page.show_film(ui.ctx(), &frame);
+        }
+        if self.studio.photos().wants_frame()
+            && let Some(frame) = self.host.frame(LOOKED_AT)
+        {
+            let job = self.studio.photos_mut().look_at(&frame);
+            self.host.look(job);
+        }
+        ui.ctx().request_repaint_after(PAUSE);
     }
 
     /// Uses sizes for fingers on small screens and on those that are touched.
@@ -336,7 +377,7 @@ impl SlicerinApp {
             // This frame has already begun with the other sizes.
             ui.set_style(ui.ctx().global_style());
         }
-        let is_busy = self.studio.progress().is_some();
+        let is_busy = self.studio.progress().is_some() || self.studio.photos().is_filming();
         if self.is_busy != is_busy {
             self.is_busy = is_busy;
             self.host.keep_awake(is_busy);
@@ -348,7 +389,7 @@ impl SlicerinApp {
     fn share_of_page(&self, room: Room, is_chat: bool) -> f32 {
         let shows_scene = !is_chat
             && match self.page {
-                Page::Model => self.studio.part().is_some(),
+                Page::Model => self.studio.part().is_some() && !self.studio.photos().is_filming(),
                 Page::Result => self.studio.result().is_some() || self.studio.part().is_some(),
                 Page::Machine | Page::Material | Page::Process => false,
             };
@@ -394,6 +435,16 @@ impl SlicerinApp {
                         // It has the button that uses them.
                         self.page = Page::Model;
                     }
+                }
+                Message::Shot(photo) => {
+                    self.studio.collect_shot(photo);
+                }
+                Message::NoFilm(reason) => {
+                    self.film(false);
+                    self.studio.complain(reason);
+                }
+                Message::Job(run, event) if self.studio.photos().is_run(run) => {
+                    self.studio.hear_photo(run, event);
                 }
                 Message::Job(run, JobEvent::Scanned(surface)) => {
                     let before = self.latest();
@@ -903,13 +954,17 @@ impl SlicerinApp {
     fn page(&mut self, ui: &mut Ui) {
         let section = match self.page {
             Page::Model => {
-                let has_camera = self.host.has_camera();
-                let request =
-                    self.model_page
-                        .show(ui, &mut self.studio, &mut self.view, has_camera);
+                let cameras = Cameras {
+                    has_app: self.host.has_camera(),
+                    can_film: self.host.can_film(),
+                };
+                let request = self
+                    .model_page
+                    .show(ui, &mut self.studio, &mut self.view, cameras);
                 match request {
                     Some(ModelRequest::Open) => self.host.choose_files(),
                     Some(ModelRequest::TakePhoto) => self.host.take_photo(),
+                    Some(ModelRequest::Film(is_on)) => self.film(is_on),
                     Some(ModelRequest::ChoosePhotos) => self.host.choose_photos(),
                     Some(ModelRequest::Save(name, content)) => {
                         self.host.save_file(&name, &content);

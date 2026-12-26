@@ -11,6 +11,7 @@ use super::*;
 const APP: &[&str] = &[
     include_str!("../lib.rs"),
     include_str!("../studio.rs"),
+    include_str!("../photos.rs"),
     include_str!("../chat.rs"),
     include_str!("../claude.rs"),
     include_str!("../web.rs"),
@@ -18,6 +19,7 @@ const APP: &[&str] = &[
     include_str!("../ui/mod.rs"),
     include_str!("../ui/chat.rs"),
     include_str!("../ui/model.rs"),
+    include_str!("../ui/photos.rs"),
     include_str!("../ui/result.rs"),
     include_str!("../ui/saved.rs"),
     include_str!("../ui/settings.rs"),
@@ -27,6 +29,7 @@ const APP: &[&str] = &[
 /// The files with errors that may reach the user.
 const BELOW: &[&str] = &[
     include_str!("../../../engine/src/error.rs"),
+    include_str!("../../../engine/src/operations/photos.rs"),
     include_str!("../../../engine/src/recipe/expression.rs"),
     include_str!("../../../formats/src/lib.rs"),
     include_str!("../../../formats/src/ply.rs"),
@@ -49,6 +52,7 @@ const WARNINGS: &str = include_str!("../../../cam/src/monitor.rs");
 /// Texts that are the same in every language, or that only the program reads.
 const SAME: &[&str] = &[
     "ANTHROPIC_API_KEY",
+    "NotAllowedError",
     "Claude",
     "CARGO_PKG_VERSION",
     "JPEG",

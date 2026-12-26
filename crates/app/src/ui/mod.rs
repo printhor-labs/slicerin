@@ -3,6 +3,7 @@
 pub mod chat;
 mod help;
 mod model;
+mod photos;
 pub mod result;
 pub mod saved;
 mod settings;
@@ -11,6 +12,7 @@ mod walk;
 
 use help::card;
 pub use model::{ModelPage, ModelRequest};
+pub use photos::Cameras;
 pub use result::ResultPage;
 pub use settings::Editor;
 

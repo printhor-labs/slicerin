@@ -5,10 +5,10 @@ use std::sync::Arc;
 use eframe::egui;
 use eframe::wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
 use eframe::web_sys::{self, Blob, BlobPropertyBag, HtmlAnchorElement, HtmlInputElement, Url};
-use js_sys::{Array, Uint8Array};
+use js_sys::{Array, Promise, Uint8Array, Uint8ClampedArray};
 use slicerin_app::{
-    Answer, Call, Caller, Host, Job, JobRunner, Language, Message, OpenedFile, Outbox, RequestId,
-    SlicerinApp, Tool, tr,
+    Answer, Call, Caller, Frame, Host, Job, JobRunner, Language, Message, OpenedFile, Outbox,
+    RequestId, SlicerinApp, Tool, tr,
 };
 use tracing_subscriber::{EnvFilter, prelude::*};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -80,6 +80,8 @@ struct Browser {
     outbox: Outbox,
     claude: Caller,
     runner: WorkerRunner,
+    /// For photos. It only exists after the first one, because it needs memory of its own.
+    looker: Option<WorkerRunner>,
     /// The way to an AI assistant, if this browser has one.
     tools: Option<PageTools>,
 }
@@ -95,6 +97,7 @@ impl Browser {
             outbox,
             claude,
             runner,
+            looker: None,
             tools,
         }
     }
@@ -175,6 +178,19 @@ impl Browser {
     }
 }
 
+/// Calls a function of `web/camera.js`. `None` if it has no result.
+fn camera(function: &str, arguments: &[JsValue]) -> Option<JsValue> {
+    let window = JsValue::from(web_sys::window()?);
+    let camera = js_sys::Reflect::get(&window, &"slicerinCamera".into()).ok()?;
+    let function = js_sys::Reflect::get(&camera, &function.into()).ok()?;
+    let function: js_sys::Function = function.dyn_into().ok()?;
+    let result = function.apply(&camera, &arguments.iter().collect::<Array>());
+    let result = result.inspect_err(|error| tracing::error!(?error, "the camera failed"));
+    result
+        .ok()
+        .filter(|result| !result.is_null() && !result.is_undefined())
+}
+
 /// Gives a file to the user as a download.
 fn download(name: &str, content: &[u8]) -> Result<(), JsValue> {
     let options = BlobPropertyBag::new();
@@ -225,6 +241,66 @@ impl Host for Browser {
 
     fn choose_photos(&mut self) {
         self.check(self.click_input(Wanted::Photos));
+    }
+
+    fn can_film(&self) -> bool {
+        // Defined in `web/camera.js`, like those below.
+        camera("can", &[]).is_some_and(|can| can.is_truthy())
+    }
+
+    fn film(&mut self, is_on: bool) {
+        if !is_on {
+            camera("stop", &[]);
+            return;
+        }
+        let outbox = self.outbox.clone();
+        let failed = Closure::<dyn FnMut(JsValue)>::new(move |reason: JsValue| {
+            let reason = reason.as_string().unwrap_or_default();
+            tracing::warn!(reason, "the camera does not work");
+            let text = if reason == "NotAllowedError" {
+                "The browser may not use the camera. Allow it in the settings of this page."
+            } else {
+                "The camera cannot be used."
+            };
+            outbox.send(Message::NoFilm(text.to_owned()));
+        });
+        camera("start", &[failed.into_js_value()]);
+    }
+
+    fn frame(&mut self, longest: u32) -> Option<Frame> {
+        let picture = camera("frame", &[longest.into()])?;
+        let field = |name: &str| js_sys::Reflect::get(&picture, &name.into()).ok();
+        let bytes: Uint8ClampedArray = field("data")?.dyn_into().ok()?;
+        Some(Frame {
+            width: field("width")?.as_f64()? as usize,
+            height: field("height")?.as_f64()? as usize,
+            rgba: bytes.to_vec(),
+        })
+    }
+
+    fn shoot(&mut self) {
+        let outbox = self.outbox.clone();
+        let taken = camera("shoot", &[]).and_then(|taken| taken.dyn_into::<Promise>().ok());
+        spawn_local(async move {
+            let content = match taken {
+                Some(taken) => JsFuture::from(taken).await.ok(),
+                None => None,
+            };
+            outbox.send(match content {
+                Some(content) => Message::Shot(OpenedFile {
+                    name: "photo.jpg".to_owned(),
+                    content: Arc::from(Uint8Array::new(&content).to_vec()),
+                }),
+                None => Message::NoFilm("The camera cannot be used.".to_owned()),
+            });
+        });
+    }
+
+    fn look(&mut self, job: Job) {
+        let outbox = &self.outbox;
+        self.looker
+            .get_or_insert_with(|| WorkerRunner::new(outbox.clone()))
+            .start(job);
     }
 
     fn keep_awake(&mut self, is_busy: bool) {

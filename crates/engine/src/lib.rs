@@ -38,18 +38,20 @@ pub use error::{CallError, OperationError, RecipeError};
 pub use job::{JobFile, JobObject};
 pub use operations::{
     AdjustSettings, Alternative, ArrangeObjects, Axis, Bytes, ChangeSettings, CheckObject,
-    Combination, CombineObjects, CompareAlternatives, Comparison, CopyObject, CreateDocument,
-    CreateObject, DefectGroup, DefectName, Deposit, Description, DiagnosticGroup, DiagnosticPlace,
-    Done, DrawLayer, DrawObjects, EdgeList, EdgeSummary, EditObject, Effect, Estimate, ExactFace,
-    ExportModel, ExportedModel, FaceList, FaceName, FaceSummary, GUIDE, Gcode, GetRecipe,
-    GetSettings, ImportModel, InspectObject, LayObject, LegendEntry, ListEdges, ListFaces,
-    ListObjects, MadeObject, MakePhotoSheet, Measurements, ModelFormat, NamedFile, Needs,
-    NewPlacement, ObjectList, ObjectSummary, Occurrence, OpenJob, Operation, Orientation,
-    PHOTO_ADVICE, PhotoSheet, Picture, PlaceObject, PlanId, PlanObjects, PlanSummary, PreparedPlan,
-    Printability, PrintabilityIssue, PrintabilityName, RecipeResponse, RedoChange, RemoveObject,
-    RenameObject, RepairSummary, Report, SaveJob, SectionObject, SectionSummary, SettingsResponse,
-    Side, SplitObject, StepChange, StepSummary, SuggestOrientations, Suggestions, TurnObject,
-    UndoChange, VerifyPlan, WriteGcode, catalogue, is_photo, is_scan,
+    CheckPhotos, CheckedPhoto, Combination, CombineObjects, CompareAlternatives, Comparison,
+    CopyObject, CreateDocument, CreateObject, DefectGroup, DefectName, Deposit, Description,
+    DiagnosticGroup, DiagnosticPlace, Done, DrawLayer, DrawObjects, EdgeList, EdgeSummary,
+    EditObject, Effect, Estimate, ExactFace, ExportModel, ExportedModel, FaceList, FaceName,
+    FaceSummary, GUIDE, Gcode, GetRecipe, GetSettings, ImportModel, InspectObject, LayObject,
+    LegendEntry, ListEdges, ListFaces, ListObjects, MadeObject, MakePhotoSheet, Measurements,
+    ModelFormat, NamedFile, Needs, NewPlacement, ObjectList, ObjectSummary, Occurrence, OpenJob,
+    Operation, Orientation, PHOTO_ADVICE, PhotoCheck, PhotoGap, PhotoHint, PhotoLook, PhotoPlace,
+    PhotoSheet, PhotoStep, PhotoVerdict, Picture, PlaceObject, PlanId, PlanObjects, PlanSummary,
+    PreparedPlan, Printability, PrintabilityIssue, PrintabilityName, RecipeResponse, RedoChange,
+    RemoveObject, RenameObject, RepairSummary, Report, SaveJob, SectionObject, SectionSummary,
+    SettingsResponse, Side, SmallPicture, SplitObject, StepChange, StepSummary,
+    SuggestOrientations, Suggestions, TurnObject, UndoChange, VerifyPlan, WriteGcode, catalogue,
+    check_looks, is_photo, is_scan, look_at_frame, look_at_photo,
 };
 pub use placement::Placement;
 pub use recipe::{

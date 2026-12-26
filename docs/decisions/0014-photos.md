@@ -21,9 +21,16 @@ tried with a real phone and this sheet**; see "What is missing".
    straight to the ground, where cameras see little.
 7. **JPEG and PNG are read**, in pure Rust. HEIC has no decoder in pure Rust, so the error says how to get JPEG. The EXIF data only tell whether
    two photos had the same lens.
-8. **In the browser of a phone, a button opens the camera** through a file field with `capture`. That gives photos in full resolution, unlike a
-   video stream, and needs no permission. Another button opens the gallery, because it is quicker to take all photos with the camera app.
-   On a phone these steps fill the screen, one below the other, and the screen stays on during the calculation.
+8. **The page shows the camera itself** (`getUserMedia`, `web/camera.js`) and takes a photo when it would be a good one and the camera is still, so
+   nobody has to press anything or leave the page. A video has fewer pixels than a photo, but up to 2560 are asked for, and not more than
+   2600 are used anyway. Browsers only allow this with HTTPS or on the same computer. Elsewhere, a file field with `capture` opens the camera
+   app. Another button opens the gallery. On a phone these steps fill the screen, one below the other, and the screen stays on.
+9. **Each photo is judged at once** (`reconstruct/src/photos/sight.rs`, the operation `check_photos`), with the same marks, cameras and limits
+   as the reconstruction: enough marks, marks that fit to those of the other photos, sharp edges of the marks
+   ([Marziliano et al. 2002](https://doi.org/10.1109/ICIP.2002.1038902)), and an angle of 4° to 34° to another photo, because only such pairs are
+   compared. The page shows the verdict with a button to discard the photo, and a circle with the sides that are missing. Photos that the
+   page took itself and that cannot be used go away without asking. What is found in a photo takes a few kB, so a new one is compared
+   with all others without reading them again. A second worker does this, so it never waits for a part.
 
 ## Alternatives
 
@@ -56,7 +63,7 @@ is no error to report.
 
 These are friendly photos: the surface has texture everywhere, and nothing shines, moves or is out of focus. Real ones will be worse.
 
-**Time**: PHONE_TIME The case `photos` of `tests/performance.rs` (20 small photos) must stay below 120 s and 1024 MiB in wasm with one
+**Time**: It was not measured on a phone yet. The case `photos` of `tests/performance.rs` (20 small photos) must stay below 120 s and 1024 MiB in wasm with one
 worker; it took 32 s and 430 MiB.
 
 ## Limits
@@ -67,5 +74,7 @@ worker; it took 32 s and 430 MiB.
 - A sheet that was printed in another size gives an object of another size. The line of 100 mm on it is there to check that.
 
 ## What is missing
+
+The check of a photo knows where the camera was, but not whether the object was moved on the sheet between two photos.
 
 A reference object of known size must be photographed with a phone, reconstructed and printed, and its measurements recorded here.

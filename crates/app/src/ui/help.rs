@@ -23,10 +23,13 @@ const HELP: [(&str, &str); 11] = [
         "1. Save the sheet and print it on white, matt A4 paper in actual size (100 %). Check that \
          its line is 100 mm long.\n\
          2. Lay it flat, put the object in the middle and do not move either of them any more.\n\
-         3. Take 20 to 40 sharp JPEG photos around it: one ring from about 30° above the table and \
-         one from about 60°, with 10° to 20° between neighbours. Do not zoom. The object should fill \
-         a third to half of each photo, with many marks around it.\n\
-         4. Add the photos here and make the part. This takes from some seconds to minutes.\n\
+         3. Use the camera and go slowly around the object: the page says what to do, and takes each \
+         photo by itself when it is a good one. Go around once from about 30° above the table and once \
+         from about 60°. The object should fill a third to half of the picture, with many marks \
+         around it.\n\
+         4. Or add sharp JPEG photos that you took before: 20 to 40, with 10° to 20° between \
+         neighbours and without zoom. Each one is checked at once.\n\
+         5. Make the part. This takes from some seconds to minutes.\n\
          Even light without flash is best. The surface needs a texture: on a plain one, make spots \
          with a pen, tape or chalk. Shiny and transparent objects need a matt powder.",
     ),
@@ -39,9 +42,13 @@ const HELP: [(&str, &str); 11] = [
     ),
     (
         "Photos of an object",
-        "Photos are kept here until you make the part. With fewer than 20 there are usually gaps. \
-         If the result is not good, the photos stay here, so you can add others from the sides that \
-         are missing and try again.",
+        "Each photo is checked at once: whether it is sharp, shows enough marks and fits to the \
+         others. Green ones are good, yellow ones help little, and red ones cannot be used. Press \
+         one to see why, and to discard it.\n\
+         The circle shows the object from above, with a point for each photo. Photos are missing \
+         where it is yellow.\n\
+         Photos are kept here until you make the part. If it does not work, add others from the \
+         sides that are missing and try again.",
     ),
     (
         "Position and size",

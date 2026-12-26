@@ -613,19 +613,33 @@ async function main(browser, server) {
   await drop("00.jpg", readFileSync(join(FIXTURES, "photos", "00.jpg")));
   await says("1 fotos listas");
   await showText(true);
-  await until(() => run(`Boolean(${named("Hacer una foto")} && ${named("Elegir fotos de la galería")})`),
+  await until(() => run(`Boolean(${named("Usar la cámara")} && ${named("Elegir fotos de la galería")})`),
     "a phone takes photos and chooses them");
+  await until(() => run(`document.body.innerText.includes("Encaja con las demás")`), "a photo is judged at once");
   await examine("the photos on a phone");
-  await showText(false);
   await picture("phone");
+  // The camera goes around the object, and the page takes the photos by itself.
+  await run(`${named("Usar la cámara")}.click()`);
+  await until(async () => parseInt(await status()) >= 5, "the camera takes photos by itself");
+  await examine("the camera on a phone");
+  await picture("camera");
+  await run(`${named("Cerrar la cámara")}.click()`);
+  await until(() => run(`!document.querySelector("video")`), "the camera is off again");
+  await showText(false);
   check(problems.length === 0, `axe finds no problem of accessibility in ${examined} pages\n${problems.join("\n")}`);
   check(issues.size === 0, `Chrome finds no issues in the page ${[...issues].join("\n")}`);
   check(errors.length === 0, `there are no errors in the console ${errors.join("\n")}`);
 }
 
+// What the camera of Chrome shows: some photos around an object, each one for a while.
+const film = join(folder, "film.mjpeg");
+writeFileSync(film, Buffer.concat([0, 1, 2, 3, 4, 5].flatMap((i) =>
+  Array(75).fill(readFileSync(join(FIXTURES, "photos", `0${i}.jpg`))))));
+
 const profile = join(folder, "profile");
 const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", "--no-first-run",
   `--user-data-dir=${profile}`, "--window-size=1440,900", "--enable-unsafe-swiftshader",
+  "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", `--use-file-for-fake-video-capture=${film}`,
   ...(process.env.CI ? ["--no-sandbox"] : []), "about:blank"], { stdio: "ignore" });
 const ended = new Promise((done) => chrome.once("exit", done));
 let server;

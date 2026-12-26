@@ -15,8 +15,8 @@ use egui_kittest::{
 };
 use slicerin_app::accessible::{Act, Element, Entry, Mirror};
 use slicerin_app::{
-    Access, Answer, Call, Heard, Host, Job, JobEvent, JobRunner, Message, OpenedFile, Outbox,
-    RequestId, Server, SlicerinApp, Task, Tool, investigate, slice, work,
+    Access, Answer, Call, Frame, Heard, Host, Job, JobEvent, JobRunner, Message, OpenedFile,
+    Outbox, RequestId, Server, SlicerinApp, Task, Tool, investigate, slice, work,
 };
 use slicerin_engine::{FdmSettings, InfillPattern, JobFile};
 #[cfg(target_arch = "wasm32")]
@@ -34,6 +34,14 @@ struct Asked {
     /// Whether the device has a camera and a touch screen.
     has_camera: bool,
     shots: usize,
+    /// Whether the page can show a camera, whether it is on, and what it shows.
+    can_film: bool,
+    is_filming: bool,
+    frame: Option<Frame>,
+    /// Photos taken with it.
+    filmed: usize,
+    /// The jobs for photos.
+    looks: Vec<Job>,
     galleries: usize,
     is_awake: bool,
     settings: usize,
@@ -77,6 +85,21 @@ impl Host for Notes {
     }
     fn choose_photos(&mut self) {
         self.0.borrow_mut().galleries += 1;
+    }
+    fn can_film(&self) -> bool {
+        self.0.borrow().can_film
+    }
+    fn film(&mut self, is_on: bool) {
+        self.0.borrow_mut().is_filming = is_on;
+    }
+    fn frame(&mut self, _: u32) -> Option<Frame> {
+        self.0.borrow().frame.clone()
+    }
+    fn shoot(&mut self) {
+        self.0.borrow_mut().filmed += 1;
+    }
+    fn look(&mut self, job: Job) {
+        self.0.borrow_mut().looks.push(job);
     }
     fn keep_awake(&mut self, is_busy: bool) {
         self.0.borrow_mut().is_awake = is_busy;
@@ -875,7 +898,7 @@ fn an_object_is_copied_with_the_camera_of_a_phone() {
         }
         assert!(user.sees("19 photos. From 20 to 40"));
         assert_reachable(&user, "Take a photo");
-        user.click("Remove the last one");
+        user.click("Discard it");
         assert!(user.sees("18 photos."));
         user.open(&[("image.jpg", &photo(50)), ("image.jpg", &photo(51))]);
         // Now the next step is to use them.
@@ -1621,8 +1644,173 @@ fn photos_are_collected_and_then_used() {
     // They stay, so that others can be added.
     assert!(user.sees("only 2 of 2 photos"));
     assert!(user.sees("2 photos. From 20 to 40"));
-    user.click("Discard them");
+    user.click("Discard all");
     assert!(!user.sees("2 photos. From 20 to 40"));
+}
+
+/// Photos of a ring around an object, 18° from each other.
+const RING: [&[u8]; 6] = [
+    include_bytes!("../../../fixtures/photos/00.jpg"),
+    include_bytes!("../../../fixtures/photos/01.jpg"),
+    include_bytes!("../../../fixtures/photos/02.jpg"),
+    include_bytes!("../../../fixtures/photos/03.jpg"),
+    include_bytes!("../../../fixtures/photos/04.jpg"),
+    include_bytes!("../../../fixtures/photos/05.jpg"),
+];
+
+impl User {
+    /// Looks at photos, as the background would, until nothing is left to look at. The camera
+    /// always gives something new, so then it is only one look.
+    fn look(&mut self) {
+        let mut done = 0;
+        loop {
+            let jobs = self.asked.borrow().looks.clone();
+            let Some(job) = jobs.get(done).cloned() else {
+                break;
+            };
+            done += 1;
+            let outbox = self.outbox.borrow().clone().unwrap();
+            // Those that were done before are not wanted any more.
+            outbox.send(Message::Job(job.run, work(&job, &())));
+            self.harness.run_steps(3);
+            if self.asked.borrow().is_filming && done == jobs.len() {
+                break;
+            }
+        }
+        self.asked.borrow_mut().looks.drain(..done);
+    }
+
+    /// What a camera would show.
+    fn film(&mut self, photo: &[u8]) {
+        let photo = image::load_from_memory(photo).unwrap().into_rgba8();
+        self.asked.borrow_mut().frame = Some(Frame {
+            width: photo.width() as usize,
+            height: photo.height() as usize,
+            rgba: photo.into_raw(),
+        });
+        self.harness.run_steps(2);
+        // What is being looked at may still be the picture before this one.
+        self.look();
+    }
+}
+
+#[test]
+fn each_photo_is_judged_at_once() {
+    let mut user = phone(360.0, 560.0);
+    user.open(&[("image.jpg", RING[0])]);
+    assert!(user.sees("It is being checked"));
+    user.look();
+    assert!(user.sees("1. It fits to the others."));
+    // One of something else is bad, and one touch takes its place with the camera.
+    user.open(&[("image.jpg", b"\xff\xd8\xffnothing")]);
+    user.look();
+    assert!(user.sees("2. It cannot be read."));
+    let shots = user.asked.borrow().shots;
+    user.click("Take it again");
+    assert_eq!(user.asked.borrow().shots, shots + 1);
+    assert!(user.sees("1 photos are ready"));
+    // Too far away, until there is one in between.
+    user.open(&[("image.jpg", RING[4])]);
+    user.look();
+    assert!(user.sees("2. It is far from the others"));
+    user.open(&[("a.jpg", RING[2]), ("b.jpg", RING[1])]);
+    user.look();
+    assert!(user.sees("4. It fits to the others."));
+    user.click("Photo 2: It fits to the others.");
+    assert!(user.sees("2. It fits to the others."));
+    user.click("Discard it");
+    assert!(user.sees("3 photos are ready"));
+    assert!(user.sees("3. It fits to the others."));
+    assert!(user.sees("Go on around the object"));
+    // All that cannot be used go together.
+    user.open(&[("c.jpg", b"\xff\xd8\xffone"), ("d.jpg", b"\xff\xd8\xfftwo")]);
+    user.look();
+    user.click("Discard the 2 that cannot be used");
+    assert!(user.sees("3 photos are ready"));
+}
+
+#[test]
+fn a_photo_taken_away_while_others_are_checked() {
+    let mut user = User::new();
+    user.open(&[("0.jpg", RING[0]), ("1.jpg", RING[1])]);
+    // The last one goes while the first one is still being looked at.
+    user.click("Discard it");
+    user.look();
+    assert!(user.sees("1. It fits to the others."));
+    assert!(user.sees("1 photos are ready"));
+    user.click("Discard all");
+    user.look();
+    assert!(user.sees("Copy an object from photos"));
+}
+
+#[test]
+fn the_camera_takes_good_photos_by_itself() {
+    for (width, height) in [(360.0, 560.0), (780.0, 340.0)] {
+        let mut user = phone(width, height);
+        user.asked.borrow_mut().can_film = true;
+        user.harness.run_steps(2);
+        user.harness.get_by_label("Use the camera").click();
+        user.harness.run_steps(4);
+        assert!(user.asked.borrow().is_filming && user.asked.borrow().is_awake);
+        assert!(user.sees("The camera starts"));
+        user.film(RING[0]);
+        for label in ["Take the photo", "Close the camera"] {
+            assert_reachable(&user, label);
+        }
+        user.film(RING[0]);
+        user.film(RING[0]);
+        assert!(user.sees("Good. Hold it still."));
+        assert_eq!(user.asked.borrow().filmed, 1);
+        // Nothing else happens until it is there and was looked at.
+        let shot = |content: &[u8]| {
+            Message::Shot(OpenedFile {
+                name: "photo.jpg".to_owned(),
+                content: Arc::from(content),
+            })
+        };
+        let hear = |user: &mut User, message| {
+            let outbox = user.outbox.borrow().clone().unwrap();
+            outbox.send(message);
+            user.harness.run_steps(3);
+            user.look();
+        };
+        hear(&mut user, shot(RING[0]));
+        user.film(RING[0]);
+        user.film(RING[0]);
+        assert!(user.sees("Move a little around the object."));
+        user.film(RING[4]);
+        user.film(RING[4]);
+        assert!(user.sees("Too far."));
+        assert_eq!(user.asked.borrow().filmed, 1);
+        user.film(RING[1]);
+        user.film(RING[1]);
+        user.film(RING[1]);
+        assert_eq!(user.asked.borrow().filmed, 2);
+        // A bad one goes away by itself, and the reason is told.
+        hear(&mut user, shot(b"\xff\xd8\xffnothing"));
+        assert!(user.sees("The photo was not kept."));
+        assert!(user.sees("1 photos. From 20 to 40"));
+        // The news takes a part of the screen, but everything is still there.
+        let tab = user.harness.get_by_label("Printer").rect();
+        for label in ["Take the photo", "Close the camera"] {
+            assert_reachable(&user, label);
+            let button = user.harness.get_by_label(label).rect();
+            assert!(
+                button.bottom() < tab.top() || button.top() > tab.bottom(),
+                "{width} {label} {button} {tab}"
+            );
+        }
+        // The camera goes off, also if the browser says so.
+        user.harness.get_by_label("Close the camera").click();
+        user.harness.run_steps(4);
+        assert!(!user.asked.borrow().is_filming && !user.asked.borrow().is_awake);
+        user.harness.run();
+        user.harness.get_by_label("Use the camera").click();
+        user.harness.run_steps(4);
+        user.hear(Message::NoFilm("The camera cannot be used.".to_owned()));
+        assert!(user.sees("The camera cannot be used."));
+        assert!(!user.asked.borrow().is_filming);
+    }
 }
 
 #[test]

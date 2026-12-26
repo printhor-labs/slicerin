@@ -228,10 +228,13 @@ the program its size and where each photo was taken. **This has only been tried 
    size (100 %), and check that its line is 100 mm long.
 2. Lay it flat, put the object in the middle, and do not move them any more. A plain surface needs spots: a pen, tape or chalk. Shiny and transparent
    objects need a matt powder.
-3. Take 20 to 40 sharp photos in two circles around it, one from about 30° above the table and one from about 60°, with 10° to 20° between
+3. In the app, use the camera and go slowly around the object. The page says what to do, takes each photo when it is a good one, and shows
+   which sides are missing. The camera needs a page with HTTPS, such as the published one, or `localhost`.
+4. Or take 20 to 40 sharp photos in two circles around it, one from about 30° above the table and one from about 60°, with 10° to 20° between
    neighbours. The object should fill a third to half of each photo, with many marks around it. Do not zoom, and use no flash.
-4. Open them together in the app, or take them there with the phone, and choose "Make the part". They must be JPEG or PNG files. An iPhone saves JPEG after
+   Open them in the app, which checks each one at once and lets you discard it with one touch. They must be JPEG or PNG files. An iPhone saves JPEG after
    Settings, Camera, Formats, Most Compatible.
+5. Choose "Make the part".
 
 ```sh
 slicerin inspect photos/*.jpg                       # which photos were used, and how exact the points are

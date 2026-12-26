@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use slicerin_kernel::{Bounds3, Plane, Point3, PointCloud, Tolerance, Vec3};
 use thiserror::Error;
 
-use super::calibrate::{Camera, FEWEST_MARKS, cameras};
+use super::calibrate::{Camera, FEWEST_MARKS};
 use super::clear::solid_points;
-use super::markers::marks;
 use super::pair::View;
 use super::photo::Photo;
 use super::sheet::HALF;
+use super::sight::{self, Sight, level};
 use super::views::{Measured, measure};
 use crate::samples::Groups;
 use crate::{Options, ReconstructError, Reconstruction, Stopped, reconstruct};
@@ -170,50 +170,34 @@ fn located(
     mut photos: Vec<Photo>,
     report: &mut dyn FnMut(f64) -> Result<(), Stopped>,
 ) -> Result<(Vec<View>, Vec<PhotoUse>), Stopped> {
-    // Photos that were taken with the phone upright may be stored so. Then their pixels are turned,
-    // but the camera is the same.
-    for photo in &mut photos {
-        if photo.height() > photo.width() {
-            photo.turn();
-        }
-    }
-    let mut found = Vec::with_capacity(photos.len());
+    photos.iter_mut().for_each(level);
+    let mut sights = Vec::with_capacity(photos.len());
     for (number, photo) in photos.iter().enumerate() {
         report(number as f64 / photos.len() as f64)?;
-        found.push(marks(&photo.picture()));
+        sights.push(Sight::in_photo(photo));
     }
-    let mut groups: BTreeMap<(usize, usize, u32), Vec<usize>> = BTreeMap::new();
-    for (number, photo) in photos.iter().enumerate() {
-        let key = (photo.width(), photo.height(), photo.lens());
-        groups.entry(key).or_default().push(number);
-    }
-    let mut known: Vec<Option<Camera>> = vec![None; photos.len()];
-    for ((width, height, _), numbers) in groups {
-        let marks: Vec<_> = numbers
-            .iter()
-            .map(|number| found[*number].clone())
-            .collect();
-        if let Some(cameras) = cameras(&marks, [width, height]) {
-            for (number, camera) in numbers.into_iter().zip(cameras) {
-                known[number] = camera;
-            }
-        }
-    }
+    let known = sight::located(&sights);
     let mut views = Vec::with_capacity(photos.len());
     let mut uses = Vec::with_capacity(photos.len());
-    for ((photo, camera), marks) in photos.into_iter().zip(known).zip(found) {
-        uses.push(match camera {
-            None => PhotoUse::TooFewMarks(marks.len()),
-            Some(camera) if camera.error > (MOST_ERROR * photo.width() as f64).max(0.5) => {
-                PhotoUse::Unclear(camera.error)
-            }
-            Some(Camera { lens, pose, error }) => {
-                views.push(View { photo, lens, pose });
-                PhotoUse::Used(error)
-            }
-        });
+    for ((photo, camera), sight) in photos.into_iter().zip(known).zip(sights) {
+        let usable = judged(camera.as_ref(), &sight);
+        uses.push(usable);
+        if let (PhotoUse::Used(_), Some(Camera { lens, pose, .. })) = (usable, camera) {
+            views.push(View { photo, lens, pose });
+        }
     }
     Ok((views, uses))
+}
+
+/// What a photo with this camera is good for.
+pub(super) fn judged(camera: Option<&Camera>, sight: &Sight) -> PhotoUse {
+    match camera {
+        None => PhotoUse::TooFewMarks(sight.marks.len()),
+        Some(camera) if camera.error > (MOST_ERROR * sight.size[0] as f64).max(0.5) => {
+            PhotoUse::Unclear(camera.error)
+        }
+        Some(camera) => PhotoUse::Used(camera.error),
+    }
 }
 
 /// Up to which height points belong to the sheet, in mm.

@@ -20,6 +20,7 @@ use slicerin_engine::{
 use crate::assistant::{self, Answer};
 use crate::host::OpenedFile;
 use crate::job::{Job, JobEvent, Question, RunId, Sliced, Task};
+use crate::photos::Photos;
 
 /// The document and everything around it.
 #[derive(Debug, Default)]
@@ -46,7 +47,7 @@ pub struct Studio {
     /// The answer to one of these.
     answer: Option<Answer>,
     /// Photos of an object that is not calculated yet.
-    photos: Vec<OpenedFile>,
+    photos: Photos,
     result: Option<SlicedJob>,
     status: Status,
     /// Where the settings were read from, until the app asks.
@@ -395,31 +396,37 @@ impl Studio {
 
     /// Keeps photos until there are enough of them.
     fn collect(&mut self, photos: Vec<OpenedFile>) {
-        for mut photo in photos {
-            if self
-                .photos
-                .iter()
-                .any(|other| other.content == photo.content)
-            {
-                continue;
-            }
-            // Phones call each new photo the same, but a job needs different names.
-            let is_taken = |name: &str| self.photos.iter().any(|other| other.name == name);
-            if is_taken(&photo.name) {
-                let (base, end) = photo.name.rsplit_once('.').unwrap_or((&photo.name, "jpg"));
-                let mut names = (2..).map(|number| format!("{base}-{number}.{end}"));
-                if let Some(name) = names.find(|name| !is_taken(name)) {
-                    photo.name = name;
-                }
-            }
-            self.photos.push(photo);
+        for photo in photos {
+            self.photos.add(photo, false);
         }
+        self.count_photos();
+    }
+
+    fn count_photos(&mut self) {
         self.say(format!("{} photos are ready.", self.photos.len()));
     }
 
+    /// Keeps a photo of the camera of the page.
+    pub fn collect_shot(&mut self, photo: OpenedFile) {
+        self.photos.add(photo, true);
+        self.count_photos();
+    }
+
     /// The photos that were collected.
-    pub fn photos(&self) -> &[OpenedFile] {
+    pub fn photos(&self) -> &Photos {
         &self.photos
+    }
+
+    /// The photos, to work with the camera.
+    pub fn photos_mut(&mut self) -> &mut Photos {
+        &mut self.photos
+    }
+
+    /// Takes what is found in a photo.
+    pub fn hear_photo(&mut self, run: RunId, event: JobEvent) {
+        if let Some(news) = self.photos.hear(run, event) {
+            self.say(news);
+        }
     }
 
     /// Forgets the photos.
@@ -428,17 +435,22 @@ impl Studio {
         self.say("The photos are discarded.");
     }
 
-    /// Forgets the last photo, for example because it is blurred.
-    pub fn discard_last_photo(&mut self) {
-        if self.photos.pop().is_some() {
-            self.say(format!("{} photos are ready.", self.photos.len()));
-        }
+    /// Forgets a photo, for example because it is blurred.
+    pub fn discard_photo(&mut self, id: u32) {
+        self.photos.discard(id);
+        self.count_photos();
+    }
+
+    /// Forgets those that cannot be used.
+    pub fn discard_bad_photos(&mut self) {
+        self.photos.discard_bad();
+        self.count_photos();
     }
 
     /// Makes a part of the photos. They are kept until it is there, so that others can be added if
     /// it does not work.
     pub fn use_photos(&mut self) {
-        let photos = self.photos.clone();
+        let photos = self.photos.files();
         let Some((first, others)) = photos.split_first() else {
             return;
         };
@@ -827,6 +839,11 @@ impl Studio {
             surfaces,
             task,
         }
+    }
+
+    /// Whether nothing is being calculated for the document.
+    pub fn is_free(&self) -> bool {
+        self.run.is_none() && self.job.is_none()
     }
 
     /// Forgets the run.

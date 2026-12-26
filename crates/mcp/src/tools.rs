@@ -5,16 +5,17 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use slicerin_engine::{
-    Bytes, Description, DrawLayer, DrawObjects, Effect, ExportModel, ImportModel, JobFile,
-    MakePhotoSheet, ModelFormat, Monitor, NamedFile, ObjectId, OpenJob, Operation, PlanId, Report,
-    SaveJob, Session, WriteGcode, catalogue,
+    Bytes, CheckPhotos, Description, DrawLayer, DrawObjects, Effect, ExportModel, ImportModel,
+    JobFile, MakePhotoSheet, ModelFormat, Monitor, NamedFile, ObjectId, OpenJob, Operation,
+    PhotoCheck, PlanId, Report, SaveJob, Session, WriteGcode, catalogue,
 };
 
 use crate::files::{FileError, Files};
 
 /// Operations with the content of files, which is too long for a conversation. There are tools
 /// that take the name of a file instead.
-const WITH_CONTENT: [&str; 5] = [
+const WITH_CONTENT: [&str; 6] = [
+    CheckPhotos::NAME,
     MakePhotoSheet::NAME,
     ImportModel::NAME,
     ExportModel::NAME,
@@ -32,6 +33,7 @@ const SAVE_JOB_FILE: &str = "save_job_file";
 const SAVE_MODEL: &str = "save_model";
 const SAVE_GCODE: &str = "save_gcode";
 const SAVE_PHOTO_SHEET: &str = "save_photo_sheet";
+const CHECK_PHOTO_FILES: &str = "check_photo_files";
 
 /// Lists the files.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -102,6 +104,14 @@ struct SavePhotoSheet {
     file: String,
 }
 
+/// Tells whether photos are good.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckPhotoFiles {
+    /// Names of the photos (JPEG or PNG), in the order in which they were taken.
+    files: Vec<String>,
+}
+
 /// The saved sheet.
 #[derive(Debug, Serialize, JsonSchema)]
 struct SavedSheet {
@@ -151,7 +161,7 @@ pub fn list(has_files: bool) -> Vec<Value> {
     tools
 }
 
-fn file_tools() -> [Description; 7] {
+fn file_tools() -> [Description; 8] {
     fn describe<Q: JsonSchema, A: JsonSchema>(
         name: &'static str,
         summary: &'static str,
@@ -215,6 +225,11 @@ fn file_tools() -> [Description; 7] {
             SAVE_GCODE,
             "Verifies a plan and saves it as G-code for its machine. An unsafe one is not saved.",
             Effect::Undoable,
+        ),
+        describe::<CheckPhotoFiles, PhotoCheck>(
+            CHECK_PHOTO_FILES,
+            CheckPhotos::SUMMARY,
+            Effect::ReadOnly,
         ),
     ]
 }
@@ -340,6 +355,21 @@ pub fn call(
                 file,
                 instructions: sheet.instructions,
             })?
+        }
+        CHECK_PHOTO_FILES => {
+            let CheckPhotoFiles { files: names } = request(arguments)?;
+            let files = files.ok_or_else(missing)?;
+            let photos = names.into_iter().map(|name| {
+                let content = Bytes(files.read(&name)?);
+                Ok(NamedFile { name, content })
+            });
+            let photos: Result<Vec<_>, FileError> = photos.collect();
+            let photos = photos.map_err(text)?;
+            answer(
+                &session
+                    .run(&CheckPhotos { photos }, monitor)
+                    .map_err(text)?,
+            )?
         }
         SAVE_GCODE => {
             let SaveGcode { plan, file } = request(arguments)?;

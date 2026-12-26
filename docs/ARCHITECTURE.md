@@ -531,7 +531,7 @@ were guessed, because a plausible surface is not a measured one.
 | `orient` | Decides which side is the outside |
 | `field` | The function that is positive inside, on a sparse grid |
 | `surface` | The triangles where this function has its middle value |
-| `photos` | Points from photos of an object on a printed sheet: marks, cameras, matching of pairs, and what they agree on |
+| `photos` | Points from photos of an object on a printed sheet: marks, cameras, matching of pairs, and what they agree on. `sight` judges each photo while they are taken |
 
 A scan and a set of photos are shapes of a recipe. A host with an interface calls `Session::defer_scans`; then an operation that needs
 something that takes long (a surface, a part with more than a few simple steps, a large file) answers `NeedsScan` with the work to do

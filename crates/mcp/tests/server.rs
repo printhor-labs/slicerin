@@ -241,7 +241,7 @@ fn the_server_describes_itself() {
     let message = client.message("tools/list", json!({}));
     let listed = without.answer(&message, &()).unwrap();
     let count = listed["result"]["tools"].as_array().unwrap().len();
-    assert_eq!(count + 7, tools.len());
+    assert_eq!(count + 8, tools.len());
 }
 
 #[test]
@@ -452,4 +452,7 @@ fn photos_need_the_sheet() {
     }
     let error = client.refusal("import_file", json!({ "file": "0.jpg" }));
     assert!(error.contains("at least 6 are needed"), "{error}");
+    let found = client.use_tool("check_photo_files", json!({ "files": ["0.jpg"] }));
+    assert_eq!(found["photos"][0]["verdict"], "good");
+    assert_eq!(found["next"], "go_around");
 }

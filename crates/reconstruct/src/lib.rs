@@ -33,6 +33,7 @@ pub use crate::photos::object::{
 };
 pub use crate::photos::photo::Photo;
 pub use crate::photos::sheet::pdf as photo_sheet;
+pub use crate::photos::sight::{COMPARABLE, Sight, Stand, stands};
 use crate::samples::{Groups, Sample};
 use crate::surface::Surface;
 

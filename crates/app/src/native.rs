@@ -36,16 +36,20 @@ struct Desktop {
     outbox: Outbox,
     claude: Caller,
     runner: ThreadRunner,
+    /// For photos.
+    looker: ThreadRunner,
 }
 
 impl Desktop {
     fn new(outbox: Outbox) -> Self {
         let runner = ThreadRunner::new(outbox.clone());
+        let looker = ThreadRunner::new(outbox.clone());
         let claude = Caller::new(outbox.clone());
         Self {
             outbox,
             claude,
             runner,
+            looker,
         }
     }
 
@@ -101,6 +105,10 @@ impl Host for Desktop {
         if let Some(path) = dialog.pick_file() {
             self.read(std::iter::once(path.as_path()));
         }
+    }
+
+    fn look(&mut self, job: Job) {
+        self.looker.start(job);
     }
 
     fn read_dropped(&mut self, files: Vec<egui::DroppedFileHandle>) {

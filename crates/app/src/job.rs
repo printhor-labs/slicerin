@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use slicerin_engine::{
     Bytes, DrawLayer, Gcode, JobFile, Monitor, Occurrence, OpenJob, Operation, OperationError,
-    PlanObjects, PlanSummary, PreparedPlan, Preview, Report, Session, scan_surface,
+    PhotoCheck, PhotoLook, PlanObjects, PlanSummary, PreparedPlan, Preview, Report, Session,
+    SmallPicture, check_looks, look_at_frame, look_at_photo, scan_surface,
 };
 
 use crate::assistant::PLAN;
@@ -46,6 +47,31 @@ pub enum Task {
     Ask(Question),
     /// Calculates the surface of a [`ScanJob`](slicerin_engine::ScanJob), given its request.
     Scan(Vec<u8>),
+    /// Looks at a photo and compares it with others.
+    Look {
+        /// Name of its file.
+        name: String,
+        /// What was found in those before it.
+        known: Vec<(String, PhotoLook)>,
+    },
+    /// Looks at the picture of a camera, which is given as one byte of brightness for each pixel.
+    Glance {
+        /// Number of columns.
+        width: usize,
+        /// Number of rows.
+        height: usize,
+    },
+}
+
+/// The answer to a look at a photo.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Looked {
+    /// What was found in it.
+    pub look: PhotoLook,
+    /// A small picture of it.
+    pub small: Option<SmallPicture>,
+    /// How it fits to the others, as the last of them.
+    pub check: PhotoCheck,
 }
 
 /// An operation that only reads, but takes long.
@@ -125,8 +151,34 @@ pub fn work(job: &Job, monitor: &dyn Monitor) -> JobEvent {
         Task::Scan(request) => scan_surface(request, &job.models, monitor)
             .map(JobEvent::Scanned)
             .map_err(|error| error.to_string()),
+        Task::Look { name, known } => look(job, name, known).map(JobEvent::Answered),
+        Task::Glance { width, height } => glance(job, [*width, *height]).map(JobEvent::Answered),
     };
     done.unwrap_or_else(JobEvent::Failed)
+}
+
+fn look(job: &Job, name: &str, known: &[(String, PhotoLook)]) -> Result<Value, String> {
+    /// Longest side of the small picture, in pixels.
+    const SMALL: u32 = 144;
+    let content = job.models.first().ok_or("there is no photo")?;
+    let (look, small) = look_at_photo(content, SMALL);
+    let mut looks = known.to_vec();
+    looks.push((name.to_owned(), look.clone()));
+    let check = check_looks(&looks);
+    answer(&Looked { look, small, check })
+}
+
+fn glance(job: &Job, [width, height]: [usize; 2]) -> Result<Value, String> {
+    let brightness = job.models.first().ok_or("there is no picture")?;
+    let look = look_at_frame(width, height, brightness.to_vec());
+    answer(&Looked {
+        check: check_looks(&[(String::new(), look)]),
+        ..Looked::default()
+    })
+}
+
+fn answer(looked: &Looked) -> Result<Value, String> {
+    serde_json::to_value(looked).map_err(|error| error.to_string())
 }
 
 /// Does a job with a question. A picture of a layer needs a plan, which is made first.

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::assistant::{Answer, RequestId, Tool};
 use crate::claude::{Call, CallId, Heard};
-use crate::job::{JobEvent, JobRunner, RunId};
+use crate::job::{Job, JobEvent, JobRunner, RunId};
 use crate::language::Language;
 
 /// A file that the user chose or dropped.
@@ -21,11 +21,26 @@ pub struct OpenedFile {
     pub content: Arc<[u8]>,
 }
 
+/// A picture of the camera.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// Number of columns.
+    pub width: usize,
+    /// Number of rows.
+    pub height: usize,
+    /// Red, green, blue and opacity of each pixel, row by row from the top.
+    pub rgba: Vec<u8>,
+}
+
 /// Something that ended later than the call that started it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     /// The user chose files.
     Opened(Vec<OpenedFile>),
+    /// A photo of [`Host::shoot`].
+    Shot(OpenedFile),
+    /// The camera of [`Host::film`] does not work any more, and why.
+    NoFilm(String),
     /// A run says something.
     Job(RunId, JobEvent),
     /// The host could not do something.
@@ -63,6 +78,21 @@ pub trait Host: JobRunner {
     fn choose_photos(&mut self) {
         self.choose_files();
     }
+    /// Whether the interface can show the picture of a camera by itself.
+    fn can_film(&self) -> bool {
+        false
+    }
+    /// Turns that camera on or off. If it does not work, [`Message::NoFilm`] arrives.
+    fn film(&mut self, _is_on: bool) {}
+    /// What it shows now, with at most `longest` pixels on each side.
+    fn frame(&mut self, _longest: u32) -> Option<Frame> {
+        None
+    }
+    /// Takes a photo with it, in its best quality. It arrives as [`Message::Shot`].
+    fn shoot(&mut self) {}
+    /// Starts a job for a photo, next to the one of [`JobRunner::start`]. Only one of them runs at
+    /// a time. What happens arrives as [`Message::Job`].
+    fn look(&mut self, job: Job);
     /// Keeps the screen on while something is calculated. A phone stops the page when it sleeps.
     fn keep_awake(&mut self, _is_busy: bool) {}
     /// Reads files that were dropped on the window. They arrive as [`Message::Opened`].

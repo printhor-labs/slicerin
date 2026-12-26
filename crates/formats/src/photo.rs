@@ -11,6 +11,7 @@ use std::io::Cursor;
 use exif::{In, Tag, Value};
 use image::codecs::jpeg::JpegDecoder;
 use image::codecs::png::PngDecoder;
+use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageError};
 use thiserror::Error;
 
@@ -83,16 +84,36 @@ fn is_heic(bytes: &[u8]) -> bool {
             .is_some_and(|brand| BRANDS.contains(&brand))
 }
 
+/// A small picture in colour, to recognise a photo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thumbnail {
+    /// Number of columns.
+    pub width: usize,
+    /// Number of rows.
+    pub height: usize,
+    /// Red, green and blue of each pixel, row by row from the top, turned as it should be shown.
+    pub rgb: Vec<u8>,
+}
+
 /// Reads a photo.
 ///
 /// # Errors
 ///
 /// See [`PhotoError`].
 pub fn read(bytes: &[u8]) -> Result<Photo, PhotoError> {
+    read_with_thumbnail(bytes, 0).map(|(photo, _)| photo)
+}
+
+/// Reads a photo and makes a picture of it with at most `longest` pixels on each side.
+///
+/// # Errors
+///
+/// See [`PhotoError`].
+pub fn read_with_thumbnail(bytes: &[u8], longest: u32) -> Result<(Photo, Thumbnail), PhotoError> {
     if is_jpeg(bytes) {
-        decoded(JpegDecoder::new(Cursor::new(bytes))?)
+        decoded(JpegDecoder::new(Cursor::new(bytes))?, longest)
     } else if is_png(bytes) {
-        decoded(PngDecoder::new(Cursor::new(bytes))?)
+        decoded(PngDecoder::new(Cursor::new(bytes))?, longest)
     } else if is_heic(bytes) {
         Err(PhotoError::Heic)
     } else {
@@ -100,7 +121,7 @@ pub fn read(bytes: &[u8]) -> Result<Photo, PhotoError> {
     }
 }
 
-fn decoded(mut decoder: impl ImageDecoder) -> Result<Photo, PhotoError> {
+fn decoded(mut decoder: impl ImageDecoder, longest: u32) -> Result<(Photo, Thumbnail), PhotoError> {
     let (width, height) = decoder.dimensions();
     let pixels = u64::from(width) * u64::from(height);
     if pixels > MOST_PIXELS || pixels == 0 {
@@ -108,13 +129,31 @@ fn decoded(mut decoder: impl ImageDecoder) -> Result<Photo, PhotoError> {
     }
     // What the file says about the camera is not needed.
     let lens = decoder.exif_metadata().ok().flatten().map_or(0, lens);
-    let brightness = DynamicImage::from_decoder(decoder)?.into_luma8().into_raw();
-    Ok(Photo {
+    let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let picture = DynamicImage::from_decoder(decoder)?;
+    let thumbnail = if longest == 0 {
+        Thumbnail {
+            width: 0,
+            height: 0,
+            rgb: Vec::new(),
+        }
+    } else {
+        let mut small = picture.thumbnail(longest, longest);
+        small.apply_orientation(turn);
+        let small = small.into_rgb8();
+        Thumbnail {
+            width: small.width() as usize,
+            height: small.height() as usize,
+            rgb: small.into_raw(),
+        }
+    };
+    let photo = Photo {
         width: width as usize,
         height: height as usize,
-        brightness,
+        brightness: picture.into_luma8().into_raw(),
         lens,
-    })
+    };
+    Ok((photo, thumbnail))
 }
 
 /// The focal length, and the one of a film camera that shows the same, which also tells the digital
@@ -173,6 +212,9 @@ mod tests {
         assert_eq!((photo.width, photo.height), (64, 32));
         assert!(photo.brightness[5].abs_diff(40) < 4 && photo.brightness[60].abs_diff(200) < 4);
         assert_eq!(photo.lens, 425 << 16 | 26);
+        let (same, small) = read_with_thumbnail(&jpeg(), 16).unwrap();
+        assert_eq!(same, photo);
+        assert_eq!((small.width, small.height, small.rgb.len()), (16, 8, 384));
     }
 
     #[test]

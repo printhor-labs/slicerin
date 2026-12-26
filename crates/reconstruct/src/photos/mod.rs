@@ -8,6 +8,8 @@
 //! 5. [`views`]: the points of all pairs are compared, and those that others confirm are kept.
 //! 6. [`clear`]: where a photo shows the sheet, nothing can be in front of it.
 //! 7. [`object`]: they become a solid that stands on the sheet.
+//!
+//! [`sight`] tells whether a single photo is good, while they are taken.
 
 pub mod calibrate;
 pub mod camera;
@@ -20,6 +22,7 @@ pub mod pair;
 pub mod photo;
 pub mod picture;
 pub mod sheet;
+pub mod sight;
 pub mod views;
 
 #[cfg(test)]
