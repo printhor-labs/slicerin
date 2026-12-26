@@ -11,10 +11,10 @@ use serde_json::Value;
 use slicerin_engine::{
     ArrangeObjects, Bytes, CallError, ChangeSettings, CreateObject, Done, EditObject, ExportModel,
     FdmSettings, FileReference, Form, GetRecipe, ImportModel, InspectObject, InvalidSetting,
-    JobFile, LayObject, ListObjects, MakePhotoSheet, Measurements, ModelFormat, NamedFile,
-    ObjectId, ObjectSummary, OpenJob, Operation, OperationError, PlaceObject, Placement, Point3,
-    Recipe, RedoChange, RemoveObject, RenameObject, SaveJob, ScanJob, Session, UndoChange, Vec3,
-    is_photo, is_scan,
+    JobFile, LayObject, ListObjects, MachineSettings, MakePhotoSheet, Measurements, ModelFormat,
+    NamedFile, ObjectId, ObjectSummary, OpenJob, Operation, OperationError, PlaceObject, Placement,
+    Point3, Recipe, RedoChange, RemoveObject, RenameObject, SaveJob, ScanJob, Session, UndoChange,
+    Vec3, is_photo, is_scan,
 };
 
 use crate::assistant::{self, Answer};
@@ -65,6 +65,8 @@ pub struct Part {
 struct Run {
     id: RunId,
     job: JobFile,
+    /// The parts as they are when it starts.
+    models: Vec<Model>,
     progress: f64,
     /// What needs the surface that it calculates.
     next: Option<Action>,
@@ -119,10 +121,20 @@ impl Trouble {
     }
 }
 
+/// The surface of a part at its place, to compare it with a result.
+#[derive(Debug, Clone)]
+pub struct Model {
+    /// The same as in [`Part`].
+    pub triangles: Arc<Vec<[Point3; 3]>>,
+    /// The point on the bed below its middle, in the coordinates of the machine.
+    pub place: Point3,
+}
+
 /// A result with what it was made from.
 #[derive(Debug, Clone)]
 struct SlicedJob {
     job: JobFile,
+    models: Vec<Model>,
     sliced: Arc<Sliced>,
 }
 
@@ -199,6 +211,30 @@ impl Studio {
     /// The latest result. It may be older than the document.
     pub fn result(&self) -> Option<&Arc<Sliced>> {
         self.result.as_ref().map(|result| &result.sliced)
+    }
+
+    /// The parts from which the latest result was made, whatever has happened to them since.
+    pub fn sliced_models(&self) -> &[Model] {
+        self.result.as_ref().map_or(&[], |result| &result.models)
+    }
+
+    fn models_on_bed(&self) -> Vec<Model> {
+        let machine = self.settings().machine;
+        let models = self.parts.iter().map(|part| {
+            let offset = part.summary.placement.offset_mm;
+            Model {
+                triangles: Arc::clone(&part.triangles),
+                place: on_bed(&machine, offset),
+            }
+        });
+        models.collect()
+    }
+
+    /// Forgets the result, so that the parts can be sliced again although nothing changed.
+    pub fn discard_result(&mut self) {
+        if self.result.take().is_some() {
+            self.say("The result is discarded. You can slice again.");
+        }
     }
 
     /// Whether the result is that of the document as it is now.
@@ -692,6 +728,7 @@ impl Studio {
         self.run = Some(Run {
             id: self.runs,
             job: file.clone(),
+            models: self.models_on_bed(),
             progress: 0.0,
             next,
         });
@@ -739,10 +776,14 @@ impl Studio {
                 self.say("The assistant has its answer.");
             }
             JobEvent::Done(sliced) => {
-                let job = run.job.clone();
+                let (job, models) = (run.job.clone(), std::mem::take(&mut run.models));
                 self.run = None;
                 let sliced = Arc::<Sliced>::from(sliced);
-                self.result = Some(SlicedJob { job, sliced });
+                self.result = Some(SlicedJob {
+                    job,
+                    models,
+                    sliced,
+                });
                 self.say("The G-code is ready.");
                 return true;
             }
@@ -829,6 +870,12 @@ impl Studio {
         }
         Ok(())
     }
+}
+
+/// The point of the bed that is this far from its middle, in the coordinates of the machine.
+pub fn on_bed(machine: &MachineSettings, [x, y]: [f64; 2]) -> Point3 {
+    let middle = [machine.bed_width_mm / 2.0, machine.bed_depth_mm / 2.0];
+    Point3::new(middle[0] + x, middle[1] + y, 0.0)
 }
 
 /// A name that can be that of a file, without the extension of a model.

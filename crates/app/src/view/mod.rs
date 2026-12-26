@@ -13,11 +13,11 @@ use slicerin_engine::{
 
 use crate::job::Sliced;
 use crate::language::tr;
-use crate::studio::{Part, Studio};
+use crate::studio::{Part, Studio, on_bed};
 use crate::theme;
 use camera::Camera;
 pub use render::BeadOptions;
-use render::{Content, Renderer, Shape};
+use render::{AXES, Content, Renderer, Seen, Shape, axis_length, has_model};
 
 /// The scene and how the user looks at it.
 pub struct View {
@@ -50,22 +50,20 @@ pub struct Layers<'a> {
     pub marks: &'a [Mark],
 }
 
-/// Which place of a diagnostic: the position of its group and its own in that group.
-pub type PlaceId = [usize; 2];
+/// Which diagnostic of a result: its position in [`Sliced::occurrences`].
+pub type OccurrenceId = usize;
 
 /// A sign in the scene at the place of a diagnostic.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mark {
-    /// The place.
-    pub id: PlaceId,
+    /// The diagnostic.
+    pub id: OccurrenceId,
     /// Where it is on the machine.
     pub point: Point3,
     /// How much it matters.
     pub severity: Severity,
     /// Whether the user looks at it.
     pub is_selected: bool,
-    /// What it is about, in the language of the user.
-    pub text: String,
 }
 
 impl Mark {
@@ -120,13 +118,13 @@ impl View {
     }
 
     /// Draws the scene in all the space there is. Without layers it shows the parts, which
-    /// the user can move. Returns where it is and the mark that the user pressed.
+    /// the user can move. Returns the scene and the mark below the pointer.
     pub fn show(
         &mut self,
         ui: &mut Ui,
         studio: &mut Studio,
         layers: Option<Layers>,
-    ) -> (Rect, Option<PlaceId>) {
+    ) -> (Response, Option<OccurrenceId>) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Image, true, tr("Scene of the printer"))
@@ -147,6 +145,11 @@ impl View {
             }) => Content::Beads {
                 preview: Arc::clone(sliced),
                 options,
+                models: if has_model(&sliced.preview, &options) {
+                    models(studio)
+                } else {
+                    Vec::new()
+                },
             },
             None => Content::Parts(self.shapes(studio, &machine)),
         };
@@ -154,13 +157,22 @@ impl View {
             let scale = ui.pixels_per_point();
             let size = [rect.width(), rect.height()].map(|side| (side * scale).round() as u32);
             let projection = camera.matrix(aspect(rect));
-            let picture = renderer.draw(size, projection, camera.light(), &machine, &content);
+            let seen = Seen {
+                projection,
+                eye: camera.position(),
+                light: camera.light(),
+                // A line of the grid is one pixel wide, but on a fine screen arrows need more.
+                unit: f64::from((1.0 / scale).max(0.5))
+                    * Camera::point_size(f64::from(rect.height())),
+            };
+            let picture = renderer.draw(size, &seen, &machine, &content);
             let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             let white = egui::Color32::WHITE;
             ui.painter().image(picture, rect, whole, white);
         }
+        self.name_axes(ui, rect, &machine);
         let marks = layers.map_or(&[][..], |layers| layers.marks);
-        let pressed = self.show_marks(ui, &response, marks);
+        let pointed = self.show_marks(ui, &response, marks);
         if let (
             Some(Layers {
                 sliced, options, ..
@@ -181,12 +193,34 @@ impl View {
             let inside = egui::StrokeKind::Inside;
             ui.painter().rect_stroke(rect, 0.0, stroke, inside);
         }
-        (rect, pressed)
+        (response, pointed)
     }
 
-    /// Draws the marks over the scene, also those behind the part. Returns the one that the user
-    /// pressed.
-    fn show_marks(&self, ui: &Ui, response: &Response, marks: &[Mark]) -> Option<PlaceId> {
+    /// Writes the names of the axes next to the tips of their arrows.
+    fn name_axes(&self, ui: &Ui, rect: Rect, machine: &MachineSettings) {
+        let Some(camera) = &self.camera else { return };
+        let painter = ui.painter().with_clip_rect(rect);
+        let names = ["X", "Y", "Z"].into_iter().zip(theme::AXES);
+        for (axis, (name, color)) in AXES.into_iter().zip(names) {
+            // The tip, and another point to know the direction on the screen.
+            let on_screen = |share: f64| {
+                let place = Point3::ORIGIN + axis * (share * axis_length(machine));
+                let [x, y] = camera.project(place, aspect(rect))?;
+                Some(rect.center() + vec2(x as f32, -y as f32) * rect.size() / 2.0)
+            };
+            if let Some((tip, before)) = on_screen(1.0).zip(on_screen(0.9)) {
+                let at = tip + (tip - before).normalized() * 14.0;
+                // Something dark behind it, to stand out from the grid and from a part.
+                painter.circle_filled(at, 10.0, theme::BACKGROUND.gamma_multiply(0.75));
+                let font = egui::FontId::proportional(16.0);
+                painter.text(at, egui::Align2::CENTER_CENTER, name, font, color);
+            }
+        }
+    }
+
+    /// Draws the marks over the scene, also those behind the part. Returns the one below the
+    /// pointer.
+    fn show_marks(&self, ui: &Ui, response: &Response, marks: &[Mark]) -> Option<OccurrenceId> {
         let (rect, camera) = (response.rect, self.camera.as_ref()?);
         let painter = ui.painter().with_clip_rect(rect);
         let placed = marks.iter().filter_map(|mark| {
@@ -207,8 +241,7 @@ impl View {
         });
         let (mark, _) = reached.min_by(|a, b| a.1.total_cmp(&b.1))?;
         ui.set_cursor_icon(CursorIcon::PointingHand);
-        response.clone().on_hover_text_at_pointer(&mark.text);
-        response.clicked().then_some(mark.id)
+        Some(mark.id)
     }
 
     /// Turns the scene with the arrows and zooms with plus and minus, while it has the focus.
@@ -267,12 +300,8 @@ impl View {
     /// Where the origin of a part is, also while it is being moved.
     fn place(&self, part: &Part, is_selected: bool, machine: &MachineSettings) -> Point3 {
         let drag = self.drag.filter(|_| is_selected);
-        let [x, y] = drag.map_or(part.summary.placement.offset_mm, |drag| drag.offset);
-        Point3::new(
-            machine.bed_width_mm / 2.0 + x,
-            machine.bed_depth_mm / 2.0 + y,
-            0.0,
-        )
+        let offset = drag.map_or(part.summary.placement.offset_mm, |drag| drag.offset);
+        on_bed(machine, offset)
     }
 
     fn interact(&mut self, ui: &Ui, response: &Response, studio: &mut Studio, can_edit: bool) {
@@ -388,6 +417,16 @@ impl View {
             self.fit(studio);
         }
     }
+}
+
+/// The parts as they were sliced.
+fn models(studio: &Studio) -> Vec<Shape> {
+    let models = studio.sliced_models().iter().map(|model| Shape {
+        triangles: Arc::clone(&model.triangles),
+        place: model.place,
+        color: theme::MUTED,
+    });
+    models.collect()
 }
 
 /// The scene in words, for people who do not see it.

@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Color32, ProgressBar, RichText, Slider, Ui};
 use slicerin_engine::{
-    DiagnosticCode, DiagnosticGroup, DiagnosticPlace, Point3, Preview, Role, Severity, Tools,
+    Diagnostic, DiagnosticCode, DiagnosticGroup, DiagnosticPlace, Evidence, Occurrence, Point3,
+    Preview, Role, Severity, Tools,
 };
 
 use super::walk::{Unit, Walk};
@@ -13,7 +14,7 @@ use crate::job::Sliced;
 use crate::language::tr;
 use crate::studio::Studio;
 use crate::theme;
-use crate::view::{BeadOptions, Mark, PlaceId};
+use crate::view::{BeadOptions, Mark, OccurrenceId};
 
 /// What the user asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,14 +23,25 @@ pub enum Request {
     Slice,
     /// Stop slicing.
     Cancel,
+    /// Forget the result, to slice again.
+    Discard,
     /// Get the G-code.
     SaveGcode,
     /// Get the job file.
     SaveJob,
 }
 
-/// The page of the result.
+/// What the scene should show.
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Focus {
+    /// A point and how much around it, in mm.
+    Place(Point3, f64),
+    /// All parts.
+    Everything,
+}
+
+/// The page of the result.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResultPage {
     /// How the layers are shown.
     options: BeadOptions,
@@ -39,12 +51,20 @@ pub struct ResultPage {
     is_path: bool,
     /// The place in the path.
     walk: Walk,
-    /// The place of a diagnostic that the user looks at.
-    selected: Option<PlaceId>,
-    /// What the scene should show next: a point and how much around it, in mm.
-    focus: Option<(Point3, f64)>,
+    /// The diagnostic that the user looks at.
+    selected: Option<OccurrenceId>,
+    /// The movement of each warning and the warning, in the order of the path.
+    stops: Vec<(usize, OccurrenceId)>,
+    /// The first diagnostic of each place in the list.
+    listed: Vec<OccurrenceId>,
+    /// What the scene should show next.
+    focus: Option<Focus>,
     /// Whether the list has to scroll to the selected place.
     is_revealing: bool,
+    /// Whether the warnings are visible, here and in the scene.
+    shows_warnings: bool,
+    /// Whether the notes that do not affect the print are visible.
+    shows_notes: bool,
     /// The kind of diagnostic whose places are all listed.
     expanded: Option<DiagnosticCode>,
 }
@@ -60,14 +80,19 @@ impl Default for ResultPage {
                 by_speed: false,
                 speeds: [0.0, 1.0],
                 travels: false,
+                shows_model: false,
                 moment: None,
             },
             only_one: false,
             is_path: false,
             walk: Walk::default(),
             selected: None,
+            stops: Vec::new(),
+            listed: Vec::new(),
             focus: None,
             is_revealing: false,
+            shows_warnings: true,
+            shows_notes: true,
             expanded: None,
         }
     }
@@ -84,6 +109,17 @@ impl ResultPage {
         self.selected = None;
         self.focus = None;
         self.expanded = None;
+        let occurrences = sliced.occurrences.iter().enumerate();
+        let warnings = occurrences
+            .clone()
+            .filter(|(_, one)| one.diagnostic.severity() == Severity::Warning);
+        let stops = warnings.map(|(id, one)| (sliced.preview.movement_near(&one.diagnostic), id));
+        self.stops = stops.collect();
+        self.stops.sort_unstable();
+        let is_first = |(_, one): &(usize, &Occurrence)| {
+            place_of(one, sliced).is_some_and(|place| place.first_layer == one.diagnostic.layer + 1)
+        };
+        self.listed = occurrences.filter(is_first).map(|(id, _)| id).collect();
         let (pieces, _) = sliced.preview.pieces.as_chunks::<{ Preview::STRIDE }>();
         let beads = pieces
             .iter()
@@ -99,7 +135,7 @@ impl ResultPage {
     }
 
     /// Draws the page.
-    pub fn show(&mut self, ui: &mut Ui, studio: &mut Studio) -> Option<Request> {
+    pub fn show(&mut self, ui: &mut Ui, studio: &mut Studio, room: Room) -> Option<Request> {
         let mut request = None;
         let is_current = studio.is_result_current();
         if let Some(sliced) = studio.result().filter(|_| self.is_path) {
@@ -115,7 +151,13 @@ impl ResultPage {
         };
         card(ui, "Print", |ui| totals(ui, &sliced));
         self.diagnostics(ui, &sliced);
-        card(ui, "Colours", |ui| self.colours(ui, &sliced));
+        card(ui, "Colours", |ui| {
+            self.colours(ui, &sliced);
+            if room != Room::Wide {
+                // There is no space for it below the scene.
+                self.model_choice(ui);
+            }
+        });
         request
     }
 
@@ -135,6 +177,16 @@ impl ResultPage {
                 continue;
             }
             card(ui, title, |ui| {
+                let (name, is_shown) = match severity {
+                    Severity::Warning => ("Show the warnings", &mut self.shows_warnings),
+                    Severity::Harmless => ("Show the notes", &mut self.shows_notes),
+                };
+                if ui.checkbox(is_shown, tr(name)).changed() {
+                    self.selected = None;
+                }
+                if !self.shows(severity) {
+                    return;
+                }
                 let text = RichText::new(tr("Press a place to see it in the scene."));
                 ui.label(text.small().color(theme::MUTED));
                 for (index, group) in groups {
@@ -142,6 +194,14 @@ impl ResultPage {
                     self.diagnostic(ui, index, group, sliced);
                 }
             });
+        }
+    }
+
+    /// Whether the diagnostics of the card for this severity are visible.
+    fn shows(&self, severity: Severity) -> bool {
+        match severity {
+            Severity::Warning => self.shows_warnings,
+            Severity::Harmless => self.shows_notes,
         }
     }
 
@@ -163,8 +223,9 @@ impl ResultPage {
         let count = group.places.len();
         let is_whole = self.expanded == Some(group.code) || count <= FEW_PLACES;
         for (number, place) in group.places.iter().enumerate() {
-            let id = [index, number];
-            let is_selected = self.selected == Some(id);
+            let selected = self.occurrence(sliced);
+            let selected = selected.filter(|one| (one.group, one.place) == (index, Some(number)));
+            let is_selected = selected.is_some();
             if !is_whole && number >= FEW_PLACES && !is_selected {
                 continue;
             }
@@ -176,6 +237,13 @@ impl ResultPage {
                     ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
                 ui.painter().circle_filled(rect.center(), 5.0, color);
                 let button = ui.add(button);
+                let mut listed = self.listed.iter().copied();
+                let id = listed.find(|id| {
+                    let one = &sliced.occurrences[*id];
+                    (one.group, one.place) == (index, Some(number))
+                });
+                let Some(id) = id else { return };
+                let button = button.on_hover_ui(|ui| explain(ui, id, sliced));
                 if button.clicked() {
                     self.select(id, sliced);
                 }
@@ -183,8 +251,8 @@ impl ResultPage {
                     button.scroll_to_me(Some(egui::Align::Center));
                 }
             });
-            if is_selected {
-                details(ui, place);
+            if let Some(selected) = selected {
+                details(ui, selected, sliced);
             }
         }
         if !is_whole && ui.button(tr(&format!("Show all {count} places"))).clicked() {
@@ -193,63 +261,132 @@ impl ResultPage {
         if group.not_listed > 0 {
             let text = format!("{} more are not listed", group.not_listed);
             ui.label(RichText::new(tr(&text)).color(theme::MUTED));
+            let selected = self.occurrence(sliced);
+            if let Some(one) = selected.filter(|one| one.group == index && one.place.is_none()) {
+                details(ui, one, sliced);
+                if std::mem::take(&mut self.is_revealing) {
+                    ui.scroll_to_cursor(Some(egui::Align::Center));
+                }
+            }
         }
     }
 
-    /// Goes to the place of a diagnostic: the layers up to it, seen from near.
-    pub fn select(&mut self, id: PlaceId, sliced: &Sliced) {
-        let [group, number] = id;
-        let groups = &sliced.summary.plan.diagnostics;
-        let Some(place) = groups.get(group).and_then(|group| group.places.get(number)) else {
-            return;
-        };
-        self.selected = Some(id);
-        let layer = place.first_layer - 1;
-        self.options.layers[1] = layer;
-        self.options.layers[0] = self.options.layers[0].min(layer);
-        self.walk.go_to_layer(layer, &sliced.preview);
-        // Enough around it to recognise the part.
-        const AROUND: f64 = 6.0;
-        let [x, y, z] = place.position_mm;
-        let [width, depth] = place.size_mm.unwrap_or_default();
-        self.focus = Some((Point3::new(x, y, z), AROUND.max(width + depth)));
+    /// The diagnostic that the user looks at.
+    fn occurrence<'a>(&self, sliced: &'a Sliced) -> Option<&'a Occurrence> {
+        sliced.occurrences.get(self.selected?)
     }
 
-    /// Goes to a place that the user pressed in the scene, also in the list.
-    pub fn reveal(&mut self, id: PlaceId, sliced: &Sliced) {
+    /// Follows the path to the movement that a diagnostic is about, seen from near.
+    pub fn select(&mut self, id: OccurrenceId, sliced: &Sliced) {
+        let Some(Occurrence { diagnostic, .. }) = sliced.occurrences.get(id) else {
+            return;
+        };
+        let (preview, walk) = (&sliced.preview, &mut self.walk);
+        let layer = diagnostic.layer;
+        self.selected = Some(id);
+        self.options.layers[1] = layer;
+        self.options.layers[0] = self.options.layers[0].min(layer);
+        let center = point(diagnostic, preview);
+        walk.is_playing = false;
+        walk.go_to_movement(layer, preview.movement_near(diagnostic), center, preview);
+        // The card with the movement appears above the list and moves it.
+        self.is_revealing |= !self.is_path;
+        self.is_path = true;
+        // Enough around it to recognise the part, and to see the nozzle.
+        const AROUND: f64 = 6.0;
+        let [width, depth] = diagnostic.size.unwrap_or_default();
+        let nozzle = preview.position(walk.moment(preview));
+        let nozzle = nozzle.map_or(0.0, |nozzle| 1.2 * nozzle.distance(center));
+        let around = AROUND.max(width + depth).max(nozzle);
+        self.focus = Some(Focus::Place(center, around));
+    }
+
+    /// The movement where the nozzle is, or the number of movements at the end.
+    fn here(&self, preview: &Preview) -> usize {
+        if self.walk.is_at_end(preview) {
+            preview.movements.len()
+        } else {
+            self.walk.moment(preview).movement
+        }
+    }
+
+    /// Which of the stops the nozzle is at. Several may be about the same movement.
+    fn stop(&self, preview: &Preview) -> Option<usize> {
+        let movement = self.walk.moment(preview).movement;
+        let current = (movement, self.selected?);
+        self.stops.iter().position(|stop| *stop == current)
+    }
+
+    /// Goes to the next warning along the path or to the one before, layer by layer. Only without
+    /// one it goes to the end or the start of the print.
+    fn go_to_warning(&mut self, is_forward: bool, sliced: &Sliced) {
+        let preview = &sliced.preview;
+        let here = self.here(preview);
+        let next = match (self.stop(preview), is_forward) {
+            (Some(current), true) => Some(current + 1),
+            (Some(current), false) => current.checked_sub(1),
+            (None, true) => Some(self.stops.partition_point(|stop| stop.0 <= here)),
+            (None, false) => {
+                let before = self.stops.partition_point(|stop| stop.0 < here);
+                before.checked_sub(1)
+            }
+        };
+        if let Some((_, id)) = next.and_then(|next| self.stops.get(next)) {
+            return self.reveal(*id, sliced);
+        }
+        self.walk.is_playing = false;
+        self.selected = None;
+        self.focus = Some(Focus::Everything);
+        if is_forward {
+            self.walk.go_to_end(preview);
+        } else {
+            self.walk.go_to_start(preview);
+        }
+    }
+
+    /// Goes to a diagnostic that the user did not choose in the list, also there.
+    pub fn reveal(&mut self, id: OccurrenceId, sliced: &Sliced) {
         self.select(id, sliced);
         self.is_revealing = true;
     }
 
-    /// What the scene should show from near, once.
-    pub fn take_focus(&mut self) -> Option<(Point3, f64)> {
+    /// What the scene should show, once.
+    pub fn take_focus(&mut self) -> Option<Focus> {
         self.focus.take()
     }
 
-    /// The marks of the diagnostics in the visible layers.
+    /// The marks of the visible places in the visible layers, and that of the selected diagnostic.
     pub fn marks(&self, sliced: &Sliced) -> Vec<Mark> {
         let [first, last] = self.visible(sliced).layers;
-        let groups = sliced.summary.plan.diagnostics.iter().enumerate();
-        let marks = groups.flat_map(|(index, group)| {
-            let places = group.places.iter().enumerate();
-            places.filter_map(move |(number, place)| {
-                // Layers of places are counted from one.
-                let is_visible = place.first_layer <= last + 1 && place.last_layer > first;
-                let [x, y, z] = place.position_mm;
-                is_visible.then(|| Mark {
-                    id: [index, number],
-                    point: Point3::new(x, y, z),
-                    severity: place.severity,
-                    is_selected: self.selected == Some([index, number]),
-                    text: format!(
-                        "{}\n{}",
-                        capitalized(&tr(&group.message)),
-                        place_name(place)
-                    ),
-                })
+        let mark = |id: OccurrenceId, is_selected: bool| {
+            let diagnostic = &sliced.occurrences.get(id)?.diagnostic;
+            Some(Mark {
+                id,
+                point: point(diagnostic, &sliced.preview),
+                severity: diagnostic.severity(),
+                is_selected,
             })
+        };
+        let selected = self.occurrence(sliced);
+        let selected_place = selected.and_then(|one| Some((one.group, one.place?)));
+        let listed = self.listed.iter().filter(|id| {
+            let one = &sliced.occurrences[**id];
+            let place = place_of(one, sliced);
+            // Layers of places are counted from one.
+            let is_visible = place
+                .is_some_and(|place| place.first_layer <= last + 1 && place.last_layer > first);
+            let group = &sliced.summary.plan.diagnostics[one.group];
+            // The selected one has a mark of its own, in its layer.
+            let is_other = selected_place.is_none()
+                || selected_place != one.place.map(|place| (one.group, place));
+            is_visible && is_other && self.shows(group.severity)
         });
-        marks.collect()
+        let marks = listed.filter_map(|id| mark(*id, false));
+        let is_near = |one: &&Occurrence| (first..=last).contains(&one.diagnostic.layer);
+        let selected = selected.filter(is_near).and(self.selected);
+        marks
+            .chain(selected.and_then(|id| mark(id, true)))
+            .collect()
     }
 
     fn colours(&mut self, ui: &mut Ui, sliced: &Sliced) {
@@ -284,6 +421,16 @@ impl ResultPage {
         ui.checkbox(&mut options.travels, tr("Movements without printing"));
     }
 
+    /// Whether the scene shows the real parts below the layer.
+    fn model_choice(&mut self, ui: &mut Ui) {
+        let choice = ui.checkbox(&mut self.options.shows_model, tr("Real model below"));
+        choice.on_hover_text(tr(
+            "Shows the model, cut open where the layer below ends, instead of the filament of the \
+             layers below. So you can see its inside, and compare its shape with the filament of \
+             this layer.",
+        ));
+    }
+
     /// What the scene shows.
     pub fn visible(&self, sliced: &Sliced) -> BeadOptions {
         let mut options = self.options;
@@ -291,6 +438,10 @@ impl ResultPage {
             let last = self.walk.layer;
             options.layers = [if self.only_one { last } else { 0 }, last];
             options.moment = Some(self.walk.moment(&sliced.preview));
+        }
+        if options.shows_model {
+            // The parts take the place of the layers below.
+            options.layers[0] = options.layers[1];
         }
         options
     }
@@ -321,11 +472,14 @@ impl ResultPage {
             if is_upright {
                 ui.checkbox(&mut self.only_one, tr("Only this one"));
             }
+            if room == Room::Wide {
+                self.model_choice(ui);
+            }
             if self.is_path {
                 if !is_upright {
                     ui.separator();
                 }
-                self.play(ui, preview);
+                self.play(ui, sliced);
             }
         });
         let mut layer = if self.is_path {
@@ -390,7 +544,8 @@ impl ResultPage {
     }
 
     /// The buttons that advance along the path.
-    fn play(&mut self, ui: &mut Ui, preview: &Preview) {
+    fn play(&mut self, ui: &mut Ui, sliced: &Sliced) {
+        let preview = &sliced.preview;
         let walk = &mut self.walk;
         // A widget with the focus uses these keys itself.
         let is_free = ui.memory(|memory| memory.focused().is_none());
@@ -422,6 +577,30 @@ impl ResultPage {
         {
             steps += 1.0;
         }
+        let mut warning = None;
+        for (name, help, is_forward) in [
+            (
+                "Previous warning",
+                "Goes to the warning before this place, or to the start of the print",
+                false,
+            ),
+            (
+                "Next warning",
+                "Goes to the warning after this place, or to the end of the print",
+                true,
+            ),
+        ] {
+            if ui.button(tr(name)).on_hover_text(tr(help)).clicked() {
+                warning = Some(is_forward);
+            }
+        }
+        let count = self.stops.len();
+        let text = match self.stop(preview) {
+            Some(index) => format!("Warning {} of {count}", index + 1),
+            None => format!("Warnings: {count}"),
+        };
+        ui.label(RichText::new(tr(&text)).color(theme::MUTED));
+        let walk = &mut self.walk;
         if steps != 0.0 {
             walk.is_playing = false;
             walk.advance(steps * walk.unit().step(), preview);
@@ -465,6 +644,9 @@ impl ResultPage {
             walk.play(f64::from(seconds), preview);
             ui.ctx().request_repaint();
         }
+        if let Some(is_forward) = warning {
+            self.go_to_warning(is_forward, sliced);
+        }
     }
 }
 
@@ -482,23 +664,144 @@ fn place_name(place: &DiagnosticPlace) -> String {
     }
 }
 
-/// What is known about a place.
-fn details(ui: &mut Ui, place: &DiagnosticPlace) {
-    let [x, y, z] = place.position_mm;
-    fact(ui, "Position", format!("X {x:.1}  Y {y:.1}  Z {z:.1} mm"));
-    let printed = place.is_printed.map(|is_printed| {
-        if is_printed {
+/// The place of a diagnostic in the list, unless there are too many.
+fn place_of<'a>(one: &Occurrence, sliced: &'a Sliced) -> Option<&'a DiagnosticPlace> {
+    let group = sliced.summary.plan.diagnostics.get(one.group)?;
+    group.places.get(one.place?)
+}
+
+/// Where a diagnostic is on the machine.
+fn point(diagnostic: &Diagnostic, preview: &Preview) -> Point3 {
+    let position = diagnostic.position;
+    Point3::new(position.x, position.y, preview.top(diagnostic.layer))
+}
+
+/// Everything about a diagnostic, for whoever points at it: what happened, the numbers, why it
+/// matters and what to do.
+pub fn explain(ui: &mut Ui, id: OccurrenceId, sliced: &Sliced) {
+    let Some(one) = sliced.occurrences.get(id) else {
+        return;
+    };
+    let (code, severity) = (one.diagnostic.code, one.diagnostic.severity());
+    let name = place_of(one, sliced).map_or_else(
+        || tr(&format!("Layer {}", one.diagnostic.layer + 1)),
+        place_name,
+    );
+    let mut lines = vec![capitalized(&tr(&code.to_string())), name];
+    lines.extend(findings(one, sliced));
+    // A group may have places that matter less than others.
+    lines.push(tr(code.cause(severity)));
+    if let Some(advice) = code.advice().filter(|_| severity == Severity::Warning) {
+        lines.push(format!("{}: {}", tr("What you can do"), tr(advice)));
+    }
+    ui.add(egui::Label::new(lines.join("\n")).wrap());
+}
+
+/// A small length.
+fn short(length: f64) -> String {
+    if length < 0.1 {
+        format!("{:.2} µm", 1000.0 * length)
+    } else {
+        format!("{length:.2} mm")
+    }
+}
+
+/// The numbers that a diagnostic was decided with, as sentences in English.
+fn numbers(diagnostic: &Diagnostic) -> Vec<String> {
+    let Some(evidence) = diagnostic.evidence else {
+        return Vec::new();
+    };
+    match evidence {
+        Evidence::Distance { found_mm, limit_mm } => {
+            let (found, limit) = (short(found_mm), short(limit_mm));
+            vec![match diagnostic.code {
+                DiagnosticCode::OpenSurface => format!(
+                    "The two ends of the open line are {found} apart, and only gaps of up to {limit} are closed."
+                ),
+                DiagnosticCode::ClosedGap => {
+                    format!("The gap is {found} wide, and gaps of up to {limit} are closed.")
+                }
+                DiagnosticCode::DroppedDetail => format!(
+                    "Its area divided by its perimeter is {found}, and details of up to {limit} are left out."
+                ),
+                DiagnosticCode::UnprovenCrossing => format!(
+                    "Both curves are {found} apart where they were cut, and up to {limit} they count as touching."
+                ),
+                _ => format!(
+                    "The ends of both curves are {found} apart, and up to {limit} is accepted."
+                ),
+            }]
+        }
+        Evidence::Thin {
+            area_mm2,
+            width_mm,
+            narrowest_bead_mm,
+            limit_mm2,
+        } => vec![
+            format!("An area of {area_mm2:.2} mm² stays empty. It is about {width_mm:.2} mm wide."),
+            format!(
+                "The narrowest bead that the settings allow is {narrowest_bead_mm:.2} mm wide."
+            ),
+            format!(
+                "Places of more than {limit_mm2:.2} mm² are reported, which is the square of the width of a bead."
+            ),
+        ],
+        Evidence::Floating { area_mm2, bead_mm } => vec![
+            format!(
+                "The piece has an area of {area_mm2:.2} mm², and nothing of it lies on layer {}.",
+                diagnostic.layer
+            ),
+            format!("The usual bead is {bead_mm:.2} mm wide, and the supports are off."),
+        ],
+        Evidence::ShortLayer {
+            time_s,
+            moving_s,
+            required_s,
+            length_mm,
+            needed_mm_s,
+            lowest_mm_s,
+        } => vec![
+            format!(
+                "At {lowest_mm_s:.1} mm/s, the lowest speed that the settings allow, the layer takes {time_s:.1} s: {length_mm:.1} mm of beads, and {moving_s:.1} s without printing."
+            ),
+            format!(
+                "The settings ask for at least {required_s:.1} s, so {:.1} s are missing.",
+                required_s - time_s
+            ),
+            format!("To take that long, it would have to print at {needed_mm_s:.1} mm/s."),
+        ],
+    }
+}
+
+/// What is known about a diagnostic, as sentences in the language of the user.
+fn findings(one: &Occurrence, sliced: &Sliced) -> Vec<String> {
+    let layer = one.diagnostic.layer + 1;
+    let mut lines = numbers(&one.diagnostic);
+    if place_of(one, sliced).is_some_and(|place| place.last_layer > place.first_layer) {
+        lines.push(format!("These numbers are those of layer {layer}."));
+    }
+    if let Some(piece) = one.diagnostic.floating {
+        let printed = if piece.is_printed {
             "It is large enough to be printed, so the filament would hang in the air."
         } else {
             "It is smaller than a bead, so nothing is printed there in this layer."
-        }
-    });
-    let joined = place.is_printed.map(|_| match place.joins_layer {
-        Some(layer) => format!("In layer {layer} it is connected to another piece."),
-        None => "No other piece is connected to it in the next 20 layers.".to_owned(),
-    });
-    for text in printed.map(str::to_owned).into_iter().chain(joined) {
-        ui.add(egui::Label::new(tr(&text)).wrap());
+        };
+        lines.push(printed.to_owned());
+        lines.push(match piece.joins {
+            Some(layer) => format!("In layer {} it is connected to another piece.", layer + 1),
+            None => "No other piece is connected to it in the next 20 layers.".to_owned(),
+        });
+    }
+    lines.iter().map(|text| tr(text)).collect()
+}
+
+/// What is known about the selected diagnostic. A finger cannot point at it to read it.
+fn details(ui: &mut Ui, one: &Occurrence, sliced: &Sliced) {
+    let at = point(&one.diagnostic, &sliced.preview);
+    let position = format!("X {:.1}  Y {:.1}  Z {:.1} mm", at.x, at.y, at.z);
+    fact(ui, "Position", position);
+    for text in findings(one, sliced) {
+        ui.add(egui::Label::new(text).wrap());
     }
 }
 
@@ -647,9 +950,12 @@ fn actions(ui: &mut Ui, studio: &Studio, is_current: bool) -> Option<Request> {
     }
     let obstacle = studio.obstacle();
     if is_current {
-        if ui.add(theme::primary(&tr("Download G-code"))).clicked() {
-            request = Some(Request::SaveGcode);
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(theme::primary(&tr("Download G-code"))).clicked() {
+                request = Some(Request::SaveGcode);
+            }
+            discard(ui, &mut request);
+        });
         let text = "Check the size of the bed, the temperatures and the retraction before you \
                     print, and stay near the machine.";
         ui.label(RichText::new(tr(text)).small().color(theme::MUTED));
@@ -660,10 +966,15 @@ fn actions(ui: &mut Ui, studio: &Studio, is_current: bool) -> Option<Request> {
                 "Something changed after this result. Slice again to use it.",
             );
         }
-        let button = ui.add_enabled(obstacle.is_none(), theme::primary(&tr("Slice")));
-        if button.clicked() {
-            request = Some(Request::Slice);
-        }
+        ui.horizontal_wrapped(|ui| {
+            let button = ui.add_enabled(obstacle.is_none(), theme::primary(&tr("Slice")));
+            if button.clicked() {
+                request = Some(Request::Slice);
+            }
+            if studio.result().is_some() {
+                discard(ui, &mut request);
+            }
+        });
         if let Some(reason) = obstacle {
             ui.label(RichText::new(tr(reason)).color(theme::MUTED));
         }
@@ -674,6 +985,15 @@ fn actions(ui: &mut Ui, studio: &Studio, is_current: bool) -> Option<Request> {
         request = Some(Request::SaveJob);
     }
     request
+}
+
+/// The button that forgets the result.
+fn discard(ui: &mut Ui, request: &mut Option<Request>) {
+    let help = "Forgets the layers and the G-code, so that you can slice again";
+    let button = ui.button(tr("Discard result"));
+    if button.on_hover_text(tr(help)).clicked() {
+        *request = Some(Request::Discard);
+    }
 }
 
 fn totals(ui: &mut Ui, sliced: &Sliced) {

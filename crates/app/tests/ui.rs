@@ -336,12 +336,116 @@ fn a_warning_is_explained_and_marked_in_the_scene() {
     let [x, y, z] = place.position_mm;
     assert!(user.sees(&format!("X {x:.1}  Y {y:.1}  Z {z:.1} mm")));
     // Now the mark is in the middle of the scene, and tells what it is about.
-    let hint = format!("than requested\n{name}");
+    let hint = format!("than requested\n{name}\nAt 10.0 mm/s, the lowest speed");
     assert!(!user.sees(&hint));
     let at = middle(&user);
     user.harness.hover_at(at);
     user.harness.run_steps(60);
     assert!(user.sees(&hint));
+}
+
+#[test]
+fn a_result_is_discarded_and_made_again() {
+    let mut user = follow();
+    for run in 2..4 {
+        user.click("Discard result");
+        assert!(!user.sees("Download G-code") && !user.sees("Average speed"));
+        user.harness
+            .get_all_by_label("Slice")
+            .last()
+            .unwrap()
+            .click();
+        user.harness.run();
+        assert_eq!(user.asked.borrow().jobs.len(), run);
+        user.finish_job();
+        assert!(user.sees("Download G-code"));
+    }
+}
+
+#[test]
+fn the_real_model_takes_the_place_of_the_layers_below() {
+    let mut user = follow();
+    user.click("Whole layers");
+    user.write("Layer", "7");
+    let scene = |user: &User| {
+        let scene = user.harness.get_by_label("Scene of the printer");
+        scene.accesskit_node().description().unwrap()
+    };
+    assert_eq!(scene(&user), "layers 1 to 7 of 24");
+    user.click("Real model below");
+    assert_eq!(scene(&user), "layers 7 to 7 of 24");
+    user.click("Path");
+    assert_eq!(scene(&user), "layers 7 to 7 of 24");
+    user.click("Real model below");
+    assert_eq!(scene(&user), "layers 1 to 7 of 24");
+}
+
+#[test]
+fn warnings_can_be_hidden() {
+    let mut user = follow();
+    user.click("Whole layers");
+    let name = "The layer has less time to cool than requested";
+    assert!(user.sees(name));
+    user.click("Show the warnings");
+    assert!(!user.sees(name));
+    user.click("Show the warnings");
+    assert!(user.sees(name));
+}
+
+#[test]
+fn the_buttons_go_from_warning_to_warning() {
+    for unit in ["By time", "By segment"] {
+        let mut user = follow();
+        user.click(unit);
+        let sliced = slice(user.asked.borrow().jobs.last().unwrap(), &()).unwrap();
+        let preview = &sliced.preview;
+        // The list has them as one place, but each layer is a stop.
+        let stops = sliced.occurrences.iter().map(|one| {
+            let movement = preview.movement_near(&one.diagnostic);
+            (one.diagnostic.layer + 1, movement + 1)
+        });
+        let stops: Vec<_> = stops.collect();
+        let (first, last) = (stops[0], stops[stops.len() - 1]);
+        let total = stops.len();
+        assert!(total > 3 && last.0 - first.0 + 1 == total);
+        let count = preview.movements.len();
+        let segment = |number: usize| format!("{number} of {count}");
+        let warning = |number: usize| format!("Warning {number} of {total}");
+        let nowhere = format!("Warnings: {total}");
+        assert!(user.sees(&nowhere));
+        for (index, (layer, stop)) in stops.iter().enumerate() {
+            user.click("Next warning");
+            assert!(user.sees(&warning(index + 1)), "{layer}");
+            assert!(user.sees(&segment(*stop)), "{layer}");
+            assert!(user.sees(&format!("These numbers are those of layer {layer}.")));
+            assert!(!user.sees("Travel, without printing"));
+        }
+        // Only after the last one it goes to the end.
+        user.click("Next warning");
+        assert!(user.sees(&segment(count)) && user.sees(&nowhere));
+        for number in (1..=total).rev() {
+            user.click("Previous warning");
+            assert!(user.sees(&warning(number)), "{number}");
+        }
+        user.click("Previous warning");
+        assert!(user.sees(&segment(1)) && user.sees(&nowhere));
+
+        // From somewhere else, it is the next one from there.
+        let third = stops[2].0.to_string();
+        user.write("Layer", &third);
+        user.click("Next warning");
+        assert!(user.sees(&warning(3)));
+        user.write("Layer", "1");
+        user.write("Layer", &third);
+        user.click("Previous warning");
+        assert!(user.sees(&warning(2)));
+
+        // A warning of the list leads to its segment, also from the whole layers.
+        user.click("Whole layers");
+        user.click(&format!("Layers {} to {}", first.0, last.0));
+        assert!(user.sees("Average speed") && user.sees(&segment(first.1)));
+        assert!(user.sees("The settings ask for at least 8.0 s"));
+    }
 }
 
 /// Seconds between two frames, as on a usual screen.

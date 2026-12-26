@@ -11,7 +11,7 @@
 
 use super::arrangement::{Arrangement, Edge, Shape};
 use super::crossing::Crossing;
-use super::{Note, NoteKind, Resolved};
+use super::{Measured, Note, NoteKind, Resolved};
 use crate::geometry::algorithms::approach;
 use crate::geometry::{Curve, Curve2, Line, Part, Path2};
 use crate::primitives::{Point2, Tolerance};
@@ -96,11 +96,21 @@ struct Lifter<'a> {
 impl Lifter<'_> {
     /// Returns `None` if the loop is thinner than the tolerance.
     fn lift_loop(&self, edges: &[Edge], notes: &mut Vec<Note>, error: &mut f64) -> Option<Path2> {
-        let mut note = |kind, position| notes.push(Note { kind, position });
+        let mut note = |kind, position, measured| {
+            notes.push(Note {
+                kind,
+                position,
+                measured,
+            });
+        };
         let perimeter: f64 = edges.iter().map(|edge| edge.start.distance(edge.end)).sum();
         let area = area(edges);
         if area.abs() <= self.chord * perimeter {
-            note(NoteKind::DroppedLoop, edges[0].start);
+            let measured = (perimeter > 0.0).then(|| Measured {
+                value: area.abs() / perimeter,
+                limit: self.chord,
+            });
+            note(NoteKind::DroppedLoop, edges[0].start, measured);
             return None;
         }
 
@@ -121,8 +131,10 @@ impl Lifter<'_> {
             match meeting {
                 Meeting::Joined => {}
                 Meeting::Proven(error) => largest = largest.max(error),
-                Meeting::Unproven => doubts.push((NoteKind::UnprovenCrossing, vertex)),
-                Meeting::Loose => doubts.push((NoteKind::LooseJoint, vertex)),
+                Meeting::Unproven => {
+                    doubts.push((NoteKind::UnprovenCrossing, vertex, i, self.snapped))
+                }
+                Meeting::Loose => doubts.push((NoteKind::LooseJoint, vertex, i, self.max_gap())),
             }
         }
 
@@ -134,11 +146,17 @@ impl Lifter<'_> {
             gap <= self.max_gap() && (lifted_area - area).abs() <= 4.0 * self.chord * perimeter
         });
         if lifted.is_none() {
-            note(NoteKind::LostCurves, edges[0].start);
+            note(NoteKind::LostCurves, edges[0].start, None);
             return Some(polygon(edges));
         }
-        for (kind, vertex) in doubts {
-            note(kind, vertex);
+        for (kind, vertex, i, limit) in doubts {
+            let (run, next) = (&runs[i], &runs[(i + 1) % runs.len()]);
+            let ends = self.curve(run).zip(self.curve(next));
+            let measured = ends.map(|(a, b)| Measured {
+                value: a.point(run.to).distance(b.point(next.from)),
+                limit,
+            });
+            note(kind, vertex, measured);
         }
         *error = error.max(largest);
         lifted

@@ -69,6 +69,8 @@ const SAME: &[&str] = &[
     "diameter / 2",
     "top_diameter / 2",
     "{} · {} cm³",
+    "{} µm",
+    "{} mm",
     "{} × {} × {} mm",
     "{} · {} × {} mm",
     "X {}  Y {}  Z {} mm",

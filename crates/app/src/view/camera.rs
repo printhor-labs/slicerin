@@ -71,7 +71,7 @@ impl Camera {
     /// Moves sideways, so that the target follows the pointer. `height` is that of the
     /// picture, in points.
     pub fn pan(&mut self, right: f64, down: f64, height: f64) {
-        let scale = 2.0 * self.distance * SLOPE / height;
+        let scale = self.distance * Self::point_size(height);
         let shift = Vec3::new(-right * scale, down * scale, 0.0);
         self.target += self.rotation * shift;
     }
@@ -81,7 +81,14 @@ impl Camera {
         self.distance = (self.distance / factor).clamp(1.0, 50_000.0);
     }
 
-    fn position(&self) -> Point3 {
+    /// What a line one point wide measures at a distance of one, in mm. `height` is that of the
+    /// picture, in points.
+    pub fn point_size(height: f64) -> f64 {
+        2.0 * SLOPE / height.max(1.0)
+    }
+
+    /// Where it is, in the coordinates of the scene.
+    pub fn position(&self) -> Point3 {
         self.target + self.rotation * (Vec3::Z * self.distance)
     }
 

@@ -1,6 +1,7 @@
 //! The order of the beads and the travels between them.
 
 use serde::{Deserialize, Serialize};
+use slicerin_cam::monitor::Evidence;
 use slicerin_kernel::{
     Curve, Frame, Line, Location, Outline, Path2, Point2, Point3, Region2, Stretch, Vec3,
 };
@@ -223,8 +224,8 @@ impl<'a> Route<'a> {
         self.rooms = rooms;
     }
 
-    /// Ends a layer: makes it slower if it would not have enough time to cool down. Returns
-    /// whether it still has not.
+    /// Ends a layer: makes it slower if it would not have enough time to cool down. If it still
+    /// has not, returns an [`Evidence::ShortLayer`].
     ///
     /// The beads faster than some speed get that speed, so the slowest ones, which are those
     /// that can be seen, change last. If the beads above the speed `c` have a length `L` and
@@ -234,7 +235,7 @@ impl<'a> Route<'a> {
     /// # References
     ///
     /// - [Prusa: cooling](https://help.prusa3d.com/article/cooling_127569)
-    pub fn finish_layer(&mut self) -> bool {
+    pub fn finish_layer(&mut self) -> Option<Evidence> {
         let material = &self.settings.material;
         let retraction = self.settings.machine().retraction_time;
         let mut beads = Vec::new();
@@ -253,8 +254,14 @@ impl<'a> Route<'a> {
             .map(|(speed, length)| length / speed)
             .sum::<f64>();
         if rest <= 0.0 || beads.is_empty() {
-            return false;
+            return None;
         }
+        let printing = |speed: f64| {
+            let times = beads.iter().map(|bead| bead.1 / bead.0.min(speed));
+            times.sum::<f64>()
+        };
+        let required = material.min_layer_time_s;
+        let moving = required - rest - printing(f64::INFINITY);
         let mut length = 0.0;
         let mut limit = f64::INFINITY;
         for (index, bead) in beads.iter().enumerate() {
@@ -272,7 +279,14 @@ impl<'a> Route<'a> {
                 work.speed = work.speed.min(limit.max(slowest));
             }
         }
-        limit < slowest
+        (limit < slowest).then(|| Evidence::ShortLayer {
+            time_s: moving + printing(slowest),
+            moving_s: moving,
+            required_s: required,
+            length_mm: beads.iter().map(|bead| bead.1).sum(),
+            needed_mm_s: limit,
+            lowest_mm_s: slowest,
+        })
     }
 
     fn blow(&mut self, speed: f64) {

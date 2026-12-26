@@ -374,6 +374,31 @@ async function main(browser, server) {
   await press("Enter", "Enter", 13);
   await says("The G-code is ready");
   await picture("layers");
+  // What the graphics card draws besides the layers. Its errors appear in the console.
+  await showText(true);
+  await until(() => run(`Boolean(${named("Layer")})`), "there is a field for the layer");
+  // The field has a number already, so it is replaced.
+  await run(`(() => {
+    const field = ${named("Layer")};
+    field.focus();
+    field.value = "12";
+    field.dispatchEvent(new Event("change"));
+  })()`);
+  await sleep(200);
+  await showText(false);
+  await pressNamed("Real model below");
+  await pressNamed("Path");
+  await picture("model-below");
+  await pressNamed("Next warning");
+  await picture("warning");
+  await pressNamed("Real model below");
+  await pressNamed("Previous warning");
+  await pressNamed("Discard result");
+  await says("The result is discarded");
+  await run("document.getElementById('app').focus()");
+  await press("Enter", "Enter", 13);
+  await says("The G-code is ready");
+  check(true, "a result can be discarded and made again");
   await press("s", "KeyS", 83);
   const found = await downloaded("plate.gcode");
   const expected = join(folder, "expected.gcode");

@@ -9,7 +9,7 @@ use slicerin_motion::{Program, Verified, verify};
 
 use crate::document::{Document, Form, History, ObjectId};
 use crate::error::OperationError;
-use crate::operations::{Effect, Operation, PlanId, materials};
+use crate::operations::{Effect, Occurrence, Operation, PlanId, materials};
 use crate::recipe::ReadyScan;
 use crate::stages::{StageFile, motion_files};
 
@@ -34,6 +34,8 @@ pub(crate) struct Plan {
     pub settings: FdmSettings,
     /// The top of each layer, in mm.
     pub tops: Vec<f64>,
+    /// All its diagnostics.
+    pub occurrences: Vec<Occurrence>,
 }
 
 impl Plan {

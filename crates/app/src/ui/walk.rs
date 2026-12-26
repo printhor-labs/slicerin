@@ -1,6 +1,6 @@
 //! Following the path of the nozzle: where the user is, without any drawing.
 
-use slicerin_engine::{Moment, Preview, Tools};
+use slicerin_engine::{Moment, Point3, Preview, Tools};
 
 /// How the path advances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +102,44 @@ impl Walk {
         let range = preview.movements_of(self.layer);
         self.done = (range.start + 1).min(range.end);
         self.rest = 0.0;
+    }
+
+    /// Goes to where a movement of a layer is nearest to a point, or to its end if segments are
+    /// complete.
+    pub fn go_to_movement(
+        &mut self,
+        layer: usize,
+        movement: usize,
+        point: Point3,
+        preview: &Preview,
+    ) {
+        /// How exactly the place in the movement is found: one part of so many.
+        const PARTS: u32 = 100;
+        self.go_to_layer(layer, preview);
+        if let Some(found) = preview.movements.get(movement) {
+            // Never the ends, because these belong to the neighbours too.
+            let times = (1..PARTS).map(|part| {
+                let share = f64::from(part) / f64::from(PARTS);
+                let time = (1.0 - share) * found.start + share * found.end;
+                let nozzle = preview.position(preview.moment_at(time));
+                (nozzle.map_or(f64::INFINITY, |at| at.distance(point)), time)
+            });
+            let nearest = times.min_by(|a, b| a.0.total_cmp(&b.0));
+            self.time = nearest.map_or(found.start, |(_, time)| time);
+            self.done = movement + 1;
+        }
+    }
+
+    /// Goes to where the print starts.
+    pub fn go_to_start(&mut self, preview: &Preview) {
+        self.go_to_layer(0, preview);
+    }
+
+    /// Goes to where the print ends.
+    pub fn go_to_end(&mut self, preview: &Preview) {
+        self.go_to_layer(usize::MAX, preview);
+        self.time = times(preview, self.layer)[1];
+        self.done = preview.movements.len();
     }
 
     /// The place in the layer, and the size of the layer: seconds or segments.
@@ -320,6 +358,25 @@ mod tests {
         assert_eq!(walk.time, 1.0);
         walk.go_to_layer(1, &preview);
         assert_eq!((walk.time, walk.done), (2.0, 3));
+    }
+
+    #[test]
+    fn it_goes_to_a_movement_and_to_both_ends() {
+        let preview = preview();
+        for unit in [Unit::Time, Unit::Segments] {
+            let mut walk = Walk::default();
+            walk.measure_in(unit, &preview);
+            walk.go_to_movement(1, 2, Point3::new(25.0, 3.0, 0.0), &preview);
+            let moment = walk.moment(&preview);
+            let share = if unit == Unit::Time { 0.5 } else { 1.0 };
+            assert_eq!((walk.layer, moment.movement), (1, 2));
+            assert!((moment.share - share).abs() < 1e-6, "{}", moment.share);
+            assert!(!moment.is_waiting);
+            walk.go_to_end(&preview);
+            assert!(walk.is_at_end(&preview) && walk.layer == 1);
+            walk.go_to_start(&preview);
+            assert_eq!((walk.layer, walk.moment(&preview).movement), (0, 0));
+        }
     }
 
     #[test]

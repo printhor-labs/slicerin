@@ -6,7 +6,7 @@ use bytemuck::{Pod, Zeroable, cast_slice};
 use eframe::egui::{Color32, TextureId};
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu::{self, util::DeviceExt as _};
-use slicerin_engine::{MachineSettings, Moment, Point3, Preview, Vec3};
+use slicerin_engine::{MachineSettings, Moment, Point3, Preview, Rotation3, Vec3};
 
 use crate::theme;
 
@@ -41,7 +41,22 @@ pub enum Content {
         preview: Arc<crate::job::Sliced>,
         /// How it is shown.
         options: BeadOptions,
+        /// The parts that were sliced, cut where the last visible layer begins.
+        models: Vec<Shape>,
     },
+}
+
+/// From where the scene is seen.
+#[derive(Debug, Clone, Copy)]
+pub struct Seen {
+    /// The matrix from the scene to the picture.
+    pub projection: [[f32; 4]; 4],
+    /// Where the camera is.
+    pub eye: Point3,
+    /// The direction towards the light.
+    pub light: Vec3,
+    /// What a line one unit wide on the screen measures at a distance of one, in mm.
+    pub unit: f64,
 }
 
 impl Shape {
@@ -63,6 +78,8 @@ pub struct BeadOptions {
     pub speeds: [f32; 2],
     /// Whether movements without material are visible.
     pub travels: bool,
+    /// Whether the parts are there in the place of the layers below the last one.
+    pub shows_model: bool,
     /// What is done, if the user follows the path. The last layer ends there, and shows its
     /// movements without material.
     pub moment: Option<Moment>,
@@ -79,6 +96,7 @@ struct Uniforms {
     options: [f32; 4],
     top: [u32; 4],
     end: [f32; 4],
+    eye: [f32; 4],
 }
 
 /// Numbers on the graphics card, and what they were made from.
@@ -102,10 +120,14 @@ pub struct Renderer {
     group: wgpu::BindGroup,
     lines: wgpu::RenderPipeline,
     part: wgpu::RenderPipeline,
+    cut: wgpu::RenderPipeline,
+    arrows: wgpu::RenderPipeline,
     beads: wgpu::RenderPipeline,
     target: Option<Target>,
     texture: Option<TextureId>,
     bed: Option<([f64; 3], wgpu::Buffer, u32)>,
+    /// The arrows of all axes, and how many corners they have.
+    axes: Option<(wgpu::Buffer, u32)>,
     triangles: Vec<Loaded<Vec<[Point3; 3]>>>,
     /// The place and the colour of each part, and the numbers that they were made from.
     places: Option<(Vec<[f32; 7]>, wgpu::Buffer)>,
@@ -164,6 +186,24 @@ impl Renderer {
                 attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
                 shared: &wgpu::vertex_attr_array![2 => Float32x3, 3 => Float32x4],
             }),
+            arrows: pipeline(&Kind {
+                vertex: "arrow_vertex",
+                fragment: "lit_fragment",
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                step: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x4
+                ],
+                shared: &[],
+            }),
+            cut: pipeline(&Kind {
+                vertex: "cut_vertex",
+                fragment: "cut_fragment",
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                step: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                shared: &wgpu::vertex_attr_array![2 => Float32x3, 3 => Float32x4],
+            }),
             beads: pipeline(&Kind {
                 vertex: "bead_vertex",
                 fragment: "lit_fragment",
@@ -180,6 +220,7 @@ impl Renderer {
             target: None,
             texture: None,
             bed: None,
+            axes: None,
             triangles: Vec::new(),
             places: None,
             preview: None,
@@ -191,15 +232,14 @@ impl Renderer {
     pub fn draw(
         &mut self,
         size: [u32; 2],
-        projection: [[f32; 4]; 4],
-        light: Vec3,
+        seen: &Seen,
         machine: &MachineSettings,
         content: &Content,
     ) -> TextureId {
         let limit = self.state.device.limits().max_texture_dimension_2d;
         let size = size.map(|length| length.clamp(1, limit));
         let is_new = self.load(machine, content);
-        let uniforms = uniforms(projection, light, content);
+        let uniforms = uniforms(seen, content);
         let texture = self.prepare_target(size);
         if !is_new && self.drawn == Some((uniforms, size)) {
             return texture;
@@ -248,21 +288,26 @@ impl Renderer {
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..*count, 0..1);
         }
+        if let Some((arrows, count)) = &self.axes {
+            pass.set_pipeline(&self.arrows);
+            pass.set_vertex_buffer(0, arrows.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
         match (content, &self.preview) {
             (Content::Parts(shapes), _) => {
                 pass.set_pipeline(&self.part);
-                let Some((_, places)) = &self.places else {
-                    return;
-                };
-                for (index, (shape, loaded)) in shapes.iter().zip(&self.triangles).enumerate() {
-                    // The first instance is always zero, because WebGL has no other one.
-                    let first = (index * size_of::<[f32; 7]>()) as u64;
-                    pass.set_vertex_buffer(0, loaded.buffer.slice(..));
-                    pass.set_vertex_buffer(1, places.slice(first..));
-                    pass.draw(0..shape.triangles.len() as u32 * 3, 0..1);
-                }
+                self.encode_shapes(&mut pass, shapes);
             }
-            (Content::Beads { preview, options }, Some(loaded)) => {
+            (
+                Content::Beads {
+                    preview,
+                    options,
+                    models,
+                },
+                Some(loaded),
+            ) => {
+                pass.set_pipeline(&self.cut);
+                self.encode_shapes(&mut pass, models);
                 let [start, end] = pieces(&preview.preview, options);
                 if end > start {
                     // The first instance is always zero, because WebGL has no other one.
@@ -273,6 +318,19 @@ impl Renderer {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn encode_shapes(&self, pass: &mut wgpu::RenderPass, shapes: &[Shape]) {
+        let Some((_, places)) = &self.places else {
+            return;
+        };
+        for (index, (shape, loaded)) in shapes.iter().zip(&self.triangles).enumerate() {
+            // The first instance is always zero, because WebGL has no other one.
+            let first = (index * size_of::<[f32; 7]>()) as u64;
+            pass.set_vertex_buffer(0, loaded.buffer.slice(..));
+            pass.set_vertex_buffer(1, places.slice(first..));
+            pass.draw(0..shape.triangles.len() as u32 * 3, 0..1);
         }
     }
 
@@ -288,34 +346,23 @@ impl Renderer {
             let lines = bed(size);
             let count = (lines.len() / 7) as u32;
             self.bed = Some((size, self.buffer("bed", cast_slice(&lines)), count));
+            let length = axis_length(machine);
+            let arrows = AXES.into_iter().zip(theme::AXES);
+            let arrows: Vec<f32> = arrows
+                .flat_map(|(axis, color)| arrow(axis, length, color))
+                .collect();
+            let count = (arrows.len() / ARROW_NUMBERS) as u32;
+            self.axes = Some((self.buffer("axes", cast_slice(&arrows)), count));
             is_new = true;
         }
         match content {
-            Content::Parts(shapes) => {
-                let mut old = std::mem::take(&mut self.triangles);
-                for shape in shapes {
-                    let is_same = |old: &Loaded<_>| Arc::ptr_eq(&old.source, &shape.triangles);
-                    let loaded = match old.iter().position(is_same) {
-                        Some(index) => old.swap_remove(index),
-                        None => {
-                            let numbers = surface(&shape.triangles);
-                            is_new = true;
-                            Loaded {
-                                source: Arc::clone(&shape.triangles),
-                                buffer: self.buffer("part", cast_slice(&numbers)),
-                            }
-                        }
-                    };
-                    self.triangles.push(loaded);
+            Content::Parts(shapes) => is_new |= self.load_shapes(shapes),
+            Content::Beads {
+                preview, models, ..
+            } => {
+                if !models.is_empty() {
+                    is_new |= self.load_shapes(models);
                 }
-                let places: Vec<_> = shapes.iter().map(Shape::numbers).collect();
-                if self.places.as_ref().is_none_or(|(old, _)| *old != places) {
-                    let buffer = self.buffer("places", cast_slice(&places));
-                    self.places = Some((places, buffer));
-                    is_new = true;
-                }
-            }
-            Content::Beads { preview, .. } => {
                 let loaded = self.preview.as_ref();
                 if loaded.is_none_or(|old| !Arc::ptr_eq(&old.source, preview)) {
                     self.preview = Some(Loaded {
@@ -325,6 +372,34 @@ impl Renderer {
                     is_new = true;
                 }
             }
+        }
+        is_new
+    }
+
+    /// Copies the parts that are not on the graphics card. Returns whether something changed.
+    fn load_shapes(&mut self, shapes: &[Shape]) -> bool {
+        let mut is_new = false;
+        let mut old = std::mem::take(&mut self.triangles);
+        for shape in shapes {
+            let is_same = |old: &Loaded<_>| Arc::ptr_eq(&old.source, &shape.triangles);
+            let loaded = match old.iter().position(is_same) {
+                Some(index) => old.swap_remove(index),
+                None => {
+                    let numbers = surface(&shape.triangles);
+                    is_new = true;
+                    Loaded {
+                        source: Arc::clone(&shape.triangles),
+                        buffer: self.buffer("part", cast_slice(&numbers)),
+                    }
+                }
+            };
+            self.triangles.push(loaded);
+        }
+        let places: Vec<_> = shapes.iter().map(Shape::numbers).collect();
+        if self.places.as_ref().is_none_or(|(old, _)| *old != places) {
+            let buffer = self.buffer("places", cast_slice(&places));
+            self.places = Some((places, buffer));
+            is_new = true;
         }
         is_new
     }
@@ -467,20 +542,27 @@ fn rgba(color: Color32) -> [f32; 4] {
     color.to_array().map(|part| f32::from(part) / 255.0)
 }
 
-fn uniforms(projection: [[f32; 4]; 4], light: Vec3, content: &Content) -> Uniforms {
+fn uniforms(seen: &Seen, content: &Content) -> Uniforms {
+    let (light, eye) = (seen.light, seen.eye);
     let mut uniforms = Uniforms {
-        projection,
+        projection: seen.projection,
         light: [light.x as f32, light.y as f32, light.z as f32, 0.0],
         kinds: theme::KINDS.map(rgba),
         speeds: theme::SPEEDS.map(rgba),
         options: [0.0; 4],
         top: [0; 4],
-        end: [1.0, 0.0, 0.0, 0.0],
+        end: [1.0, seen.unit as f32, 0.0, 0.0],
+        eye: [eye.x as f32, eye.y as f32, eye.z as f32, 0.0],
     };
     match content {
         Content::Parts(_) => {}
-        Content::Beads { preview, options } => {
+        Content::Beads {
+            preview, options, ..
+        } => {
+            uniforms.eye[3] = preview.preview.floor(options.layers[1]) as f32;
             let flag = |is_on| if is_on { 1.0 } else { 0.0 };
+            // The shader does not need it, but it tells that the last picture is not right.
+            uniforms.end[2] = flag(has_model(&preview.preview, options));
             let [slow, fast] = options.speeds;
             uniforms.options = [slow, fast, flag(options.by_speed), flag(options.travels)];
             let [start, end] = pieces(&preview.preview, options);
@@ -493,6 +575,11 @@ fn uniforms(projection: [[f32; 4]; 4], light: Vec3, content: &Content) -> Unifor
         }
     }
     uniforms
+}
+
+/// Whether the parts are visible below the last layer. Below the first one there is nothing.
+pub fn has_model(preview: &Preview, options: &BeadOptions) -> bool {
+    options.shows_model && options.layers[1] > 0 && preview.floor(options.layers[1]) > 0.0
 }
 
 /// The pieces that are visible: the first one, and the one after the last.
@@ -529,6 +616,72 @@ fn surface(triangles: &[[Point3; 3]]) -> Vec<f32> {
     numbers
 }
 
+/// The directions of the arrows at the origin, in the order of [`theme::AXES`].
+pub const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
+
+/// The length of the arrows at the origin, in mm. It grows with the bed, so that they are as
+/// visible on a large machine as on a small one.
+pub fn axis_length(machine: &MachineSettings) -> f64 {
+    0.14 * machine.bed_width_mm.max(machine.bed_depth_mm)
+}
+
+/// How many numbers describe a corner of an [`arrow`].
+const ARROW_NUMBERS: usize = 13;
+
+/// An arrow from the origin: a surface of revolution around `axis`, with a cone at its end.
+///
+/// It is as thick on the screen from near as from far, so each corner has a point on the axis in
+/// mm, its distance from there in units of the screen ([`Seen::unit`]), its normal and its colour.
+///
+/// # References
+///
+/// - [Surface of revolution](https://en.wikipedia.org/wiki/Surface_of_revolution)
+fn arrow(axis: Vec3, length: f64, color: Color32) -> Vec<f32> {
+    const SIDES: u32 = 24;
+    /// Half the width of the shaft, which is four times as wide as a line of the grid.
+    const SHAFT: f64 = 2.0;
+    /// Half the width of the head and its length.
+    const HEAD: [f64; 2] = [6.0, 18.0];
+    // From the origin to the tip: a point of the axis in mm, and in units of the screen how far
+    // from it along the axis and to the side.
+    let profile = [
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, SHAFT),
+        (length, -HEAD[1], SHAFT),
+        (length, -HEAD[1], HEAD[0]),
+        (length, 0.0, 0.0),
+    ];
+    // The next axis is perpendicular to this one.
+    let across = Vec3::new(axis.z, axis.x, axis.y);
+    let color = rgba(color);
+    let mut numbers = Vec::new();
+    for ends in profile.windows(2) {
+        // The normal is that of the line of the profile. Along the shaft, there is no slope.
+        let slope = if ends[0].0 == ends[1].0 {
+            ends[1].1 - ends[0].1
+        } else {
+            1.0
+        };
+        let wider = ends[1].2 - ends[0].2;
+        for side in 0..SIDES {
+            let corner = |end: usize, side: u32| {
+                let angle = std::f64::consts::TAU * f64::from(side % SIDES) / f64::from(SIDES);
+                let turn = Rotation3::from_axis_angle(axis, angle).unwrap_or(Rotation3::IDENTITY);
+                let out = turn * across;
+                let (at, along, radius) = ends[end];
+                let normal = (out * slope - axis * wider).normalized().unwrap_or(out);
+                let vectors = [axis * at, axis * along + out * radius, normal];
+                let vectors = vectors.map(|v| [v.x as f32, v.y as f32, v.z as f32]);
+                vectors.into_iter().flatten().chain(color)
+            };
+            for (end, next) in [(0, 0), (0, 1), (1, 0), (0, 1), (1, 1), (1, 0)] {
+                numbers.extend(corner(end, side + next));
+            }
+        }
+    }
+    numbers
+}
+
 /// The lines of the bed and of the space above it: position and colour of each end.
 fn bed([width, depth, height]: [f64; 3]) -> Vec<f32> {
     let mut lines = Vec::new();
@@ -539,11 +692,7 @@ fn bed([width, depth, height]: [f64; 3]) -> Vec<f32> {
             lines.extend([r, g, b, opacity]);
         }
     };
-    let (axes, border) = (theme::AXES, theme::BORDER_HOVER);
-    // Drawn first, so that they are not behind the grid.
-    line([[0.0; 3], [GRID * 2.0, 0.0, 0.0]], axes[0], 1.0);
-    line([[0.0; 3], [0.0, GRID * 2.0, 0.0]], axes[1], 1.0);
-    line([[0.0; 3], [0.0, 0.0, GRID * 2.0]], axes[2], 1.0);
+    let border = theme::BORDER_HOVER;
     for z in [0.0, height] {
         let opacity = if z == 0.0 { 1.0 } else { 0.45 };
         for y in [0.0, depth] {
@@ -579,4 +728,78 @@ fn bed([width, depth, height]: [f64; 3]) -> Vec<f32> {
         );
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    use super::*;
+
+    #[test]
+    fn the_picture_changes_with_the_model_below() {
+        let sliced = crate::job::slice(&crate::job::tests::job(), &()).unwrap();
+        let preview = Arc::new(sliced);
+        let seen = Seen {
+            projection: [[0.0; 4]; 4],
+            eye: Point3::ORIGIN,
+            light: Vec3::Z,
+            unit: 1.0,
+        };
+        let look = |layer: usize, shows_model: bool| {
+            let options = BeadOptions {
+                layers: [layer, layer],
+                by_speed: false,
+                speeds: [0.0, 1.0],
+                travels: false,
+                shows_model,
+                moment: None,
+            };
+            let content = Content::Beads {
+                preview: Arc::clone(&preview),
+                options,
+                models: Vec::new(),
+            };
+            let has_model = has_model(&preview.preview, &options);
+            (has_model, uniforms(&seen, &content))
+        };
+        // The same layer with and without the model is not the same picture.
+        let ((with, one), (without, other)) = (look(5, true), look(5, false));
+        assert!(with && !without && one != other);
+        // Nothing lies below the first layer, also before it begins.
+        assert!(!look(0, true).0);
+        assert!(look(0, true).1 == look(0, false).1);
+    }
+
+    #[test]
+    fn an_arrow_is_closed_and_points_along_its_axis() {
+        for axis in AXES {
+            let numbers = arrow(axis, 100.0, Color32::WHITE);
+            // One unit of the screen is one mm.
+            let corners = numbers.chunks(ARROW_NUMBERS).map(|corner| {
+                let vector = |i: usize| {
+                    let [x, y, z] = [0, 1, 2].map(|axis| f64::from(corner[i + axis]));
+                    Vec3::new(x, y, z)
+                };
+                (vector(0) + vector(3), vector(6))
+            });
+            let corners: Vec<_> = corners.collect();
+            // The divergence theorem: it is only the volume if all triangles face outwards.
+            let volumes = corners.chunks(3).map(|triangle| {
+                let [a, b, c] = [triangle[0], triangle[1], triangle[2]];
+                let across = (b.0 - a.0).cross(c.0 - a.0);
+                assert!(across.norm() < 1e-6 || across.dot(a.1) > 0.0);
+                a.0.dot(b.0.cross(c.0)) / 6.0
+            });
+            let volume: f64 = volumes.sum();
+            let expected = std::f64::consts::PI * (4.0 * 82.0 + 36.0 * 18.0 / 3.0);
+            assert!(
+                (volume / expected - 1.0).abs() < 0.02,
+                "{volume} {expected}"
+            );
+            let along = corners.iter().map(|corner| corner.0.dot(axis));
+            assert_eq!(along.fold(0.0, f64::max), 100.0);
+        }
+    }
 }

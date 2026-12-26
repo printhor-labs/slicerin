@@ -427,6 +427,9 @@ fn read_job(message: &Array) -> Option<Job> {
     })
 }
 
+/// Where the diagnostics are in the message with a result, after what [`read_result`] reads first.
+const OCCURRENCES: u32 = 9;
+
 fn read_result(message: &Array) -> Option<Sliced> {
     let gcode: Uint8Array = message.get(3).dyn_into().ok()?;
     let pieces: Float32Array = message.get(4).dyn_into().ok()?;
@@ -457,6 +460,7 @@ fn read_result(message: &Array) -> Option<Sliced> {
         speed,
     });
     Some(Sliced {
+        occurrences: serde_json::from_str(&message.get(OCCURRENCES).as_string()?).ok()?,
         summary: serde_json::from_str(&message.get(2).as_string()?).ok()?,
         preview: Preview {
             pieces: pieces.to_vec(),
@@ -573,6 +577,8 @@ fn send_result(
     sliced: &Sliced,
 ) -> Result<(), JsValue> {
     let summary = serde_json::to_string(&sliced.summary).map_err(|error| error.to_string())?;
+    let occurrences = serde_json::to_string(&sliced.occurrences);
+    let occurrences = occurrences.map_err(|error| error.to_string())?;
     let gcode = Uint8Array::from(&sliced.gcode[..]);
     let pieces = Float32Array::from(&sliced.preview.pieces[..]);
     let layers = Uint32Array::from(&sliced.preview.layers[..]);
@@ -613,6 +619,7 @@ fn send_result(
         buffers.push(&list.buffer());
         message.push(&list);
     }
+    message.push(&occurrences.into());
     scope.post_message_with_transfer(&message, &buffers)
 }
 

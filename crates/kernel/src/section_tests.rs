@@ -180,9 +180,14 @@ fn small_cracks_are_closed_and_large_ones_reported() {
     };
     let small = &cut(&with_crack(0.008), &FLOOR, &[4.0])[0];
     assert_eq!(kinds(small), [NoteKind::ClosedGap]);
+    let measured = |section: &Resolved| section.notes[0].measured.unwrap();
+    let gap = measured(small);
+    assert!(gap.value > 0.0 && gap.value <= gap.limit, "{gap:?}");
     assert_close!(area(small), 100.0, 0.1);
     let large = &cut(&with_crack(1.0), &FLOOR, &[4.0])[0];
     assert_eq!(kinds(large), [NoteKind::OpenBoundary; 2]);
+    let gap = measured(large);
+    assert!(gap.value > gap.limit, "{gap:?}");
     assert!(large.region.is_empty());
 }
 

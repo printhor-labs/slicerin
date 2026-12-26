@@ -53,28 +53,44 @@ pub struct Note {
     pub kind: NoteKind,
     /// Where.
     pub position: Point2,
+    /// The number that decided it, if there is a single one.
+    pub measured: Option<Measured>,
+}
+
+/// The number that decided a [`Note`]. [`NoteKind`] says what it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measured {
+    /// What was found, in mm.
+    pub value: f64,
+    /// The tolerance that it was compared with, in mm.
+    pub limit: f64,
 }
 
 /// What may happen in a [`Note`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoteKind {
     /// Two curves that touch or almost coincide have no well-defined intersection,
-    /// so a small gap remains between them.
+    /// so a small gap remains between them. It is measured, and the limit is the largest one
+    /// that a loop may have.
     LooseJoint,
     /// Two curves were cut where they seem to cross, but it could not be proven that
     /// they cross there exactly once. They are almost parallel, or one of them turns
-    /// very tightly.
+    /// very tightly. The distance between both at the cut is measured, and the limit is the
+    /// one up to which they count as touching.
     UnprovenCrossing,
     /// A part or a hole thinner than about twice the tolerance was left out. This is
-    /// normal where the boundaries of both regions coincide.
+    /// normal where the boundaries of both regions coincide. Its area divided by its
+    /// perimeter is measured, which is about half the width.
     DroppedLoop,
     /// The original curves could not be recovered, so this loop is a polygon.
+    /// Nothing is measured, because there are several reasons.
     LostCurves,
     /// The surface of a solid has a gap here, at most as wide as the `fit` tolerance.
-    /// The section closes it.
+    /// The section closes it. Its width is measured.
     ClosedGap,
     /// The surface of a solid ends here. The line of the section that starts or ends
-    /// here does not enclose an area, so it was left out.
+    /// here does not enclose an area, so it was left out. The distance between its two ends is
+    /// measured, and the limit is that of a [`ClosedGap`](Self::ClosedGap).
     OpenBoundary,
 }
 

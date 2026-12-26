@@ -250,10 +250,13 @@ impl Preparation {
                 route.print(tasks, top);
             }
         }
-        if route.finish_layer() {
+        if let Some(short) = route.finish_layer() {
             let start = section.loops().next().map(Path2::start);
             let position = start.unwrap_or(Point2::ORIGIN);
-            monitor.diagnostic(Diagnostic::new(DiagnosticCode::ShortLayer, index, position));
+            monitor.diagnostic(Diagnostic {
+                evidence: Some(short),
+                ..Diagnostic::new(DiagnosticCode::ShortLayer, index, position)
+            });
         }
         is_part
     }
@@ -335,7 +338,7 @@ fn cut(
             let round = region.with_arcs(arc_tolerance, input.tolerance);
             let round = round.map_err(failed)?;
             for note in notes.into_iter().chain(round.notes) {
-                monitor.diagnostic(Diagnostic::new(note.kind.into(), layer, note.position));
+                monitor.diagnostic(Diagnostic::from_note(note, layer));
             }
             all = if all.is_empty() {
                 round.region
@@ -376,7 +379,7 @@ pub mod testing {
 mod tests {
     use std::cell::{Cell, RefCell};
 
-    use slicerin_cam::monitor::Severity;
+    use slicerin_cam::monitor::{Evidence, Severity};
     use slicerin_kernel::Curve as _;
     use slicerin_motion::{Statistics, verify};
     #[cfg(target_arch = "wasm32")]
@@ -530,6 +533,24 @@ mod tests {
         planned(&cube(2.0), &settings, &recorder).unwrap();
         let found = recorder.diagnostics.borrow();
         assert!(found.iter().all(|d| d.code == DiagnosticCode::ShortLayer) && !found.is_empty());
+        for short in found.iter() {
+            let Some(Evidence::ShortLayer {
+                time_s,
+                moving_s,
+                required_s,
+                length_mm,
+                needed_mm_s,
+                lowest_mm_s,
+            }) = short.evidence
+            else {
+                panic!("{short:?}");
+            };
+            assert!(time_s < required_s && needed_mm_s < lowest_mm_s);
+            assert!(moving_s >= 0.0);
+            // All beads are printed at the lowest speed, or at the one that would be needed.
+            assert!((moving_s + length_mm / lowest_mm_s - time_s).abs() < 1e-9);
+            assert!((moving_s + length_mm / needed_mm_s - required_s).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -662,6 +683,10 @@ mod tests {
                 .all(|side| (side - 0.2).abs() < 1e-6)
         );
         assert_eq!((piece.is_printed, piece.joins), (false, Some(11)));
+        let Some(Evidence::Floating { area_mm2, bead_mm }) = floating.evidence else {
+            panic!("{floating:?}");
+        };
+        assert!((area_mm2 - 0.04).abs() < 1e-6 && bead_mm == 0.45);
         assert_eq!(severity, Severity::Harmless);
         // A large piece that is connected four layers later.
         let block = [[7.0, 0.0, 2.0], [12.0, 5.0, 3.0]];
@@ -801,6 +826,19 @@ mod tests {
                 .iter()
                 .all(|d| d.code == DiagnosticCode::ThinFeature)
         );
+        // The blade is 10 mm long and 0.3 mm wide. The wall of the block covers a little of it.
+        let Some(Evidence::Thin {
+            area_mm2,
+            width_mm,
+            limit_mm2,
+            ..
+        }) = diagnostics[1].evidence
+        else {
+            panic!("{:?}", diagnostics[1]);
+        };
+        assert!((2.8..=3.0).contains(&area_mm2), "{area_mm2}");
+        assert!((width_mm - 0.3).abs() < 0.01, "{width_mm}");
+        assert!((limit_mm2 - 0.45 * 0.45).abs() < 1e-12);
 
         let result = planned(&boxes(&[blade]), &FdmSettings::default(), &());
         assert_eq!(result, Err(PlanError::Nothing { width: 0.45 }));

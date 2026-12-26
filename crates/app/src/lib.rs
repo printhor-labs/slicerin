@@ -42,7 +42,10 @@ use saved::SavedSettings;
 use studio::{Status, Studio};
 use ui::chat::{ChatPage, ChatRequest};
 use ui::saved::{SavedPage, SavedRequest};
-use ui::{Editor, ModelPage, ModelRequest, Page, ResultPage, Room, result::Request};
+use ui::{
+    Editor, ModelPage, ModelRequest, Page, ResultPage, Room,
+    result::{Focus, Request},
+};
 use view::{Layers, View};
 
 /// The icon, 192 pixels wide.
@@ -882,7 +885,8 @@ impl SlicerinApp {
                 return;
             }
             Page::Result => {
-                if let Some(request) = self.result_page.show(ui, &mut self.studio) {
+                let room = Room::of(ui.ctx().content_rect().size());
+                if let Some(request) = self.result_page.show(ui, &mut self.studio, room) {
                     self.perform(request);
                 }
                 return;
@@ -912,6 +916,11 @@ impl SlicerinApp {
                 self.answer_waiting(Err("the user cancelled the calculation".to_owned()));
                 self.host.cancel();
                 self.studio.cancel();
+            }
+            Request::Discard => {
+                self.studio.discard_result();
+                // It may have been near a warning.
+                self.view.fit(&self.studio);
             }
             Request::SaveGcode => {
                 let is_current = self.studio.is_result_current();
@@ -955,15 +964,21 @@ impl SlicerinApp {
             options,
             marks: &marks,
         });
-        if let Some((center, radius)) = self.result_page.take_focus() {
-            self.view.focus(center, radius);
+        match self.result_page.take_focus() {
+            Some(Focus::Place(center, radius)) => self.view.focus(center, radius),
+            Some(Focus::Everything) => self.view.fit(&self.studio),
+            None => {}
         }
-        let (rect, pressed) = self.view.show(ui, &mut self.studio, layers);
-        if let Some((place, sliced)) = pressed.zip(sliced.as_ref()) {
-            self.result_page.reveal(place, sliced);
-            ui.ctx().request_repaint();
+        let (response, pointed) = self.view.show(ui, &mut self.studio, layers);
+        if let Some((place, sliced)) = pointed.zip(sliced.as_ref()) {
+            if response.clicked() {
+                self.result_page.reveal(place, sliced);
+                ui.ctx().request_repaint();
+            }
+            let explain = |ui: &mut Ui| ui::result::explain(ui, place, sliced);
+            response.clone().on_hover_ui_at_pointer(explain);
         }
-        let corner = rect.shrink(12.0);
+        let corner = response.rect.shrink(12.0);
         let mut over = ui.new_child(egui::UiBuilder::new().max_rect(corner));
         over.horizontal_wrapped(|ui| {
             if room != Room::Wide {

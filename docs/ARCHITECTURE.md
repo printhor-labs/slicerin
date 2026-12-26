@@ -600,9 +600,11 @@ points. Third-party types never appear in a public API of `kernel`.
   JSON and as SVG with real curves, control points and direction arrows.
 - **Reproducible jobs.** A job file contains the settings and a reference to the input. A bug seen in the browser can be
   exported and replayed with the CLI.
-- **Diagnostics are data.** Each one carries a code, a layer, a position and, if it has one, a size, so the UI, CLI and
-  tests show the same thing. `engine` groups them into places, with the cause, the advice and whether they affect the
-  print (`Severity`), and `app` marks the places in the scene.
+- **Diagnostics are data.** Each one carries a code, a layer, a position, the numbers that it was decided with
+  (`Evidence`) and, if it has one, a size, so the UI, CLI and tests show the same thing. `engine` groups them into places, with the cause, the advice and whether they affect the
+  print (`Severity`), and `app` marks the places in the scene and
+  follows the path to the movement that each one is about (`Session::occurrences`,
+  `Preview::movement_near`).
 - **In the browser**, a panic hook and `tracing` write to the console, and debug builds keep symbols.
 
 ## 10. Testing

@@ -8,9 +8,9 @@ use slicerin_engine::{
     AdjustSettings, Alternative, ArrangeObjects, Bytes, ChangeSettings, CompareAlternatives,
     CreateDocument, DrawLayer, DrawObjects, Effect, FdmSettings, ImportModel, InspectObject,
     LayObject, ListObjects, Measurements, Monitor, NewPlacement, ObjectId, OpenJob, OperationError,
-    PlaceObject, Placement, PlanId, PlanObjects, Preview, RedoChange, RemoveObject, SaveJob,
-    SectionObject, Session, SuggestOrientations, TurnObject, UndoChange, VerifyPlan, WriteGcode,
-    catalogue,
+    PlaceObject, Placement, PlanId, PlanObjects, Point2, Preview, RedoChange, RemoveObject,
+    SaveJob, SectionObject, Session, SuggestOrientations, TurnObject, UndoChange, VerifyPlan,
+    WriteGcode, catalogue,
 };
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -308,6 +308,52 @@ fn an_object_is_moved_turned_and_scaled() {
     };
     assert!((middle(0) - 140.0).abs() < 1e-3, "{}", middle(0));
     assert!((middle(1) - 90.0).abs() < 1e-3, "{}", middle(1));
+}
+
+#[test]
+fn a_diagnostic_leads_to_a_bead_of_its_layer() {
+    let mut session = Session::default();
+    import(&mut session, "a.stl");
+    let plan = session.run(&PlanObjects::default(), &()).unwrap();
+    let preview = session.preview(plan.plan).unwrap();
+    let occurrences = session.occurrences(plan.plan).unwrap();
+    // Many layers are too short. That is one place, but each layer has its own occurrence.
+    assert_eq!(plan.diagnostics[0].places.len(), 1);
+    let place = &plan.diagnostics[0].places[0];
+    assert_eq!(occurrences.len(), place.last_layer + 1 - place.first_layer);
+    assert!(occurrences.len() > 1);
+    let bead = |movement: usize| {
+        let piece = preview.movements[movement].pieces as usize - 1;
+        let numbers = &preview.pieces[piece * Preview::STRIDE..][..Preview::STRIDE];
+        assert!(numbers[9] < Preview::TRAVEL as f32);
+        numbers.to_vec()
+    };
+    for (layer, occurrence) in (place.first_layer - 1..).zip(occurrences) {
+        let found = occurrence.diagnostic;
+        assert_eq!((found.layer, occurrence.place), (layer, Some(0)));
+        assert!(found.evidence.is_some());
+        // It is a corner of the outline: the outer wall is the nearest bead.
+        let movement = preview.movement_near(&found);
+        assert!(preview.movements_of(layer).contains(&movement));
+        assert_eq!(bead(movement)[9], 0.0, "layer {layer}");
+        let ends = [preview.floor(layer), preview.top(layer)];
+        for (end, count) in ends.into_iter().zip(layer..) {
+            assert!((end - 0.2 * count as f64).abs() < 1e-5, "{end}");
+        }
+    }
+    // Something else is nearer to the middle, but only the infill is inside.
+    let mut found = occurrences[occurrences.len() - 1].diagnostic;
+    let mut movements = preview.movements_of(found.layer);
+    let infill = movements.find(|movement| {
+        let piece = preview.movements[*movement].pieces as usize - 1;
+        let kind = preview.pieces[piece * Preview::STRIDE + 9];
+        preview.length(*movement) > 0.5 && (kind == 2.0 || kind == 3.0)
+    });
+    let inside = bead(infill.unwrap());
+    let middle = [0, 1].map(|axis| f64::from(inside[axis] + inside[axis + 3]) / 2.0);
+    found.position = Point2::new(middle[0], middle[1]);
+    found.size = Some([0.02, 0.02]);
+    assert_eq!(Some(preview.movement_near(&found)), infill);
 }
 
 #[test]

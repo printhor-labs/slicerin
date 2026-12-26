@@ -206,6 +206,8 @@ The physical prints are left for the end; see [Printed tests](#printed-tests).
 - [x] Export a job file that the CLI can replay.
 - [x] Follow the path of the nozzle: by time, drawing each segment gradually, or segment by segment; with the state of the
       tools and the average speed.
+- [x] Warnings with the numbers behind them, which can be hidden and lead to their segment of the path; discard a result.
+- [x] The real model, cut open where the layer below the visible one ends, to compare it with the filament of that layer.
 - [ ] Parity test and headless browser smoke test in CI. Both exist and pass locally (`tests/browser/smoke.mjs`); CI has not
       run yet.
 - [ ] Deployment as a static site. The workflow for GitHub Pages is ready (`.github/workflows/pages.yml`), but has not

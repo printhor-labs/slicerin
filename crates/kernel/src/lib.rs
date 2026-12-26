@@ -63,7 +63,7 @@ mod solid_tests;
 #[cfg(test)]
 mod testing;
 
-pub use boolean::{HatchLine, Note, NoteKind, RegionError, Resolved};
+pub use boolean::{HatchLine, Measured, Note, NoteKind, RegionError, Resolved};
 pub use distance::{MiddleLine, Outline, Stretch};
 pub use geometry::{
     Arc2, Arc3, Assembled, Bezier, Curve, Curve2, Curve3, Defect, FittedPath, InvalidNurbs,

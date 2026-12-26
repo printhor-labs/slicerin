@@ -4,7 +4,7 @@ use std::fmt;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use slicerin_kernel::{NoteKind, Path2, Point2};
+use slicerin_kernel::{Note, NoteKind, Path2, Point2};
 
 /// Follows a planner while it works. All methods do nothing by default, so `()` is a
 /// monitor that ignores everything.
@@ -57,6 +57,57 @@ pub struct Diagnostic {
     pub size: Option<[f64; 2]>,
     /// More about a piece that starts in the air.
     pub floating: Option<FloatingPiece>,
+    /// The numbers that it was decided with.
+    pub evidence: Option<Evidence>,
+}
+
+/// The numbers that a [`Diagnostic`] was decided with: what was found, and what it was compared
+/// with.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Evidence {
+    /// A distance of the outline and the tolerance that it was compared with.
+    Distance {
+        /// What was found, in mm. For an open surface, the distance between both ends of the
+        /// line; for a closed gap or a loose joint, its width; for a crossing, the distance
+        /// between both curves; for a dropped detail, its area divided by its perimeter.
+        found_mm: f64,
+        /// The tolerance, in mm.
+        limit_mm: f64,
+    },
+    /// A place that stays empty because it is too thin.
+    Thin {
+        /// Its area, in mm².
+        area_mm2: f64,
+        /// The width of a rectangle with the same area and perimeter, in mm.
+        width_mm: f64,
+        /// The narrowest bead that the settings allow in this layer, in mm.
+        narrowest_bead_mm: f64,
+        /// Smaller places are not reported: the square of the usual bead, in mm².
+        limit_mm2: f64,
+    },
+    /// A piece without anything below.
+    Floating {
+        /// Its area, in mm². None of it lies on the layer below.
+        area_mm2: f64,
+        /// The width of the usual bead, in mm.
+        bead_mm: f64,
+    },
+    /// A layer that is too short to cool. The times do not include the acceleration.
+    ShortLayer {
+        /// How long it takes at the lowest allowed speed, in seconds.
+        time_s: f64,
+        /// The part of that time in which nothing is printed, in seconds.
+        moving_s: f64,
+        /// The least time that the settings ask for, in seconds.
+        required_s: f64,
+        /// The length of everything that is printed, in mm.
+        length_mm: f64,
+        /// The speed that would take the required time, in mm/s.
+        needed_mm_s: f64,
+        /// The lowest speed that the settings allow, in mm/s.
+        lowest_mm_s: f64,
+    },
 }
 
 /// What happens with a piece of a layer that has nothing below.
@@ -95,6 +146,18 @@ impl Diagnostic {
             position,
             size: None,
             floating: None,
+            evidence: None,
+        }
+    }
+
+    /// The diagnostic for a note about the section of a layer.
+    pub fn from_note(note: Note, layer: usize) -> Self {
+        Self {
+            evidence: note.measured.map(|measured| Evidence::Distance {
+                found_mm: measured.value,
+                limit_mm: measured.limit,
+            }),
+            ..Self::new(note.kind.into(), layer, note.position)
         }
     }
 

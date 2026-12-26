@@ -14,8 +14,11 @@ struct Scene {
     // The first piece of the layer that is highlighted, the number of pieces, and whether the
     // travels of that layer are visible in any case.
     top: vec4<u32>,
-    // How much of the last piece is done.
+    // How much of the last piece is done, and what one unit of the screen measures at a distance
+    // of one. The third number is whether the parts are visible below the layer.
     end: vec4<f32>,
+    // Where the camera is, and the height at which the parts are cut.
+    eye: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> scene: Scene;
@@ -56,6 +59,64 @@ fn part_vertex(
 
 @fragment
 fn lit_fragment(in: Varying) -> @location(0) vec4<f32> {
+    return vec4(lit(in.color.rgb, in.normal), in.color.a);
+}
+
+// The arrows of the axes are as thick on the screen from near as from far. For a point in front of
+// the camera, W is its distance.
+@vertex
+fn arrow_vertex(
+    @location(0) at: vec3<f32>,
+    @location(1) from_there: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) color: vec4<f32>,
+) -> Varying {
+    let distance = max((scene.projection * vec4(at, 1.0)).w, 0.0);
+    let place = at + from_there * distance * scene.end.y;
+    return Varying(scene.projection * vec4(place, 1.0), color, normal);
+}
+
+struct CutVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) normal: vec3<f32>,
+    // Inside the triangle also at its edge, where the middle of the pixel may be outside.
+    @location(2) @interpolate(perspective, centroid) place: vec3<f32>,
+}
+
+@vertex
+fn cut_vertex(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) offset: vec3<f32>,
+    @location(3) color: vec4<f32>,
+) -> CutVarying {
+    var place = position + offset;
+    // The face on the bed is a little above it, or the lines of the bed would shine through.
+    place.z = max(place.z, 0.02);
+    return CutVarying(scene.projection * vec4(place, 1.0), color, normal, place);
+}
+
+// The surface of a part without what is above the cut. Nothing closes it there, so the inside is
+// visible unless a face of the part itself covers it. The edge of the cut is a bright line.
+@fragment
+fn cut_fragment(in: CutVarying) -> @location(0) vec4<f32> {
+    let height = scene.eye.w;
+    // How much the height changes from one pixel to the next: nothing on a flat face.
+    let step = fwidth(in.place.z);
+    let is_inside = dot(in.normal, in.place - scene.eye.xyz) > 0.0;
+    // A flat face exactly at the cut belongs to the part if it looks up, and not if it looks down.
+    let is_upper = in.normal.z > 0.0;
+    if in.place.z > height + select(-0.001, 0.001, is_upper) {
+        discard;
+    }
+    if step > 0.0001 && height - in.place.z < 1.5 * step {
+        return vec4(mix(in.color.rgb, vec3(1.0), 0.6), in.color.a);
+    }
+    if is_inside {
+        // The other side of the surface, a little darker.
+        return vec4(0.65 * lit(in.color.rgb, -in.normal), in.color.a);
+    }
     return vec4(lit(in.color.rgb, in.normal), in.color.a);
 }
 

@@ -43,12 +43,12 @@ pub use operations::{
     DrawLayer, DrawObjects, EdgeList, EdgeSummary, EditObject, Effect, Estimate, ExportModel,
     ExportedModel, GUIDE, Gcode, GetRecipe, GetSettings, ImportModel, InspectObject, LayObject,
     LegendEntry, ListEdges, ListObjects, MadeObject, MakePhotoSheet, Measurements, ModelFormat,
-    NamedFile, Needs, NewPlacement, ObjectList, ObjectSummary, OpenJob, Operation, Orientation,
-    PHOTO_ADVICE, PhotoSheet, Picture, PlaceObject, PlanId, PlanObjects, PlanSummary, PreparedPlan,
-    Printability, PrintabilityIssue, PrintabilityName, RecipeResponse, RedoChange, RemoveObject,
-    RenameObject, RepairSummary, Report, SaveJob, SectionObject, SectionSummary, SettingsResponse,
-    StepChange, StepSummary, SuggestOrientations, Suggestions, TurnObject, UndoChange, VerifyPlan,
-    WriteGcode, catalogue, is_photo, is_scan,
+    NamedFile, Needs, NewPlacement, ObjectList, ObjectSummary, Occurrence, OpenJob, Operation,
+    Orientation, PHOTO_ADVICE, PhotoSheet, Picture, PlaceObject, PlanId, PlanObjects, PlanSummary,
+    PreparedPlan, Printability, PrintabilityIssue, PrintabilityName, RecipeResponse, RedoChange,
+    RemoveObject, RenameObject, RepairSummary, Report, SaveJob, SectionObject, SectionSummary,
+    SettingsResponse, StepChange, StepSummary, SuggestOrientations, Suggestions, TurnObject,
+    UndoChange, VerifyPlan, WriteGcode, catalogue, is_photo, is_scan,
 };
 pub use placement::Placement;
 pub use recipe::{
@@ -58,14 +58,16 @@ pub use recipe::{
     Step, TextureName, TextureSide, Turn, scan_surface,
 };
 pub use session::Session;
-pub use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Severity, Stage};
+pub use slicerin_cam::monitor::{
+    Diagnostic, DiagnosticCode, Evidence, FloatingPiece, Monitor, Severity, Stage,
+};
 pub use slicerin_fdm::{
     FdmSettings, Firmware, InfillPattern, InvalidSetting, MachineSettings, MaterialSettings,
     ProcessSettings, Seam,
 };
 // Hosts that draw or let the user point at something need some geometry.
 pub use slicerin_kernel::{
-    Affine3, Bounds3, InfiniteLine, Intersection, Plane, Point3, Rotation3, Vec3,
+    Affine3, Bounds3, InfiniteLine, Intersection, Plane, Point2, Point3, Rotation3, Vec3,
 };
 pub use slicerin_motion::{Clock, Instant, Role};
 pub use stages::{StageFile, stage_files};

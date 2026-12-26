@@ -5,7 +5,7 @@ use std::fmt;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Severity, Stage};
+use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Evidence, Monitor, Severity, Stage};
 use slicerin_fdm::{FdmInput, FdmPart, FdmSettings, LayerPlan, PlanError, Preparation};
 use slicerin_kernel::Point2;
 use slicerin_motion::Program;
@@ -94,6 +94,22 @@ pub struct DiagnosticPlace {
     /// For a piece that starts in the air: the layer, counted from one, where it is connected to
     /// another piece. Nothing if that does not happen in the next 20 layers.
     pub joins_layer: Option<usize>,
+    /// The numbers that it was decided with, in its lowest layer.
+    pub evidence: Option<Evidence>,
+}
+
+/// One diagnostic of a plan, exactly where it happened. The groups only have the first layer of
+/// each place, and not all places.
+///
+/// It is not in the response of an operation, because there may be thousands.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Occurrence {
+    /// What happened, with its layer counted from zero.
+    pub diagnostic: Diagnostic,
+    /// The position of its group in [`PlanSummary::diagnostics`].
+    pub group: usize,
+    /// The position of its place in that group, unless it is not listed.
+    pub place: Option<usize>,
 }
 
 /// The most places of a group.
@@ -114,11 +130,12 @@ impl DiagnosticPlace {
 }
 
 /// Puts diagnostics of the same kind together, in the order in which they first appear. `height`
-/// is the Z of a layer, counted from zero.
+/// is the Z of a layer, counted from zero. Also returns where each one went.
 pub fn group(
     diagnostics: impl IntoIterator<Item = Diagnostic>,
     height: impl Fn(usize) -> f64,
-) -> Vec<DiagnosticGroup> {
+) -> (Vec<DiagnosticGroup>, Vec<Occurrence>) {
+    let mut occurrences = Vec::new();
     let mut groups: Vec<DiagnosticGroup> = Vec::new();
     // Where each place of each group is in its highest layer.
     let mut latest: Vec<Vec<[f64; 2]>> = Vec::new();
@@ -149,11 +166,15 @@ pub fn group(
         if group.severity == Severity::Warning {
             group.advice = code.advice().map(str::to_owned);
         }
-        let mut places = group.places.iter_mut().zip(latest.iter_mut());
-        if let Some((place, latest)) = places.find(|(place, at)| place.continues(&found, **at)) {
+        let count = group.places.len();
+        let places = group.places.iter_mut().zip(latest.iter_mut());
+        let mut places = places.enumerate();
+        let same = places.find(|(_, (place, at))| place.continues(&found, **at));
+        let place = if let Some((number, (place, latest))) = same {
             place.last_layer += 1;
             *latest = position;
-        } else if group.places.len() < MOST_PLACES {
+            Some(number)
+        } else if count < MOST_PLACES {
             group.places.push(DiagnosticPlace {
                 first_layer: found.layer + 1,
                 last_layer: found.layer + 1,
@@ -162,13 +183,21 @@ pub fn group(
                 severity,
                 is_printed: found.floating.map(|piece| piece.is_printed),
                 joins_layer: found.floating.and_then(|piece| Some(piece.joins? + 1)),
+                evidence: found.evidence,
             });
             latest.push(position);
+            Some(count)
         } else {
             group.not_listed += 1;
-        }
+            None
+        };
+        occurrences.push(Occurrence {
+            diagnostic: found,
+            group: index,
+            place,
+        });
     }
-    groups
+    (groups, occurrences)
 }
 
 /// Keeps the diagnostics and passes everything on.
@@ -349,19 +378,21 @@ fn keep(
     let previous = session.plan.as_ref().map_or(0, |plan| plan.id.0);
     let id = PlanId(previous.wrapping_add(1));
     let tops: Vec<f64> = prepared.preparation.tops().collect();
+    let (diagnostics, occurrences) = group(diagnostics, |layer| {
+        tops.get(layer).copied().unwrap_or_default()
+    });
     let summary = PlanSummary {
         plan: id,
         layers: tops.len(),
         steps: program.steps.len(),
-        diagnostics: group(diagnostics, |layer| {
-            tops.get(layer).copied().unwrap_or_default()
-        }),
+        diagnostics,
     };
     session.plan = Some(Plan {
         id,
         program,
         settings: prepared.settings,
         tops,
+        occurrences,
     });
     summary
 }
@@ -387,7 +418,11 @@ mod tests {
             thin(6, 1.6),
             thin(9, 9.0),
         ];
-        let groups = group(found, |layer| layer as f64);
+        let (groups, occurrences) = group(found, |layer| layer as f64);
+        // Each one is still there, with its own position.
+        let went = occurrences.iter().map(|one| one.place);
+        assert!(went.eq([0, 1, 0, 1, 0, 2].map(Some)));
+        assert_eq!(occurrences[4].diagnostic, found[4]);
         assert_eq!(groups.len(), 1);
         let places = groups[0].places.iter();
         let places: Vec<_> = places
@@ -407,7 +442,12 @@ mod tests {
     fn too_many_places_are_only_counted() {
         let point = |i: usize| Point2::new(10.0 * i as f64, 0.0);
         let found = (0..80).map(|i| Diagnostic::new(DiagnosticCode::LooseJoint, 0, point(i)));
-        let groups = group(found, |_| 0.2);
+        let (groups, occurrences) = group(found, |_| 0.2);
+        assert_eq!(occurrences.len(), 80);
+        assert_eq!(
+            (occurrences[49].place, occurrences[50].place),
+            (Some(49), None)
+        );
         assert_eq!(groups[0].places.len(), MOST_PLACES);
         assert_eq!((groups[0].count, groups[0].not_listed), (80, 30));
         assert_eq!(groups[0].severity, Severity::Harmless);

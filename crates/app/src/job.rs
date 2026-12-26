@@ -12,8 +12,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use slicerin_engine::{
-    Bytes, DrawLayer, Gcode, JobFile, Monitor, OpenJob, Operation, OperationError, PlanObjects,
-    PlanSummary, PreparedPlan, Preview, Report, Session, scan_surface,
+    Bytes, DrawLayer, Gcode, JobFile, Monitor, Occurrence, OpenJob, Operation, OperationError,
+    PlanObjects, PlanSummary, PreparedPlan, Preview, Report, Session, scan_surface,
 };
 
 use crate::assistant::PLAN;
@@ -64,6 +64,8 @@ pub struct Sliced {
     pub summary: Summary,
     /// The movements, to draw them.
     pub preview: Preview,
+    /// All its diagnostics, one by one.
+    pub occurrences: Vec<Occurrence>,
     /// The text for the machine.
     pub gcode: Vec<u8>,
 }
@@ -159,7 +161,9 @@ fn open(job: &Job, monitor: &dyn Monitor) -> Result<Session, OperationError> {
 
 fn write(session: &Session, plan: PlanSummary) -> Result<Sliced, OperationError> {
     let (Gcode { text, report }, preview) = session.write_with_preview(plan.plan)?;
+    let occurrences = session.occurrences(plan.plan)?.to_vec();
     Ok(Sliced {
+        occurrences,
         summary: Summary { plan, report },
         preview,
         gcode: text.into_bytes(),
@@ -252,14 +256,15 @@ impl<T> Shares<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use slicerin_engine::{ChangeSettings, ImportModel, SaveJob};
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
     use super::*;
 
-    fn job() -> Job {
+    /// A part with many layers.
+    pub(crate) fn job() -> Job {
         let model = include_bytes!("../../../fixtures/step.stl");
         let mut session = Session::default();
         let request = ImportModel {

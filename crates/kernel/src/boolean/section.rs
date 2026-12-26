@@ -16,7 +16,7 @@
 //!   cope with degenerate cases in geometric algorithms*,
 //!   [doi:10.1145/77635.77639](https://doi.org/10.1145/77635.77639)
 
-use super::{Note, NoteKind, RegionError, Resolved};
+use super::{Measured, Note, NoteKind, RegionError, Resolved};
 use crate::geometry::{Line, Path2, Region2, Solid};
 use crate::numeric::{Field, Formula, Interval, Rational, orientation_3d};
 use crate::primitives::exact::Turned;
@@ -321,13 +321,17 @@ fn join(mut lines: Vec<Vec<Point2>>, distance: f64, notes: &mut Vec<Note>) -> Ve
 
     let mut after: Vec<Option<usize>> = vec![None; lines.len()];
     let mut has_previous = vec![false; lines.len()];
-    for (_, line, next) in pairs {
+    for (gap, line, next) in pairs {
         if after[line].is_none() && !has_previous[next] {
             after[line] = Some(next);
             has_previous[next] = true;
             notes.push(Note {
                 kind: NoteKind::ClosedGap,
                 position: points[next],
+                measured: Some(Measured {
+                    value: gap,
+                    limit: distance,
+                }),
             });
         }
     }
@@ -340,12 +344,16 @@ fn join(mut lines: Vec<Vec<Point2>>, distance: f64, notes: &mut Vec<Note>) -> Ve
             last = next;
             visited[last] = true;
         }
-        notes.extend(
-            [points[start], points[lines.len() + last]].map(|position| Note {
-                kind: NoteKind::OpenBoundary,
-                position,
-            }),
-        );
+        let ends = [points[start], points[lines.len() + last]];
+        let measured = Some(Measured {
+            value: ends[0].distance(ends[1]),
+            limit: distance,
+        });
+        notes.extend(ends.map(|position| Note {
+            kind: NoteKind::OpenBoundary,
+            position,
+            measured,
+        }));
     }
     let mut loops = Vec::new();
     for start in 0..lines.len() {

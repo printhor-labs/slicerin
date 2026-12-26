@@ -319,6 +319,10 @@ fn slivers_thinner_than_the_tolerance_are_dropped() {
     let result = square.difference(&moved, &TOLERANCE).unwrap();
     assert!(result.region.is_empty());
     assert_eq!(result.notes[0].kind, NoteKind::DroppedLoop);
+    // Half of the width of 0.0005 mm.
+    let measured = result.notes[0].measured.unwrap();
+    assert_close!(measured.value, 0.00025, 1e-6);
+    assert_eq!(measured.limit, TOLERANCE.chord);
 }
 
 #[test]

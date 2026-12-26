@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::f64::consts::FRAC_PI_4;
 
 use serde::{Deserialize, Serialize};
-use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, FloatingPiece};
+use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Evidence, FloatingPiece};
 use slicerin_cam::planar::Layer;
 use slicerin_kernel::{
     Bounds2, Curve as _, Join, Location, Outline, Path2, Point2, Region2, RegionError, Rotation2,
@@ -171,7 +171,7 @@ impl<'a> LayerPlanner<'a> {
         if process.walls > 0 {
             let nothing = Region2::EMPTY;
             let outer = walls.levels.first().unwrap_or(&nothing);
-            self.report_thin(index, part, outer, &walls.strokes, bead)?;
+            self.report_thin(index, part, outer, &walls.strokes, beads)?;
         }
         let spacing = bead.spacing();
         let fill = surfaces::divide(&walls.inside, covered, spacing, self.tolerance)?;
@@ -238,6 +238,10 @@ impl<'a> LayerPlanner<'a> {
             let bounds = part.parts()[0].outer().bounds(self.tolerance.chord);
             self.diagnostics.borrow_mut().push(Diagnostic {
                 floating: Some(floating),
+                evidence: Some(Evidence::Floating {
+                    area_mm2: part.area(AREA_ACCURACY),
+                    bead_mm: self.settings.process.bead_width_mm,
+                }),
                 ..about(DiagnosticCode::Floating, layer, bounds)
             });
         }
@@ -302,8 +306,9 @@ impl<'a> LayerPlanner<'a> {
         part: &Region2,
         outer: &Region2,
         strokes: &[Stroke],
-        bead: Bead,
+        beads: Beads,
     ) -> Result<(), RegionError> {
+        let bead = beads.usual;
         let reach = bead.width / 2.0 + self.tolerance.fit;
         let printed = outer.offset(reach, Join::Round, self.tolerance)?.region;
         let missing = part.difference(&printed, self.tolerance)?.region;
@@ -316,11 +321,21 @@ impl<'a> LayerPlanner<'a> {
             if strokes.iter().any(is_there) {
                 continue;
             }
-            let area = Region2::from(thin.clone()).area(AREA_ACCURACY);
-            if area > bead.width * bead.width {
+            let place = Region2::from(thin.clone());
+            let area = place.area(AREA_ACCURACY);
+            let limit = bead.width * bead.width;
+            if area > limit {
                 let bounds = thin.outer().bounds(self.tolerance.chord);
-                let thin = about(DiagnosticCode::ThinFeature, layer, bounds);
-                self.diagnostics.borrow_mut().push(thin);
+                let perimeter = place.perimeter(self.tolerance.chord);
+                self.diagnostics.borrow_mut().push(Diagnostic {
+                    evidence: Some(Evidence::Thin {
+                        area_mm2: area,
+                        width_mm: mean_width(area, perimeter),
+                        narrowest_bead_mm: beads.narrowest(),
+                        limit_mm2: limit,
+                    }),
+                    ..about(DiagnosticCode::ThinFeature, layer, bounds)
+                });
             }
         }
         Ok(())
@@ -356,6 +371,19 @@ impl<'a> LayerPlanner<'a> {
         }
         Ok(tasks)
     }
+}
+
+/// The width of a rectangle with this area and perimeter, in mm: the smaller root of
+/// `w² - (p / 2) w + a = 0`. It is that of a long strip, however it bends. Something rounder than
+/// a square has no such rectangle, and counts as a square with this perimeter.
+///
+/// # References
+///
+/// - [Rectangle](https://en.wikipedia.org/wiki/Rectangle#Formulae)
+/// - [Quadratic formula](https://en.wikipedia.org/wiki/Quadratic_formula)
+fn mean_width(area: f64, perimeter: f64) -> f64 {
+    let half = perimeter / 2.0;
+    (half - (half * half - 4.0 * area).max(0.0).sqrt()) / 2.0
 }
 
 /// A diagnostic about everything inside some bounds.

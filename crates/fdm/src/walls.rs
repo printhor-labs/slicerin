@@ -130,7 +130,7 @@ pub fn walls(
 
 impl Beads {
     /// Width of the narrowest bead that is possible, in mm.
-    fn narrowest(&self) -> f64 {
+    pub fn narrowest(&self) -> f64 {
         self.min_width.min(self.usual.width).max(self.usual.height)
     }
 

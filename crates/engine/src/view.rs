@@ -3,12 +3,13 @@
 
 use std::ops::Range;
 
-use slicerin_kernel::{Curve, Point3, Tolerance};
+use slicerin_cam::monitor::Diagnostic;
+use slicerin_kernel::{Curve, Line, Point2, Point3, Tolerance};
 use slicerin_motion::{Clock, Engagement, Event, Heater, Role, Step, Verified};
 
 use crate::document::ObjectId;
 use crate::error::OperationError;
-use crate::operations::PlanId;
+use crate::operations::{Occurrence, PlanId};
 use crate::session::Session;
 
 /// The movements of a plan as straight pieces, in the coordinates of the machine.
@@ -278,6 +279,65 @@ impl Preview {
         [point(0), point(3)]
     }
 
+    /// The height where a layer begins, in mm: the bottom of its first bead. Without one, it is
+    /// the top of the last bead before the layer, or the bed.
+    pub fn floor(&self, layer: usize) -> f64 {
+        let end = |layer: usize| self.layers.get(layer).copied().unwrap_or(self.len());
+        let start = layer.checked_sub(1).map_or(0, end);
+        let is_bead = |piece: &u32| {
+            let kind = self.pieces[*piece as usize * Self::STRIDE + Self::STRIDE - 1];
+            (kind as usize) < Self::TRAVEL
+        };
+        let top = |piece: u32| self.ends(piece)[1].z;
+        if let Some(piece) = (start..end(layer)).find(is_bead) {
+            let height = self.pieces[piece as usize * Self::STRIDE + 7];
+            return top(piece) - f64::from(height);
+        }
+        (0..start).rev().find(is_bead).map_or(0.0, top)
+    }
+
+    /// The height where a layer ends, in mm.
+    pub fn top(&self, layer: usize) -> f64 {
+        self.floor(layer + 1)
+    }
+
+    /// The movement that a diagnostic is about: in its layer, the one with material that is nearest
+    /// to its position. If the place has a size, movements inside go before others, because
+    /// something else may be nearer to the middle of a ring. If nothing is printed in the layer, it
+    /// is the first movement after the layers below.
+    pub fn movement_near(&self, diagnostic: &Diagnostic) -> usize {
+        let middle = diagnostic.position;
+        let is_inside = |point: Point2| {
+            diagnostic.size.is_some_and(|[width, depth]| {
+                let from_middle = point - middle;
+                from_middle.x.abs() <= width / 2.0 && from_middle.y.abs() <= depth / 2.0
+            })
+        };
+        let movements = self.movements_of(diagnostic.layer);
+        let first = movements.start;
+        let distances = movements.filter_map(|movement| {
+            let end = self.movements[movement].pieces;
+            let before = movement.checked_sub(1);
+            let start = before.map_or(0, |index| self.movements[index].pieces);
+            let kind = self.pieces[start as usize * Self::STRIDE + Self::STRIDE - 1];
+            if kind as usize == Self::TRAVEL {
+                return None;
+            }
+            let pieces = (start..end).map(|piece| {
+                // Seen from above, because all beads of a layer have the same height.
+                let [start, end] = self.ends(piece).map(|end| Point2::new(end.x, end.y));
+                let line = Line::new(start, end);
+                // The distance to a straight line is exact, whatever the tolerance.
+                let distance = line.closest(middle, 0.0).point.distance(middle);
+                (!is_inside(line.point(0.5)), distance)
+            });
+            let nearest = pieces.min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            Some((nearest?, movement))
+        });
+        let nearest = distances.min_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        nearest.map_or(first, |(_, movement)| movement)
+    }
+
     /// The position of the nozzle, or `None` if nothing moves.
     pub fn position(&self, moment: Moment) -> Option<Point3> {
         if moment.piece >= self.len() {
@@ -339,6 +399,11 @@ fn kind(role: Role) -> usize {
 }
 
 impl Session {
+    /// All diagnostics of a plan, one by one, in the order in which they were found.
+    pub fn occurrences(&self, plan: PlanId) -> Result<&[Occurrence], OperationError> {
+        Ok(&self.find_plan(plan)?.occurrences)
+    }
+
     /// The movements of a plan, to draw them. The plan is verified, because its times are those
     /// of the verified motion.
     pub fn preview(&self, plan: PlanId) -> Result<Preview, OperationError> {
