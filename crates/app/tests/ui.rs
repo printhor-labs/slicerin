@@ -2246,8 +2246,17 @@ fn a_print_is_cancelled_or_fails() {
     user.click("Emergency stop");
     let output = user.printer().with(slicerin_engine::Stream::take_output);
     assert_eq!(output, b"M112\n");
-    assert!(user.sees("Turn the printer off and on again"));
-    assert!(user.sees("Connect to the printer"));
+    assert!(user.sees("The printer is in alarm") && !user.sees("Print now"));
+    assert!(user.is_enabled("Disconnect") && !user.is_enabled("Home the axes"));
+    // The button is on every page.
+    user.click("Process");
+    let wakes = user.asked.borrow().wakes;
+    user.click("Clear the alarm (M999)");
+    assert!(user.asked.borrow().wakes > wakes);
+    assert_eq!(user.printer_obeys(), ["M999 S1", "M110 N0"]);
+    assert!(user.sees("The alarm is cleared.") && !user.sees("Clear the alarm (M999)"));
+    user.click("Slice");
+    assert!(user.sees("Print now"));
 }
 
 #[test]

@@ -89,8 +89,9 @@ const HELP: [(&str, &str); 12] = [
          print cannot go on, and the heaters may stay on.\n\
          “Pause” finishes the movements that the printer has already accepted, pulls the filament \
          back and raises the nozzle a little. The heaters stay on. “Cancel print” drops the movements \
-         and turns off the heaters. The emergency stop halts the \
-         printer, which then has to be turned off and on again. The switch of the printer is always \
+         and turns off the heaters. The emergency stop puts the \
+         printer in alarm. “Clear the alarm” ends that with Printhor; Marlin has to be turned off \
+         and on again. The switch of the printer is always \
          the safest way.",
     ),
     (

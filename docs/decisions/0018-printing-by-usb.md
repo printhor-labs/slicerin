@@ -30,6 +30,10 @@ Date: 2026-12-26.
     turns the last line that was sent into a time of the program. A printer accepts movements before it makes them, so the place is an
     estimate: it advances in real time, never beyond the last accepted command and never more than 32 commands behind it. With steps
     and in a pause the machine stands still, and the place is exact.
+11. **An alarm keeps the connection**, so that the user can clear it with `M999`. After an emergency stop, or if the printer says that it has
+    halted, nothing is sent until the user does so, because only a person can judge whether it is safe. Printhor leaves every
+    alarm and then wants to be homed. Marlin only leaves those in which it still listens; after `M112` it has to be turned off and on, and
+    the page says so.
 
 `gcode::write` still needs a `Verified` program. A dry run only takes things away from its text.
 

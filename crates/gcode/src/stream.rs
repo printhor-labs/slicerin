@@ -39,6 +39,11 @@ pub enum StreamState {
     /// The printer was told to stop and to turn off its heaters. With the reason, unless the user
     /// wanted it.
     Stopping(Option<String>),
+    /// The printer has halted, for this reason, and refuses commands until
+    /// [`Stream::clear_alarm`].
+    Alarm(String),
+    /// The printer was told to leave the alarm.
+    Clearing,
     /// The connection has ended. With the reason, unless the user wanted it.
     Closed(Option<String>),
 }
@@ -50,6 +55,8 @@ pub enum Outcome {
     Done,
     /// The machine has found the ends of its axes.
     Homed,
+    /// The printer has left the alarm. It does not know where the nozzle is.
+    Cleared,
     /// The user cancelled it.
     Cancelled,
     /// Something went wrong.
@@ -212,8 +219,11 @@ impl Stream {
 
     /// Whether the printer does something that must not be interrupted.
     pub fn is_working(&self) -> bool {
-        use StreamState::{Closed, Greeting, Idle};
-        !matches!(self.state, Greeting | Idle | Closed(_))
+        use StreamState::{Alarm, Clearing, Closed, Greeting, Idle};
+        !matches!(
+            self.state,
+            Greeting | Idle | Alarm(_) | Clearing | Closed(_)
+        )
     }
 
     /// Whether a program is being printed. It may be paused.
@@ -345,15 +355,30 @@ impl Stream {
         }
     }
 
-    /// Emergency stop. Most printers then have to be turned off and on again.
+    /// Emergency stop. The printer is in alarm afterwards.
     ///
     /// See <https://marlinfw.org/docs/gcode/M112.html>.
     pub fn halt(&mut self) {
         if !self.is_closed() {
             self.output = b"M112\n".to_vec();
-            self.close(Some(
-                "Emergency stop. Turn the printer off and on again before you use it.",
-            ));
+            self.alarm("Emergency stop.");
+        }
+    }
+
+    /// Lets the printer work again after an alarm (`M999`). Printhor leaves every alarm. Marlin only
+    /// leaves those in which it still listens: after `M112` it has to be turned off and on.
+    ///
+    /// With `S1`, Marlin does not ask for old lines again. The numbers start anew in any case.
+    ///
+    /// See <https://marlinfw.org/docs/gcode/M999.html>.
+    pub fn clear_alarm(&mut self) {
+        if matches!(self.state, StreamState::Alarm(_)) {
+            self.output.extend_from_slice(b"M999 S1\n");
+            self.state = StreamState::Clearing;
+            self.outcome = None;
+            self.number = 0;
+            self.write_line("M110 N0");
+            self.awaited = 2;
         }
     }
 
@@ -396,13 +421,15 @@ impl Stream {
         let lower = line.to_ascii_lowercase();
         if is_ok {
             self.accept();
-        } else if lower.starts_with("!!") || lower.contains("halted") || lower.contains("kill()") {
-            self.close(Some(&format!("The printer has halted: {line}")));
+        } else if is_alarm(&lower) {
+            if !matches!(self.state, StreamState::Alarm(_)) {
+                self.alarm(&format!("The printer has halted: {line}"));
+            }
         } else if line == "start" {
             self.restart();
         } else if let Some(number) = asked_again(&lower) {
             self.repeat(number);
-        } else if matches!(self.state, StreamState::Greeting | StreamState::Idle) {
+        } else if !self.is_working() {
             // What a printer says by itself does not concern a print.
         } else if lower.starts_with("echo:unknown command")
             || lower.starts_with("error") && !is_transmission(&lower)
@@ -432,7 +459,9 @@ impl Stream {
         if self.awaited == 0 || matches!(self.state, StreamState::Stopping(_)) {
             return;
         }
-        if self.state == StreamState::Greeting || number == self.number {
+        if matches!(self.state, StreamState::Greeting | StreamState::Clearing) {
+            self.is_repeated = true;
+        } else if number == self.number {
             self.is_repeated = true;
         } else if number != self.number + 1 {
             let text =
@@ -469,6 +498,10 @@ impl Stream {
         }
         match self.state {
             StreamState::Greeting => self.state = StreamState::Idle,
+            StreamState::Clearing => {
+                self.outcome = Some(Outcome::Cleared);
+                self.state = StreamState::Idle;
+            }
             StreamState::Homing => {
                 self.outcome = Some(Outcome::Homed);
                 self.state = StreamState::Idle;
@@ -533,7 +566,7 @@ impl Stream {
 
     fn write_line(&mut self, command: &str) {
         // The greeting has the number zero, and gives the printer the number to count from.
-        if self.state != StreamState::Greeting {
+        if !matches!(self.state, StreamState::Greeting | StreamState::Clearing) {
             self.number += 1;
         }
         let line = format!("N{} {command}", self.number);
@@ -556,6 +589,22 @@ impl Stream {
         self.extra.clear();
         self.awaited += STOP.len();
         self.state = StreamState::Stopping(reason);
+    }
+
+    /// The printer has halted, so it has turned off its heaters itself.
+    fn alarm(&mut self, reason: &str) {
+        // The first error tells more than the message that it has halted.
+        let reason = match &self.state {
+            StreamState::Stopping(Some(first)) => first.clone(),
+            _ => reason.to_owned(),
+        };
+        if self.is_working() {
+            self.outcome = Some(Outcome::Failed(reason.clone()));
+        }
+        self.extra.clear();
+        self.awaited = 0;
+        self.is_repeated = false;
+        self.state = StreamState::Alarm(reason);
     }
 
     fn close(&mut self, reason: Option<&str>) {
@@ -581,6 +630,13 @@ impl Known {
             _ => {}
         }
     }
+}
+
+/// Whether a line, in lower case, says that the printer has halted. Marlin and Printhor name `M999`
+/// if that helps.
+fn is_alarm(line: &str) -> bool {
+    let signs = ["halted", "kill()", "m999", "system stopped"];
+    line.starts_with("!!") || signs.iter().any(|sign| line.contains(sign))
 }
 
 /// The height to which a movement goes, in mm.
@@ -914,10 +970,15 @@ mod tests {
     fn nothing_is_sent_after_the_end() {
         let end: [fn(&mut Stream); 3] = [
             |stream| stream.lose("lost"),
-            |stream| stream.receive(b"Error:Printer halted. kill() called!\n"),
+            |stream| {
+                stream.cancel();
+                sent(stream);
+                stream.disconnect();
+            },
             |stream| {
                 stream.halt();
                 assert_eq!(sent(stream), "M112\n");
+                stream.disconnect();
             },
         ];
         for end in end {
@@ -925,7 +986,7 @@ mod tests {
             stream.advance();
             sent(&mut stream);
             end(&mut stream);
-            assert!(matches!(stream.state(), StreamState::Closed(Some(_))));
+            assert!(stream.is_closed());
             stream.receive(b"ok\nok\nstart\n");
             stream.advance();
             stream.set_stepping(false);
@@ -935,6 +996,68 @@ mod tests {
             stream.cancel();
             stream.halt();
             assert_eq!(sent(&mut stream), "");
+        }
+    }
+
+    #[test]
+    fn an_alarm_is_cleared() {
+        let mut stream = started(false, false);
+        sent(&mut stream);
+        stream.halt();
+        assert_eq!(sent(&mut stream), "M112\n");
+        // What Printhor says, and the answer that was still missing.
+        stream.receive(
+            b"Error:Emergency stop (M112)\nError:Printer halted. kill() called!\nok\nok\n",
+        );
+        let alarm = StreamState::Alarm("Emergency stop.".to_owned());
+        assert_eq!((stream.state(), stream.is_working()), (&alarm, false));
+        // Nothing moves or heats until the user clears it.
+        assert!(!stream.print(PROGRAM, false, false).unwrap());
+        stream.home();
+        stream.advance();
+        stream.resume();
+        stream.cancel();
+        assert_eq!(sent(&mut stream), "");
+        stream.clear_alarm();
+        stream.clear_alarm();
+        assert_eq!(sent(&mut stream), "M999 S1\nN0 M110 N0*125\n");
+        stream.receive(b"echo: Resumed. Homing (G28) is required\nok\n");
+        assert_eq!(*stream.state(), StreamState::Clearing);
+        stream.receive(b"ok\n");
+        assert_eq!(stream.outcome(), Some(&Outcome::Cleared));
+        stream.home();
+        assert_eq!(sent(&mut stream), "N1 G28*18\n");
+    }
+
+    #[test]
+    fn an_alarm_of_the_printer_ends_the_print() {
+        for (lines, reason) in [
+            (
+                "Error:Printer halted. kill() called!",
+                "The printer has halted: Error:Printer halted. kill() called!",
+            ),
+            (
+                "Error:TMC driver fault\nError:Printer halted. kill() called!",
+                "The printer refused a command: Error:TMC driver fault",
+            ),
+            (
+                "echo: Printer halted. Send M999 to resume",
+                "The printer has halted: echo: Printer halted. Send M999 to resume",
+            ),
+        ] {
+            let mut stream = started(false, false);
+            sent(&mut stream);
+            stream.receive(format!("{lines}\nok\n").as_bytes());
+            assert_eq!(*stream.state(), StreamState::Alarm(reason.to_owned()));
+            assert_eq!(stream.outcome(), Some(&Outcome::Failed(reason.to_owned())));
+            // It may still be in alarm after the first attempt.
+            stream.clear_alarm();
+            stream.receive(b"echo: Printer halted. Send M999 to resume\n");
+            assert!(matches!(stream.state(), StreamState::Alarm(_)));
+            // A printer that was turned off and on is free as well.
+            stream.receive(b"start\n");
+            stream.receive(b"ok\n");
+            assert_eq!(*stream.state(), StreamState::Idle);
         }
     }
 

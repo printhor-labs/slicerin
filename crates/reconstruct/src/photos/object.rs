@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use super::calibrate::{Camera, FEWEST_MARKS};
 use super::clear::solid_points;
+use super::hull;
 use super::pair::View;
 use super::photo::Photo;
 use super::sheet::HALF;
@@ -461,6 +462,58 @@ mod tests {
             "made {:.1} s, {:?}",
             start.elapsed().as_secs_f64(),
             made.solid.bounds()
+        );
+    }
+
+    /// Writes the outlines of the photos in the folder `PHOTOS` into the folder `OUTLINES`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "needs photos"]
+    #[allow(clippy::print_stdout)]
+    fn measure_outlines() {
+        let folder = std::env::var("PHOTOS").unwrap();
+        let mut files: Vec<_> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .filter(|file| file.extension().is_some_and(|end| end == "jpg"))
+            .collect();
+        files.sort();
+        let photos = files.iter().map(|file| {
+            let picture = image::open(file).unwrap();
+            let (width, height) = (picture.width() as usize, picture.height() as usize);
+            let rgb = picture.to_rgb8();
+            let colour = (0..height.div_ceil(2)).flat_map(|y| {
+                let rgb = &rgb;
+                (0..width.div_ceil(2)).map(move |x| {
+                    let [r, g, b] = rgb.get_pixel(2 * x as u32, 2 * y as u32).0.map(f64::from);
+                    [
+                        128.0 - 0.169 * r - 0.331 * g + 0.5 * b,
+                        128.0 + 0.5 * r - 0.419 * g - 0.081 * b,
+                    ]
+                    .map(|value| value as u8)
+                })
+            });
+            let colour = colour.collect();
+            let photo = Photo::new(width, height, picture.to_luma8().into_raw(), 0).unwrap();
+            photo.with_colour(width, height, colour).unwrap()
+        });
+        let photos: Vec<Photo> = photos.collect();
+        let start = std::time::Instant::now();
+        let (views, _) = located(photos, &mut |_| Ok(())).unwrap();
+        println!("located {:.1} s", start.elapsed().as_secs_f64());
+        let (rough, step) = hull::rough(&views).unwrap();
+        println!(
+            "rough {:.1} s, {} places in {:?}",
+            start.elapsed().as_secs_f64(),
+            rough.len(),
+            Bounds3::from_points(rough.iter().copied())
+        );
+        let cloud = hull::hull(&views, &rough, step, &mut |_| Ok(())).unwrap();
+        println!(
+            "hull {:.1} s, {} points in {:?}",
+            start.elapsed().as_secs_f64(),
+            cloud.points.len(),
+            cloud.bounds()
         );
     }
 

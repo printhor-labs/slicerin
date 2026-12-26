@@ -31,6 +31,24 @@ impl Lens {
         Some(self.center + bent.scaled(self.focal))
     }
 
+    /// The direction that a pixel shows, in the coordinates of the camera. Its Z is one.
+    ///
+    /// The bend is small, so repeating the correction converges fast.
+    ///
+    /// # References
+    ///
+    /// - [Fixed-point iteration](https://en.wikipedia.org/wiki/Fixed-point_iteration)
+    pub fn way(&self, pixel: Point2) -> Vec3 {
+        let from = pixel - self.center;
+        let bent = Vec2::new(from.x / self.focal.x, from.y / self.focal.y);
+        let mut flat = bent;
+        for _ in 0..8 {
+            let square = flat.norm_squared();
+            flat = bent / (1.0 + square * (self.bend[0] + square * self.bend[1]));
+        }
+        Vec3::new(flat.x, flat.y, 1.0)
+    }
+
     /// The same lens for a photo that is `factor` times as large.
     pub fn scaled(&self, factor: f64) -> Self {
         // The origin is the middle of a pixel, not its corner.

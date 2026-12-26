@@ -139,7 +139,8 @@ impl PrinterPage {
     /// What the user should hear about the printer, once. An error is something that went wrong.
     pub fn news(&mut self) -> Option<Result<String, String>> {
         use StreamState::{
-            Closed, Greeting, Homing, Idle, Paused, Pausing, Sending, Stopping, Waiting,
+            Alarm, Clearing, Closed, Greeting, Homing, Idle, Paused, Pausing, Sending, Stopping,
+            Waiting,
         };
         let now = self.ask(|stream| (stream.state().clone(), stream.outcome().cloned()))?;
         if self.told.as_ref() == Some(&now) {
@@ -152,10 +153,13 @@ impl PrinterPage {
         let text = match (state, outcome) {
             (Closed(Some(reason)), _) => return Some(Err(reason)),
             (Closed(None), _) => "The printer is disconnected.",
+            (Alarm(reason), _) => return Some(Err(reason)),
+            (Clearing, _) => "Clearing the alarm.",
             (_, Some(outcome)) if old_outcome.as_ref() != Some(&outcome) => match outcome {
                 Outcome::Done if is_dry => "The dry run is complete.",
                 Outcome::Done => "The print is complete.",
                 Outcome::Homed => "The machine has found its origin.",
+                Outcome::Cleared => "The alarm is cleared. Home the axes before you go on.",
                 Outcome::Cancelled => "The print was cancelled.",
                 Outcome::Failed(reason) => return Some(Err(reason)),
             },
@@ -209,6 +213,23 @@ impl PrinterPage {
                 ui.add(egui::Label::new(tr(text)).wrap());
             }
             StreamState::Idle => request = self.begin(ui, is_current),
+            StreamState::Alarm(_) => {
+                warning(
+                    ui,
+                    "The printer is in alarm and does nothing. Find the cause first, and then clear \
+                     the alarm with the button below.",
+                );
+                muted(
+                    ui,
+                    "If that does not help, turn the printer off and on again. Marlin always needs \
+                     that after an emergency stop.",
+                );
+            }
+            StreamState::Clearing => {
+                let text = "Clearing the alarm. If the printer does not answer, turn it off and on \
+                            again.";
+                ui.add(egui::Label::new(tr(text)).wrap());
+            }
             StreamState::Homing => {
                 ui.label(tr("The machine is looking for its origin."));
             }
@@ -375,9 +396,17 @@ impl PrinterPage {
         }
     }
 
-    /// The buttons that pause and stop the printer. They are visible on every page while it is at
-    /// work.
+    /// The buttons that pause and stop the printer, or end its alarm. They are visible on every page
+    /// while it is at work or in alarm.
     pub fn brakes(&self, ui: &mut Ui) -> Option<Request> {
+        if self.ask(|stream| matches!(stream.state(), StreamState::Alarm(_))) == Some(true) {
+            let clear = ui.add(theme::primary(&tr("Clear the alarm (M999)")));
+            let help = "Lets the printer work again. Nothing moves, and the heaters stay off.";
+            let is_pressed = clear.on_hover_text(tr(help)).clicked();
+            let printer = self.printer.as_ref().filter(|_| is_pressed)?;
+            printer.with(Stream::clear_alarm);
+            return Some(Request::WakePrinter);
+        }
         let printer = self.printer.as_ref().filter(|_| self.is_working())?;
         printer.with(|stream| {
             let mut is_changed = false;

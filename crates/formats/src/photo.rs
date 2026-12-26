@@ -1,4 +1,4 @@
-//! Photos: JPEG and PNG files as brightness.
+//! Photos: JPEG and PNG files as brightness and colour.
 //!
 //! # References
 //!
@@ -28,6 +28,9 @@ pub struct Photo {
     /// Brightness of each pixel, row by row from the top, as they are stored: the file may say that
     /// they should be turned to be shown.
     pub brightness: Vec<u8>,
+    /// Cb and Cr of each square of four pixels, row by row from the top. A last row or column without
+    /// a partner has squares of its own. Eyes and most cameras see colours less sharply.
+    pub colour: Vec<[u8; 2]>,
     /// Which lens and zoom the camera used, as a number that is only good to compare photos of one
     /// camera. It is zero if the file does not say it.
     pub lens: u32,
@@ -147,13 +150,51 @@ fn decoded(mut decoder: impl ImageDecoder, longest: u32) -> Result<(Photo, Thumb
             rgb: small.into_raw(),
         }
     };
+    let rgb = picture.to_rgb8();
+    let colour = colour(rgb.as_raw(), width as usize);
+    drop(rgb);
     let photo = Photo {
         width: width as usize,
         height: height as usize,
+        colour,
         brightness: picture.into_luma8().into_raw(),
         lens,
     };
     Ok((photo, thumbnail))
+}
+
+/// The colour of each square of four pixels: how much blue and red differ from the brightness.
+///
+/// # References
+///
+/// - [YCbCr: JPEG conversion](https://en.wikipedia.org/wiki/YCbCr#JPEG_conversion)
+fn colour(rgb: &[u8], width: usize) -> Vec<[u8; 2]> {
+    let row = 3 * width;
+    let mut result = Vec::with_capacity(rgb.len() / 12 + width);
+    for rows in rgb.chunks(2 * row) {
+        for x in (0..row).step_by(6) {
+            let (mut sums, mut count) = ([0_i32; 3], 0);
+            for row in rows.chunks(row) {
+                for pixel in row[x..row.len().min(x + 6)].chunks_exact(3) {
+                    for (sum, value) in sums.iter_mut().zip(pixel) {
+                        *sum += i32::from(*value);
+                    }
+                    count += 1;
+                }
+            }
+            let [red, green, blue] = sums;
+            // In parts of 1000, and rounded.
+            let scaled = |sum: i32| {
+                let value = 128_000 * count + sum + 500 * count;
+                (value / (1000 * count)).clamp(0, 255) as u8
+            };
+            result.push([
+                scaled(500 * blue - 169 * red - 331 * green),
+                scaled(500 * red - 419 * green - 81 * blue),
+            ]);
+        }
+    }
+    result
 }
 
 /// The focal length, and the one of a film camera that shows the same, which also tells the digital
@@ -215,6 +256,15 @@ mod tests {
         let (same, small) = read_with_thumbnail(&jpeg(), 16).unwrap();
         assert_eq!(same, photo);
         assert_eq!((small.width, small.height, small.rgb.len()), (16, 8, 384));
+    }
+
+    #[test]
+    fn colours_are_those_of_squares() {
+        // Red and blue columns, then a gray one that is alone.
+        let row = [255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 90, 90, 90];
+        let found = colour(&row.repeat(3), 5);
+        let squares = [[85, 255], [255, 107], [128, 128]];
+        assert_eq!(found, squares.repeat(2));
     }
 
     #[test]

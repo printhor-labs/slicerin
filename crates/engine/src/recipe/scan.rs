@@ -506,7 +506,9 @@ fn from_photos(
             error: error.to_string(),
         };
         let read = photo::read(content).map_err(unreadable)?;
-        let photo = Photo::new(read.width, read.height, read.brightness, read.lens);
+        let (width, height) = (read.width, read.height);
+        let photo = Photo::new(width, height, read.brightness, read.lens);
+        let photo = photo.and_then(|photo| photo.with_colour(width, height, read.colour));
         photos.push(photo.ok_or_else(|| unreadable(photo::PhotoError::Unknown))?);
     }
     let options = PhotoOptions {

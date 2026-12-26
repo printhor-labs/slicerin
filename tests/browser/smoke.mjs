@@ -222,6 +222,17 @@ const PRINTER = `Object.defineProperty(navigator, "serial", { value: {
     const say = (line) => answers.enqueue(new TextEncoder().encode(line + "\\n"));
     this.release = () => { this.isHeld = false; this.held.splice(0).forEach(say); };
     const obey = (line) => {
+      if (line === "M112") {
+        printer.held = [];
+        printer.isHeld = false;
+        printer.isHalted = true;
+        return say("Error:Printer halted. kill() called!\\nok");
+      }
+      if (line === "M999 S1") {
+        printer.isHalted = false;
+        return say("echo: Resumed. Homing (G28) is required\\nok");
+      }
+      if (printer.isHalted) return printer.errors.push(line);
       const [, number, code, sum] = line.match(/^N(\\d+) (.*)\\*(\\d+)$/) ?? [];
       const right = [...line.split("*")[0]].reduce((all, letter) => all ^ letter.charCodeAt(), 0);
       if (code === "M110 N0") printer.last = 0;
@@ -429,6 +440,30 @@ async function main(browser, server) {
     await says("The dry run is complete");
     const got = (await commands()).slice(6, -1);
     check(await run("navigator.serial.isOpen"), "the connection stays open after the print");
+    // Again, with a pause and an emergency stop in the middle.
+    const holdAfter = (count) => run(`navigator.serial.holdAt = navigator.serial.lines.length + ${count}`);
+    const held = () => until(() => run("navigator.serial.isHeld"), "the printer is busy");
+    await holdAfter(200);
+    await pressNamed("Start the dry run");
+    await held();
+    await pressNamed("Pause print");
+    await run("navigator.serial.release()");
+    await says("The print is paused");
+    const paused = (await commands()).length;
+    await sleep(300);
+    check((await commands()).length === paused && (await commands()).at(-1) === "M400", "nothing is sent during a pause");
+    await holdAfter(50);
+    await pressNamed("Resume");
+    await held();
+    await pressNamed("Emergency stop");
+    await says("The printer is in alarm");
+    await picture("printer-alarm");
+    const halted = (await commands()).length;
+    await pressNamed("Clear the alarm (M999)");
+    await says("The alarm is cleared");
+    await pressNamed("Home the axes");
+    await says("The machine has found its origin");
+    check((await commands()).slice(halted).join() === "G28", "after an alarm, the printer works again");
     await pressNamed("Disconnect");
     await until(() => run("!navigator.serial.isOpen"), "the port is closed when the user disconnects");
     const heats = /^M(104|109|140|190) /;

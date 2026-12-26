@@ -14,7 +14,8 @@ const REACH: usize = 2;
 /// The places of the sheet that one photo shows without anything in front of them.
 struct Clear {
     camera: Point3,
-    is_clear: Vec<bool>,
+    /// `None` for places that are not in the photo.
+    is_clear: Vec<Option<bool>>,
 }
 
 fn size() -> [usize; 2] {
@@ -41,6 +42,25 @@ fn expected() -> Vec<f64> {
         }
     }
     values
+}
+
+/// Whether nothing is in front of a place of one colour, such as the paper between two marks: that is so
+/// if nothing is in front of the places around it.
+fn surrounded(known: &[Option<bool>], index: usize) -> bool {
+    /// Farther than from the middle between two marks to their edges, in steps.
+    const FAR: usize = 4;
+    let [width, height] = size();
+    let (x, y) = (index % width, index / width);
+    let mut count = [0_usize; 2];
+    for y in y.saturating_sub(FAR)..=(y + FAR).min(height - 1) {
+        for x in x.saturating_sub(FAR)..=(x + FAR).min(width - 1) {
+            if let Some(is_clear) = known[y * width + x] {
+                count[usize::from(is_clear)] += 1;
+            }
+        }
+    }
+    let [covered, clear] = count;
+    clear > 9 * covered
 }
 
 impl Clear {
@@ -88,23 +108,30 @@ impl Clear {
             let common = products / count - a_sum * b_sum / (count * count);
             (a > 0.03 && b > 20.0).then(|| common / (a * b).sqrt())
         };
-        let mut is_clear = vec![false; expected.len()];
+        let mut known = vec![None; expected.len()];
         for y in REACH..height - REACH {
             for x in REACH..width - REACH {
-                is_clear[y * width + x] = correlation(x, y).is_some_and(|alike| alike > ALIKE);
+                known[y * width + x] = correlation(x, y).map(|alike| alike > ALIKE);
             }
         }
+        let is_clear = (0..known.len())
+            .map(|index| {
+                seen[index]?;
+                Some(known[index].unwrap_or_else(|| surrounded(&known, index)))
+            })
+            .collect();
         Self {
             camera: view.pose.position,
             is_clear,
         }
     }
 
-    /// Whether the photo shows the sheet where it would show this point.
-    fn looks_through(&self, point: Point3) -> bool {
+    /// Whether the photo shows the sheet where it would show this point. `None` if that place is beside
+    /// the marks or the photo.
+    fn looks_through(&self, point: Point3) -> Option<bool> {
         let way = point - self.camera;
         if way.z >= 0.0 {
-            return false;
+            return None;
         }
         let ground = self.camera + way * (self.camera.z / -way.z);
         let [width, height] = size();
@@ -112,7 +139,38 @@ impl Clear {
         let is_inside = index.iter().all(|value| *value >= 0.0)
             && index[0] < width as f64
             && index[1] < height as f64;
-        is_inside && self.is_clear[index[1] as usize * width + index[0] as usize]
+        if is_inside {
+            self.is_clear[index[1] as usize * width + index[0] as usize]
+        } else {
+            None
+        }
+    }
+}
+
+/// For some points, how many photos would show the sheet behind them if they were free, and how many
+/// do.
+pub struct Looks {
+    pub on_sheet: Vec<u32>,
+    pub through: Vec<u32>,
+}
+
+impl Looks {
+    pub fn new(views: &[View], points: &[Point3]) -> Self {
+        let expected = expected();
+        let mut looks = Self {
+            on_sheet: vec![0; points.len()],
+            through: vec![0; points.len()],
+        };
+        for view in views {
+            let clear = Clear::new(view, &expected);
+            for (index, point) in points.iter().enumerate() {
+                if let Some(is_through) = clear.looks_through(*point) {
+                    looks.on_sheet[index] += 1;
+                    looks.through[index] += u32::from(is_through);
+                }
+            }
+        }
+        looks
     }
 }
 
@@ -123,15 +181,8 @@ impl Clear {
 /// - K. N. Kutulakos, S. M. Seitz (2000), *A theory of shape by space carving*,
 ///   [doi:10.1023/A:1008191222954](https://doi.org/10.1023/A:1008191222954)
 pub fn solid_points(views: &[View], points: &[Point3]) -> Vec<bool> {
-    let expected = expected();
-    let mut count = vec![0_u32; points.len()];
-    for view in views {
-        let clear = Clear::new(view, &expected);
-        for (count, point) in count.iter_mut().zip(points) {
-            *count += u32::from(clear.looks_through(*point));
-        }
-    }
-    count.into_iter().map(|count| count < 2).collect()
+    let looks = Looks::new(views, points);
+    looks.through.into_iter().map(|count| count < 2).collect()
 }
 
 #[cfg(test)]

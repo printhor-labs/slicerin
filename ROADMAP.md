@@ -211,7 +211,7 @@ The physical prints are left for the end; see [Printed tests](#printed-tests).
 - [x] The real model, cut open where the layer below the visible one ends, to compare it with the filament of that layer.
 - [x] Print by USB from the browser, with a dry run and step by step
       ([decision 0018](docs/decisions/0018-printing-by-usb.md)); tested with a simulated printer.
-- [x] Pause, cancel, home and disconnect the printer, and follow the nozzle in the scene while it prints; tested with a simulated printer.
+- [x] Pause, cancel, home and disconnect the printer, clear its alarm, and follow the nozzle in the scene while it prints; tested with a simulated printer.
 - [ ] Parity test and headless browser smoke test in CI. Both exist and pass locally (`tests/browser/smoke.mjs`); CI has not
       run yet.
 - [ ] Deployment as a static site. The workflow for GitHub Pages is ready (`.github/workflows/pages.yml`), but has not

@@ -176,6 +176,9 @@ In Chrome or Edge on a computer, the card **Print by USB** sends the G-code to a
 **Home the axes** and **Disconnect** work while the printer is free. During a print, **Pause print**, **Cancel print** and **Emergency stop**
 stay visible on every page. A pause raises the nozzle a little and keeps the heaters on; cancelling turns them off.
 
+After an emergency stop or a fault, the printer is in alarm and accepts nothing. **Clear the alarm (M999)** ends that with Printhor; home the axes
+afterwards. Marlin has to be turned off and on again after an emergency stop.
+
 **Show path in realtime** makes the scene follow the nozzle, with whole layers or along the path. The printer does not tell where it is
 between two commands, so that place is an estimate; step by step and in a pause it is exact.
 

@@ -14,10 +14,13 @@
 pub mod calibrate;
 pub mod camera;
 pub mod clear;
+pub mod cut;
 pub mod homography;
+pub mod hull;
 pub mod markers;
 pub mod matching;
 pub mod object;
+pub mod outline;
 pub mod pair;
 pub mod photo;
 pub mod picture;
