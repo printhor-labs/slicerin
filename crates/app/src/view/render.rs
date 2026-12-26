@@ -171,6 +171,7 @@ impl Renderer {
         let pipeline = |kind: &Kind| kind.pipeline(device, &shader, &layout);
         Self {
             lines: pipeline(&Kind {
+                nearer: 0.0,
                 vertex: "line_vertex",
                 fragment: "line_fragment",
                 topology: wgpu::PrimitiveTopology::LineList,
@@ -179,6 +180,7 @@ impl Renderer {
                 shared: &[],
             }),
             part: pipeline(&Kind {
+                nearer: 0.0,
                 vertex: "part_vertex",
                 fragment: "lit_fragment",
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -187,6 +189,7 @@ impl Renderer {
                 shared: &wgpu::vertex_attr_array![2 => Float32x3, 3 => Float32x4],
             }),
             arrows: pipeline(&Kind {
+                nearer: 0.0,
                 vertex: "arrow_vertex",
                 fragment: "lit_fragment",
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -197,6 +200,7 @@ impl Renderer {
                 shared: &[],
             }),
             cut: pipeline(&Kind {
+                nearer: 2.0,
                 vertex: "cut_vertex",
                 fragment: "cut_fragment",
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -205,6 +209,7 @@ impl Renderer {
                 shared: &wgpu::vertex_attr_array![2 => Float32x3, 3 => Float32x4],
             }),
             beads: pipeline(&Kind {
+                nearer: 0.0,
                 vertex: "bead_vertex",
                 fragment: "lit_fragment",
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -470,6 +475,9 @@ struct Kind<'a> {
     attributes: &'a [wgpu::VertexAttribute],
     /// Of the second buffer, which has the same numbers for all corners.
     shared: &'a [wgpu::VertexAttribute],
+    /// How much nearer it counts, in changes of the depth from one pixel to the next. A line has
+    /// one depth in all its width, so it would shine through a face that lies on it.
+    nearer: f32,
 }
 
 impl Kind<'_> {
@@ -511,7 +519,10 @@ impl Kind<'_> {
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
-                bias: Default::default(),
+                bias: wgpu::DepthBiasState {
+                    slope_scale: -self.nearer,
+                    ..Default::default()
+                },
             }),
             multisample: wgpu::MultisampleState {
                 count: SAMPLES,
