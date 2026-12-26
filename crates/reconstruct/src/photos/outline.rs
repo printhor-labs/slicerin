@@ -188,7 +188,7 @@ impl Scene {
             .enumerate()
             .filter_map(move |(step, [dx, dy])| {
                 let (x, y) = (x.wrapping_add_signed(*dx), y.wrapping_add_signed(*dy));
-                (x < width && y < height).then_some((step, y * width + x))
+                (x < width && y < height).then(|| (step, y * width + x))
             })
     }
 
