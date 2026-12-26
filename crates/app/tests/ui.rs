@@ -901,6 +901,20 @@ fn an_object_is_copied_with_the_camera_of_a_phone() {
         user.click("Discard it");
         assert!(user.sees("18 photos."));
         user.open(&[("image.jpg", &photo(50)), ("image.jpg", &photo(51))]);
+        // They can be kept outside of the page too, each one under its own name.
+        let save = "Save or share the photos";
+        user.harness.get_by_label(save).scroll_to_me();
+        user.harness.run();
+        assert_reachable(&user, save);
+        user.click(save);
+        {
+            let saved = &user.asked.borrow().saved;
+            assert_eq!(saved.len(), 20);
+            assert_eq!(saved[0], ("image.jpg".to_owned(), photo(0)));
+            let names: std::collections::HashSet<_> = saved.iter().map(|(name, _)| name).collect();
+            assert_eq!(names.len(), 20);
+        }
+        assert!(user.sees("20 photos."));
         // Now the next step is to use them.
         assert_reachable(&user, "Make the part");
         assert_reachable(&user, "Take a photo");

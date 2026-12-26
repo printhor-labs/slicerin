@@ -966,6 +966,9 @@ impl SlicerinApp {
                     Some(ModelRequest::TakePhoto) => self.host.take_photo(),
                     Some(ModelRequest::Film(is_on)) => self.film(is_on),
                     Some(ModelRequest::ChoosePhotos) => self.host.choose_photos(),
+                    Some(ModelRequest::SavePhotos) => {
+                        self.host.save_photos(&self.studio.photos().files());
+                    }
                     Some(ModelRequest::Save(name, content)) => {
                         self.host.save_file(&name, &content);
                     }

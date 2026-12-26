@@ -48,7 +48,8 @@ const HELP: [(&str, &str); 11] = [
          The circle shows the object from above, with a point for each photo. Photos are missing \
          where it is yellow.\n\
          Photos are kept here until you make the part. If it does not work, add others from the \
-         sides that are missing and try again.",
+         sides that are missing and try again. To keep the photos, save them before you make the \
+         part. A phone can put them into its gallery or send them to another device.",
     ),
     (
         "Position and size",

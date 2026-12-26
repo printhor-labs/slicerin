@@ -53,6 +53,8 @@ const WARNINGS: &str = include_str!("../../../cam/src/monitor.rs");
 const SAME: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "NotAllowedError",
+    "AbortError",
+    "InvalidStateError",
     "Claude",
     "CARGO_PKG_VERSION",
     "JPEG",

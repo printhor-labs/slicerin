@@ -1,5 +1,7 @@
 //! Native host: a desktop window, with logs on standard error.
 
+use std::io::{ErrorKind, Write as _};
+use std::path::Path;
 use std::sync::Arc;
 
 use eframe::egui;
@@ -53,8 +55,8 @@ impl Desktop {
         }
     }
 
-    fn read<'a>(&self, paths: impl Iterator<Item = &'a std::path::Path>) {
-        let read = |path: &std::path::Path| match std::fs::read(path) {
+    fn read<'a>(&self, paths: impl Iterator<Item = &'a Path>) {
+        let read = |path: &Path| match std::fs::read(path) {
             Ok(content) => Ok(OpenedFile {
                 name: path
                     .file_name()
@@ -125,6 +127,19 @@ impl Host for Desktop {
         }
     }
 
+    /// Puts them into a folder, without replacing anything there.
+    fn save_photos(&mut self, photos: &[OpenedFile]) {
+        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        for photo in photos {
+            if let Err(error) = write_new(&folder, photo) {
+                let text = format!("{}: {error}", folder.join(&photo.name).display());
+                return self.outbox.send(Message::Failed(text));
+            }
+        }
+    }
+
     fn has_sign_in(&self) -> bool {
         true
     }
@@ -135,6 +150,23 @@ impl Host for Desktop {
 
     fn stop_claude(&mut self) {
         self.claude.stop();
+    }
+}
+
+/// Writes a file into a folder, with a number in its name if there is another one.
+fn write_new(folder: &Path, file: &OpenedFile) -> std::io::Result<()> {
+    let (base, end) = file.name.rsplit_once('.').unwrap_or((&file.name, "jpg"));
+    let mut path = folder.join(&file.name);
+    let mut number = 2;
+    loop {
+        match std::fs::File::create_new(&path) {
+            Ok(mut created) => return created.write_all(&file.content),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                path = folder.join(format!("{base}-{number}.{end}"));
+                number += 1;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 

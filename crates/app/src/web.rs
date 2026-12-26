@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use eframe::egui;
 use eframe::wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
-use eframe::web_sys::{self, Blob, BlobPropertyBag, HtmlAnchorElement, HtmlInputElement, Url};
+use eframe::web_sys::{
+    self, Blob, BlobPropertyBag, DomException, File, FilePropertyBag, HtmlAnchorElement,
+    HtmlInputElement, ShareData, Url,
+};
 use js_sys::{Array, Promise, Uint8Array, Uint8ClampedArray};
 use slicerin_app::{
     Answer, Call, Caller, Frame, Host, Job, JobRunner, Language, Message, OpenedFile, Outbox,
@@ -211,6 +214,53 @@ fn download(name: &str, content: &[u8]) -> Result<(), JsValue> {
     Ok(())
 }
 
+/// Opens the dialog of the system that saves photos into the gallery or sends them, such as with
+/// AirDrop or by mail. `None` if this browser has none for files. The user must have pressed
+/// something just before.
+///
+/// See <https://developer.mozilla.org/en-US/docs/Web/API/Navigator/share>.
+fn share(photos: &[OpenedFile]) -> Option<Promise> {
+    let navigator = web_sys::window()?.navigator();
+    // Pages without HTTPS and some browsers do not have it.
+    if !js_sys::Reflect::has(&navigator, &"canShare".into()).unwrap_or(false) {
+        return None;
+    }
+    let files = Array::new();
+    for photo in photos {
+        let options = FilePropertyBag::new();
+        let is_png = photo.content.starts_with(b"\x89PNG");
+        options.set_type(if is_png { "image/png" } else { "image/jpeg" });
+        let parts = Array::of1(&Uint8Array::from(&*photo.content));
+        let file = File::new_with_u8_array_sequence_and_options(&parts, &photo.name, &options);
+        files.push(&file.ok()?.into());
+    }
+    let data = ShareData::new();
+    data.set_files(&files);
+    navigator
+        .can_share_with_data(&data)
+        .then(|| navigator.share_with_data(&data))
+}
+
+/// Downloads files one after another, because browsers lose some that start together.
+async fn download_all(files: &[OpenedFile]) -> Result<(), JsValue> {
+    for file in files {
+        download(&file.name, &file.content)?;
+        let wait = Promise::new(&mut |done, _| {
+            if let Some(window) = web_sys::window() {
+                // Without the timer, the promise would never end.
+                if window
+                    .set_timeout_with_callback_and_timeout_and_arguments_0(&done, 300)
+                    .is_err()
+                {
+                    let _ = done.call0(&JsValue::NULL);
+                }
+            }
+        });
+        JsFuture::from(wait).await?;
+    }
+    Ok(())
+}
+
 impl JobRunner for Browser {
     fn start(&mut self, job: Job) {
         self.runner.start(job);
@@ -335,6 +385,34 @@ impl Host for Browser {
 
     fn save_file(&mut self, name: &str, content: &[u8]) {
         self.check(download(name, content));
+    }
+
+    /// On a phone, the dialog of the system for sharing. Otherwise they are downloads.
+    fn save_photos(&mut self, photos: &[OpenedFile]) {
+        let shared = self.has_camera().then(|| share(photos)).flatten();
+        let (outbox, photos) = (self.outbox.clone(), photos.to_vec());
+        spawn_local(async move {
+            if let Some(shared) = shared {
+                let Err(error) = JsFuture::from(shared).await else {
+                    return;
+                };
+                let name = error.dyn_ref::<DomException>().map(DomException::name);
+                // The user closed the dialog, or it is still open.
+                if matches!(name.as_deref(), Some("AbortError" | "InvalidStateError")) {
+                    return;
+                }
+                // Chrome refuses more than a few files at once.
+                tracing::warn!(
+                    ?error,
+                    "the photos cannot be shared, so they are downloaded"
+                );
+            }
+            if let Err(error) = download_all(&photos).await {
+                tracing::error!(?error, "the photos cannot be downloaded");
+                let text = "The browser refused it. Its console has the details.".to_owned();
+                outbox.send(Message::Failed(text));
+            }
+        });
     }
 
     fn announce(&mut self, status: &str) {

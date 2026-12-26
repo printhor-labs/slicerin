@@ -39,6 +39,8 @@ pub enum ModelRequest {
     Film(bool),
     /// To choose photos that were taken before.
     ChoosePhotos,
+    /// To save the collected photos outside of the page, or to share them.
+    SavePhotos,
     /// To save a file with this name and content.
     Save(String, Vec<u8>),
 }

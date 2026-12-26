@@ -99,6 +99,13 @@ pub trait Host: JobRunner {
     fn read_dropped(&mut self, files: Vec<egui::DroppedFileHandle>);
     /// Gives a file to the user.
     fn save_file(&mut self, name: &str, content: &[u8]);
+    /// Gives photos to the user, in one step if the system can do that. A phone offers its gallery
+    /// and other apps and devices for them.
+    fn save_photos(&mut self, photos: &[OpenedFile]) {
+        for photo in photos {
+            self.save_file(&photo.name, &photo.content);
+        }
+    }
     /// Tells people who do not see the canvas what happened.
     fn announce(&mut self, _status: &str) {}
     /// The tag of the language that the user prefers, such as `es-ES`.

@@ -618,6 +618,12 @@ async function main(browser, server) {
   await until(() => run(`document.body.innerText.includes("Encaja con las demás")`), "a photo is judged at once");
   await examine("the photos on a phone");
   await picture("phone");
+  // The dialog of the system cannot be seen from here, so the page gets another one.
+  await run(`navigator.canShare = () => true;
+    navigator.share = async ({ files }) => { window.shared = files.map((file) => [file.name, file.type, file.size].join()); }`);
+  await run(`${named("Guardar o compartir las fotos")}.click()`);
+  const bytes = readFileSync(join(FIXTURES, "photos", "00.jpg")).length;
+  await until(() => run(`window.shared?.join() === "00.jpg,image/jpeg,${bytes}"`), "a phone shares its photos");
   // The camera goes around the object, and the page takes the photos by itself.
   await run(`${named("Usar la cámara")}.click()`);
   await until(async () => parseInt(await status()) >= 5, "the camera takes photos by itself");

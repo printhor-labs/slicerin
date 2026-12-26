@@ -456,7 +456,12 @@ fn buttons(ui: &mut Ui, studio: &mut Studio, cameras: Cameras) -> Option<ModelRe
         if !is_enough && wide(ui, Button::new(&make)) {
             studio.use_photos();
         }
-        ui.horizontal_wrapped(|ui| discard_all(ui, studio));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr("Save or share the photos")).clicked() {
+                request = Some(ModelRequest::SavePhotos);
+            }
+            discard_all(ui, studio);
+        });
         ui.collapsing(tr("The sheet with marks"), |ui| {
             if let Some(file) = sheet(ui, studio, wide) {
                 request = Some(file);
@@ -474,6 +479,9 @@ fn buttons(ui: &mut Ui, studio: &mut Studio, cameras: Cameras) -> Option<ModelRe
         }
         if ui.add(theme::primary(&make)).clicked() {
             studio.use_photos();
+        }
+        if ui.button(tr("Save the photos")).clicked() {
+            request = Some(ModelRequest::SavePhotos);
         }
         discard_all(ui, studio);
     });

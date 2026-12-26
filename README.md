@@ -234,14 +234,17 @@ the program its size and where each photo was taken. **This has only been tried 
    neighbours. The object should fill a third to half of each photo, with many marks around it. Do not zoom, and use no flash.
    Open them in the app, which checks each one at once and lets you discard it with one touch. They must be JPEG or PNG files. An iPhone saves JPEG after
    Settings, Camera, Formats, Most Compatible.
-5. Choose "Make the part".
+5. To keep the photos, choose "Save or share the photos" before the next step. A phone opens its dialog for sharing, which saves them in the
+   gallery or sends them, for example with AirDrop or by mail. Chrome on Android only shares a few at once, and downloads them otherwise. On a
+   computer they are saved as files.
+6. Choose "Make the part".
 
 ```sh
 slicerin inspect photos/*.jpg                       # which photos were used, and how exact the points are
 slicerin export photos/*.jpg -o part.3mf
 ```
 
-The base becomes flat, and the photos never leave your device.
+The base becomes flat, and the photos never leave your device unless you share them.
 
 ## Use with an AI client
 
