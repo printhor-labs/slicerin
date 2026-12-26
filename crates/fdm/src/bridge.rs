@@ -26,7 +26,7 @@ pub struct Bridge {
 ///
 /// # References
 ///
-/// - [Prusa: bridging](https://help.prusa3d.com/article/bridging_1765)
+/// - [Prusa: poor bridging](https://help.prusa3d.com/article/poor-bridging_1802)
 pub fn bridges(
     solid: &Region2,
     below: &Region2,

@@ -77,6 +77,7 @@ const SAME: &[&str] = &[
     // The two names with it are in the list.
     "{} of all",
     "Key(..)",
+    "Server(..)",
     "SignIn",
     "Slicerin",
     "X",

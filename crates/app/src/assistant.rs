@@ -5,7 +5,10 @@
 //! the user. There are no tools that throw work away or that save files: the user does that.
 
 use serde_json::{Value, json};
-use slicerin_engine::{CompareAlternatives, DrawLayer, DrawObjects, Effect, Operation, catalogue};
+use slicerin_engine::{
+    DrawLayer, DrawObjects, Effect, GetRecipe, GetSettings, InspectObject, ListObjects, Operation,
+    catalogue,
+};
 
 /// The tool that does what the button for slicing does.
 pub const SLICE: &str = "slice_objects";
@@ -98,9 +101,20 @@ pub fn chat_tools() -> Vec<Tool> {
     tools
 }
 
-/// Whether a tool plans something, which the interface cannot wait for.
+/// Tools that only look up what is known, whatever the size of the models is.
+const QUICK: [&str; 4] = [
+    GetRecipe::NAME,
+    GetSettings::NAME,
+    InspectObject::NAME,
+    ListObjects::NAME,
+];
+
+/// Whether a tool may take so long, at least for large models, that the interface cannot wait for
+/// it. New tools that look at something count as slow until they are known to be quick. Those that
+/// change the document are not here: the session [defers](slicerin_engine::Session::defer_scans)
+/// what takes long in them.
 pub fn is_slow(name: &str) -> bool {
-    [CompareAlternatives::NAME, DrawLayer::NAME].contains(&name)
+    is_read_only(name) && !QUICK.contains(&name)
 }
 
 /// Whether a tool only looks, so that the user need not hear about it.
@@ -113,6 +127,8 @@ pub fn is_read_only(name: &str) -> bool {
 mod tests {
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    use slicerin_engine::CompareAlternatives;
 
     use super::*;
 
@@ -130,6 +146,18 @@ mod tests {
         }
         for name in ["create_document", "open_job", "write_gcode"] {
             assert!(!has(name), "{name}");
+        }
+        // The interface never waits for a tool that looks at a model.
+        for name in [
+            "list_faces",
+            "check_object",
+            "draw_objects",
+            CompareAlternatives::NAME,
+        ] {
+            assert!(is_slow(name), "{name}");
+        }
+        for name in QUICK.iter().chain(&["create_object", "undo_change"]) {
+            assert!(!is_slow(name) && has(name), "{name}");
         }
         // An operation with another name would be offered again.
         let all = catalogue();

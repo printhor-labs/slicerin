@@ -19,6 +19,7 @@ pub use documents::{
     ListObjects, ObjectList, ObjectSummary, OpenJob, PlaceObject, RedoChange, RemoveObject,
     RenameObject, SaveJob, SettingsResponse, TurnObject, UndoChange,
 };
+pub(crate) use exchange::read_model;
 pub use exchange::{
     Bytes, ExportModel, ExportedModel, ImportModel, MakePhotoSheet, ModelFormat, NamedFile,
     PHOTO_ADVICE, PhotoSheet, is_photo, is_scan,
@@ -29,8 +30,9 @@ pub use inspection::{
 };
 pub(crate) use modelling::materials;
 pub use modelling::{
-    Combination, CombineObjects, CopyObject, CreateObject, EdgeList, EdgeSummary, EditObject,
-    GetRecipe, ListEdges, MadeObject, RecipeResponse, StepChange, StepSummary,
+    Axis, Combination, CombineObjects, CopyObject, CreateObject, EdgeList, EdgeSummary, EditObject,
+    ExactFace, FaceList, FaceName, FaceSummary, GetRecipe, ListEdges, ListFaces, MadeObject,
+    RecipeResponse, Side, SplitObject, StepChange, StepSummary,
 };
 pub use output::{Deposit, Gcode, Report, VerifyPlan, WriteGcode};
 pub use pictures::{DrawLayer, DrawObjects, LegendEntry, Picture};
@@ -150,9 +152,11 @@ const OPERATIONS: &[Entry] = &[
     entry::<CreateObject>(),
     entry::<GetRecipe>(),
     entry::<ListEdges>(),
+    entry::<ListFaces>(),
     entry::<EditObject>(),
     entry::<CopyObject>(),
     entry::<CombineObjects>(),
+    entry::<SplitObject>(),
     entry::<InspectObject>(),
     entry::<CheckObject>(),
     entry::<SectionObject>(),
@@ -178,10 +182,11 @@ dimensions that may change, and one step for each feature, with a name that the 
 understand. Read what each step did: one that changed no volume is in the wrong place. Look at the \
 result with `draw_objects` from several sides, and use `check_object`. To change a part, read \
 `get_recipe` and send only the differences with `edit_object`; this also drills, cuts and extends \
-imported models. Make the form first, and finish it afterwards: `list_edges` shows which edges can \
-become round or get a chamfer. Other steps flatten a surface, erase a detail in a box, refine a coarse round \
-surface, simplify a heavy one, add a texture, and twist, taper or bend the part. Shapes include \
-threads, outlines of letters, and outlines along a path in space. `copy_object` and `combine_objects` work with whole parts. Holes come out a little \
+imported models. To extrude something from a face or to cut into it, add or remove a shape with \"on\": \
+it chooses the face by the direction that it looks to, and `list_faces` shows the faces. To make a part higher, a wall thicker or a hole wider, push or pull the whole face with the step \"move_face\"; the shape \"face_outline\" makes a lid or a rim from the outline of a face. Make the form first, and finish it afterwards: `list_edges` shows which edges can \
+become round or get a chamfer. Other steps flatten a surface, erase a detail in a box, smooth a rough \
+surface such as that of a scan, refine a coarse round one, simplify a heavy one, add a texture, and twist, taper or bend the part. Shapes include \
+threads, outlines of letters, and outlines along a path in space. `split_object` cuts an object into pieces, and `copy_object` and `combine_objects` work with whole parts. Holes come out a little \
 narrower than drawn, so give screws about 0.2 to 0.4 mm more diameter.
 A file with points of a real object (a scan) becomes an object whose first step, a scan, calculates \
 the surface through them. It is always closed: `inspect_object` tells which part was measured and \

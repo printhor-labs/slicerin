@@ -1,9 +1,9 @@
 //! What the user works on, and its history.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,43 @@ pub struct Object {
     pub origin: Origin,
     pub solid: Solid,
     pub repairs: Repairs,
+    pub turned: Turned,
+}
+
+/// The latest forms of an object that is scaled or turned, because one operation needs them several
+/// times. They follow from the rest, so they do not count when objects are compared, and a copy,
+/// which may get another solid, starts without them.
+#[derive(Debug, Default)]
+pub struct Turned(Mutex<Vec<(Placement, Arc<Solid>)>>);
+
+impl Clone for Turned {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Turned {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// The solid of an object as it stands on the bed.
+#[derive(Debug)]
+pub enum Standing<'a> {
+    /// It is neither scaled nor turned.
+    Original(&'a Solid),
+    Turned(Arc<Solid>),
+}
+
+impl Deref for Standing<'_> {
+    type Target = Solid;
+    fn deref(&self) -> &Solid {
+        match self {
+            Self::Original(solid) => solid,
+            Self::Turned(solid) => solid,
+        }
+    }
 }
 
 /// Where a part came from.
@@ -79,8 +116,34 @@ pub struct Placed {
 
 impl Placed {
     /// The part, scaled and turned.
-    pub fn solid(&self, tolerance: &Tolerance) -> Result<Cow<'_, Solid>, SolidError> {
-        self.placement.apply(&self.object.solid, tolerance)
+    pub fn solid(&self, tolerance: &Tolerance) -> Result<Standing<'_>, SolidError> {
+        /// How many forms of an object are kept: the current one and that before it.
+        const KEPT: usize = 2;
+        let solid = &self.object.solid;
+        // Where it stands does not matter.
+        let key = Placement {
+            offset_mm: [0.0; 2],
+            ..self.placement
+        };
+        let forms = || {
+            self.object
+                .turned
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let known = forms().iter().find(|(other, _)| *other == key).cloned();
+        if let Some((_, known)) = known {
+            return Ok(Standing::Turned(known));
+        }
+        let Some(turned) = self.placement.apply(solid, tolerance)? else {
+            return Ok(Standing::Original(solid));
+        };
+        let turned = Arc::new(turned);
+        let mut forms = forms();
+        forms.truncate(KEPT - 1);
+        forms.insert(0, (key, Arc::clone(&turned)));
+        Ok(Standing::Turned(turned))
     }
 }
 

@@ -1,7 +1,7 @@
 //! Planes and local coordinate systems.
 
 use crate::primitives::{Affine3, InfiniteLine, Intersection, Point2, Point3, Rotation3, Vec3};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// An oriented plane in Hesse normal form: the points where `n · p = offset`,
 /// with `‖n‖ = 1`.
@@ -11,7 +11,7 @@ use serde::Serialize;
 /// # References
 ///
 /// - [Hesse normal form](https://en.wikipedia.org/wiki/Hesse_normal_form)
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Plane {
     normal: Vec3,
     offset: f64,

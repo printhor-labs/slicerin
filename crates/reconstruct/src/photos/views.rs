@@ -30,15 +30,12 @@ const AGREE: f32 = 1.0;
 /// not more pairs look through it. Then it is the mean of all of them, each one weighted by how
 /// exactly it can measure the distance.
 ///
-/// Choosing the best photos for each pixel (Schönberger et al. 2016) finds more in photos taken
-/// without a plan, but needs far more time without a graphics card.
-///
 /// # References
 ///
 /// - S. M. Seitz et al. (2006), *A comparison and evaluation of multi-view stereo reconstruction
 ///   algorithms*, [doi:10.1109/CVPR.2006.19](https://doi.org/10.1109/CVPR.2006.19)
-/// - J. L. Schönberger et al. (2016), *Pixelwise view selection for unstructured multi-view stereo*,
-///   [doi:10.1007/978-3-319-46487-9_31](https://doi.org/10.1007/978-3-319-46487-9_31)
+/// - M. Goesele, B. Curless, S. M. Seitz (2006), *Multi-View Stereo Revisited*,
+///   [doi:10.1109/CVPR.2006.199](https://doi.org/10.1109/CVPR.2006.199)
 pub fn measure(
     views: &[View],
     object: Bounds3,

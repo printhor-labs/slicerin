@@ -56,10 +56,22 @@ impl Solid {
             .iter()
             .map(|corners| (*corners, Operand::Second));
         let all: Vec<_> = own.chain(strip).collect();
+        // The faces that remain where they are keep their surfaces.
+        let surfaces = self.mesh().surfaces();
         if distance > 0.0 {
-            Self::from_arrangement(&all, |[solid, strip]| solid > 0 || strip > 0, tolerance)
+            Self::from_arrangement(
+                &all,
+                surfaces,
+                |[solid, strip]| solid > 0 || strip > 0,
+                tolerance,
+            )
         } else {
-            Self::from_arrangement(&all, |[solid, strip]| solid > 0 && strip <= 0, tolerance)
+            Self::from_arrangement(
+                &all,
+                surfaces,
+                |[solid, strip]| solid > 0 && strip <= 0,
+                tolerance,
+            )
         }
     }
 }

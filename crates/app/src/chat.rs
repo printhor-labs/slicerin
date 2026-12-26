@@ -1,4 +1,5 @@
-//! The conversation with Claude, without any drawing or network.
+//! The conversation with Claude, without any drawing or network. A server of the user can take the
+//! place of Claude: it gets fewer and simpler tools ([`simple`](crate::simple)).
 //!
 //! Claude answers, or asks for tools. Each tool is an operation on the document. Its result goes
 //! back, and so on until there is nothing left to do. The interface asks [`Chat::take_call`] and
@@ -22,10 +23,11 @@ use anthropic::types::beta::messages::{
     BetaToolUseBlock, MessageCreateParams,
 };
 use serde_json::Value;
-use slicerin_engine::GUIDE;
+use slicerin_engine::{GUIDE, Operation as _, RecipeResponse, UndoChange};
 
 use crate::assistant::{self, Answer};
 use crate::claude::{Access, Call, CallId, Heard};
+use crate::simple::{self, Workbench};
 
 /// The model.
 const MODEL: &str = "claude-opus-5-6";
@@ -38,6 +40,24 @@ const MOST_ROUNDS: usize = 60;
 
 /// The longest result of a tool, in bytes. A longer one would fill the conversation.
 const LONGEST_RESULT: usize = 100_000;
+
+/// The longest answer of a server of the user, in tokens. A small model that writes more than this
+/// repeats itself.
+const LONGEST_OF_SERVER: i64 = 2000;
+
+/// How often such a model may use tools. It does not notice when it goes in circles.
+const MOST_ROUNDS_OF_SERVER: usize = 12;
+
+/// The longest result of a tool for it, in bytes. It reads slowly.
+const LONGEST_RESULT_OF_SERVER: usize = 8000;
+
+/// How many mistakes in a row such a model may make with tools. To send the same request again
+/// counts as two, because it will do that for ever.
+const MOST_MISTAKES: usize = 4;
+
+/// How a small model writes a request for a tool. The server could not read the one that is still
+/// in the text.
+const UNREAD_TOOL: &str = "<function";
 
 /// Features of the interface that are not in all versions of it.
 const BETAS: [&str; 3] = [
@@ -149,8 +169,17 @@ pub struct Chat {
     phase: Phase,
     calls: CallId,
     rounds: usize,
+    /// Requests of a server since the user said something that are of no use a second time, and
+    /// why they failed.
+    tried: Vec<(ToolCall, Option<String>)>,
+    /// How the parts were made that a server made.
+    bench: Workbench,
+    /// The mistakes of a server with tools, one after another.
+    mistakes: usize,
     usage: Usage,
     can_retry: bool,
+    /// Whether the last change of the document is one of the model.
+    pub may_undo: bool,
 }
 
 impl Chat {
@@ -178,6 +207,8 @@ impl Chat {
             access: self.access.take(),
             // What the previous call still says is not for this conversation.
             calls: self.calls,
+            // The document stays.
+            bench: std::mem::take(&mut self.bench),
             ..Self::default()
         };
     }
@@ -192,6 +223,16 @@ impl Chat {
         self.usage
     }
 
+    /// Who answers: Claude, or the name of a server.
+    pub fn name(&self) -> &str {
+        self.access.as_ref().map_or("Claude", Access::name)
+    }
+
+    /// Whether a server of the user answers.
+    pub fn is_on_server(&self) -> bool {
+        matches!(self.access, Some(Access::Server(_)))
+    }
+
     /// Whether Claude has not finished.
     pub fn is_busy(&self) -> bool {
         !matches!(self.phase, Phase::Idle)
@@ -203,15 +244,29 @@ impl Chat {
     }
 
     /// Says something to Claude.
-    pub fn say(&mut self, text: &str) {
+    #[cfg(test)]
+    fn say(&mut self, text: &str) {
+        self.say_about(text, &[]);
+    }
+
+    /// Says something to Claude. A server also hears which objects there are, with their numbers,
+    /// because a small model would ask for them first, or guess.
+    pub fn say_about(&mut self, text: &str, objects: &[(u32, &str)]) {
         let text = text.trim();
         if text.is_empty() || self.is_busy() || self.access.is_none() {
             return;
         }
         self.turn = self.history.len();
-        self.history.push(BetaMessageParam::user(text));
+        let heard = if self.is_on_server() {
+            simple::with_objects(text, objects)
+        } else {
+            text.to_owned()
+        };
+        self.history.push(BetaMessageParam::user(heard));
         self.entries.push(Entry::User(text.to_owned()));
         self.rounds = 0;
+        self.mistakes = 0;
+        self.tried.clear();
         self.phase = Phase::Ready;
     }
 
@@ -236,7 +291,8 @@ impl Chat {
             }
         }
         self.end_tools("stopped");
-        self.fail("You stopped Claude.".to_owned(), true);
+        let text = format!("You stopped {}.", self.name());
+        self.fail(text, true);
     }
 
     /// The call that has to be made now, once.
@@ -250,13 +306,62 @@ impl Chat {
         self.calls = self.calls.wrapping_add(1);
         Some(Call {
             id: self.calls,
+            request: match access {
+                Access::Server(_) => request_to_server(self.history.clone()),
+                Access::Key(_) | Access::SignIn => request(self.history.clone()),
+            },
             access,
-            request: request(self.history.clone()),
         })
     }
 
     /// The tool that has to be used now, once. [`answer`](Self::answer) takes the result.
-    pub fn take_tool(&mut self) -> Option<ToolCall> {
+    /// `recipe_of` tells how an object of the document is made.
+    pub fn take_tool_with(
+        &mut self,
+        recipe_of: &mut dyn FnMut(u32) -> Option<RecipeResponse>,
+    ) -> Option<ToolCall> {
+        loop {
+            let mut call = self.next_tool()?;
+            if !self.is_on_server() {
+                return Some(call);
+            }
+            // Undoing twice is not the same as once, and it ends with the changes of the model.
+            let mut tried = self.tried.iter().filter(|_| call.name != UndoChange::NAME);
+            if let Some((_, error)) = tried.find(|(tried, _)| *tried == call) {
+                let error = match error {
+                    Some(error) => format!(
+                        "this is the same request as before, and it failed again: {error}. Change it"
+                    ),
+                    None => "this is already done; do not do it again".to_owned(),
+                };
+                self.mistakes += 1;
+                self.answer(Err(error));
+                continue;
+            }
+            // A small model sometimes starts with it, and the part of the user would be gone.
+            if call.name == UndoChange::NAME && !self.may_undo {
+                let error = "the user made the last change, not you, so you cannot undo it. Do what \
+                             the user asked for with another tool";
+                self.answer(Err(error.to_owned()));
+                continue;
+            }
+            match self.bench.translate(&call.name, call.request, recipe_of) {
+                Ok((name, request)) => {
+                    call.name = name;
+                    call.request = request;
+                    return Some(call);
+                }
+                Err(error) => self.answer(Err(error)),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn take_tool(&mut self) -> Option<ToolCall> {
+        self.take_tool_with(&mut |_| None)
+    }
+
+    fn next_tool(&mut self) -> Option<ToolCall> {
         let Phase::Working(work) = &mut self.phase else {
             return None;
         };
@@ -274,6 +379,11 @@ impl Chat {
 
     /// Takes what a tool returned.
     pub fn answer(&mut self, answer: Answer) {
+        let longest = if self.is_on_server() {
+            LONGEST_RESULT_OF_SERVER
+        } else {
+            LONGEST_RESULT
+        };
         let Phase::Working(work) = &mut self.phase else {
             return;
         };
@@ -281,10 +391,27 @@ impl Chat {
             return;
         };
         let answer = answer.and_then(|value| {
-            let is_short = without_picture(&value).to_string().len() <= LONGEST_RESULT;
+            let is_short = without_picture(&value).to_string().len() <= longest;
             let long = "the answer is too long for the conversation; ask for less";
             is_short.then_some(value).ok_or_else(|| long.to_owned())
         });
+        let answer = if longest == LONGEST_RESULT_OF_SERVER {
+            let request = ToolCall {
+                name: tool.name.clone(),
+                request: tool.input.clone(),
+            };
+            let is_known = self.tried.iter().any(|(tried, _)| *tried == request);
+            match &answer {
+                Ok(_) => self.mistakes = 0,
+                Err(_) => self.mistakes += 1,
+            }
+            if !is_known && (answer.is_err() || simple::is_making(&tool.name)) {
+                self.tried.push((request, answer.as_ref().err().cloned()));
+            }
+            answer.map(|answer| simple::shorten_answer(&tool.name, answer))
+        } else {
+            answer
+        };
         let state = match &answer {
             Ok(_) => ToolState::Done,
             Err(error) => ToolState::Failed(error.clone()),
@@ -307,15 +434,51 @@ impl Chat {
         }
         let results = std::mem::take(&mut work.results);
         self.history.push(BetaMessageParam::user(results));
+        self.go_on();
+    }
+
+    /// Lets the model go on after it used tools, unless it has done so many times.
+    fn go_on(&mut self) {
+        let most = if self.is_on_server() {
+            MOST_ROUNDS_OF_SERVER
+        } else {
+            MOST_ROUNDS
+        };
         self.rounds += 1;
-        if self.rounds < MOST_ROUNDS {
+        if self.mistakes >= MOST_MISTAKES {
+            self.phase = Phase::Idle;
+            self.mistakes = 0;
+            let text = format!(
+                "{} makes the same mistakes again and again, so it was stopped. Ask for one piece \
+                 after another, with its size.",
+                self.name()
+            );
+            self.fail(text, true);
+        } else if self.rounds < most {
             self.phase = Phase::Ready;
         } else {
             self.phase = Phase::Idle;
             self.rounds = 0;
-            let text = format!("Claude has used tools {MOST_ROUNDS} times. Go on?");
+            let text = format!("{} has used tools {most} times. Go on?", self.name());
             self.fail(text, true);
         }
+    }
+
+    /// A server says that there is a request for a tool, but could not read it: it is only text.
+    fn ask_again(&mut self, message: BetaMessage) {
+        if let Some(Entry::Claude(text)) = self.entries.last_mut()
+            && let Some(start) = text.find(UNREAD_TOOL)
+        {
+            text.truncate(start);
+        }
+        // An empty answer would be refused.
+        if message.content.iter().any(
+            |block| matches!(block, BetaContentBlock::Text(text) if !text.text.trim().is_empty()),
+        ) {
+            self.history.push(echo(message));
+        }
+        self.history.push(BetaMessageParam::user(simple::ASK_AGAIN));
+        self.go_on();
     }
 
     /// Takes what a call says, unless it was stopped.
@@ -367,6 +530,9 @@ impl Chat {
             Some(BetaStopReason::ToolUse) => {
                 let waiting: VecDeque<_> = message.tool_uses().cloned().collect();
                 self.match_tools(&waiting);
+                if waiting.is_empty() && self.is_on_server() {
+                    return self.ask_again(message);
+                }
                 self.history.push(echo(message));
                 self.phase = if waiting.is_empty() {
                     Phase::Ready
@@ -394,8 +560,11 @@ impl Chat {
                 // Claude would decline again with the same message in the history.
                 self.history.truncate(self.turn);
                 self.end_tools("not used");
-                let text = "Claude declined to answer this. Say it in another way.";
-                return self.fail(text.to_owned(), false);
+                let text = format!(
+                    "{} declined to answer this. Say it in another way.",
+                    self.name()
+                );
+                return self.fail(text, false);
             }
             Some(BetaStopReason::MaxTokens) => {
                 "The answer became too long. Ask for a smaller step."
@@ -462,6 +631,20 @@ fn request(history: Vec<BetaMessageParam>) -> MessageCreateParams {
     tools.fold(request, MessageCreateParams::add_tool)
 }
 
+/// The request to a server of the user. It has nothing that only Claude knows, and the server says
+/// which model it has. The beginning is always the same, so that the server reads it once.
+fn request_to_server(history: Vec<BetaMessageParam>) -> MessageCreateParams {
+    let request = MessageCreateParams::new("", history, LONGEST_OF_SERVER)
+        .system(simple::GUIDE)
+        // A small model that varies its words much also varies what is right.
+        .extra_field("temperature", 0.3);
+    let tools = simple::tools().into_iter().map(|tool| {
+        BetaTool::new(tool.name, BetaToolInputSchema::from_raw(tool.request))
+            .description(tool.description)
+    });
+    tools.fold(request, MessageCreateParams::add_tool)
+}
+
 /// An answer as a part of the history. If another model took over, what the first one thought and
 /// asked for is left out, as the interface demands. It also refuses empty texts.
 ///
@@ -512,6 +695,7 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
     use super::*;
+    use crate::claude::Server;
 
     fn chat() -> Chat {
         let mut chat = Chat::default();
@@ -679,6 +863,108 @@ mod tests {
         chat.take_tool();
         chat.answer(Ok(json!("x".repeat(LONGEST_RESULT))));
         assert!(messages(&mut chat)[2].to_string().len() < 1000);
+    }
+
+    fn chat_on_server() -> Chat {
+        let mut chat = Chat::default();
+        let server = Server::new("cellar:1111", "secret").unwrap();
+        chat.connect(Access::Server(server));
+        chat
+    }
+
+    #[test]
+    fn a_server_gets_a_short_request_and_flat_steps_become_a_recipe() {
+        let mut chat = chat_on_server();
+        chat.say("a plate");
+        let request = json!(chat.take_call().unwrap().request);
+        for only_claude in [
+            "thinking",
+            "fallbacks",
+            "cache_control",
+            "context_management",
+        ] {
+            assert!(request.get(only_claude).is_none(), "{only_claude}");
+        }
+        assert!(request.to_string().len() < 14_000);
+        let step = json!({ "name": "base", "shape": "sphere", "diameter": 4 });
+        let mut message = tools(&["create_object", "draw_objects"]);
+        if let BetaContentBlock::ToolUse(tool) = &mut message.content[0] {
+            tool.input = json!({ "name": "Ball", "steps": [step] });
+        }
+        done(&mut chat, message);
+        let tool = chat.take_tool().unwrap();
+        assert_eq!(tool.request["recipe"]["steps"][0]["name"], "base");
+        chat.answer(Ok(json!({})));
+        // It was not offered, so it is refused without asking anybody.
+        assert!(chat.take_tool().is_none());
+        let messages = messages(&mut chat);
+        assert_eq!(messages[2]["content"][1]["is_error"], true);
+        chat.stop();
+        let stopped = Entry::Problem("You stopped cellar.".to_owned());
+        assert_eq!(chat.entries().last(), Some(&stopped));
+    }
+
+    #[test]
+    fn a_server_that_repeats_a_mistake_is_stopped() {
+        let mut chat = chat_on_server();
+        chat.say("a chair");
+        let step = json!({ "name": "back", "shape": "cylinder", "diameter": 60 });
+        for round in 0..3 {
+            assert!(chat.take_call().is_some(), "{round}");
+            let mut message = tools(&["create_object"]);
+            if let BetaContentBlock::ToolUse(tool) = &mut message.content[0] {
+                tool.input = json!({ "name": "Chair", "steps": [step] });
+            }
+            done(&mut chat, message);
+            assert!(chat.take_tool().is_none());
+        }
+        assert!(chat.take_call().is_none() && !chat.is_busy());
+        let Some(Entry::Problem(text)) = chat.entries().last() else {
+            panic!("{:?}", chat.entries());
+        };
+        assert!(text.contains("again and again"), "{text}");
+        // Another wish starts from zero, and the model knows what happened.
+        chat.say("a box");
+        let messages = messages(&mut chat);
+        assert!(messages[4].to_string().contains("same request as before"));
+    }
+
+    #[test]
+    fn what_a_server_has_made_is_not_made_twice() {
+        let mut chat = chat_on_server();
+        chat.say("a ball");
+        let step = json!({ "name": "ball", "shape": "sphere", "diameter": 6 });
+        for round in 0..2 {
+            chat.take_call();
+            let mut message = tools(&["create_object"]);
+            if let BetaContentBlock::ToolUse(tool) = &mut message.content[0] {
+                tool.input = json!({ "name": "Ball", "steps": [step] });
+            }
+            done(&mut chat, message);
+            assert_eq!(chat.take_tool().is_some(), round == 0);
+            chat.answer(Ok(json!({ "object": 1 })));
+        }
+        assert!(messages(&mut chat)[4].to_string().contains("already done"));
+    }
+
+    #[test]
+    fn a_tool_that_the_server_could_not_read_is_asked_for_again_but_not_for_ever() {
+        let mut chat = chat_on_server();
+        chat.say("a plate");
+        for round in 1..=MOST_ROUNDS_OF_SERVER {
+            assert_eq!(messages(&mut chat).len(), 2 * round - 1);
+            let text = "I make it. <function name=\"create_object\">{'steps': [}";
+            chat.hear(chat.calls, Heard::Text(text.to_owned()));
+            let mut message = BetaMessage::mock(text);
+            message.stop_reason = Some(BetaStopReason::ToolUse);
+            done(&mut chat, message);
+        }
+        assert!(chat.take_call().is_none() && chat.can_retry());
+        assert!(
+            chat.entries()
+                .iter()
+                .all(|entry| !matches!(entry, Entry::Claude(text) if text.contains('<')))
+        );
     }
 
     #[test]

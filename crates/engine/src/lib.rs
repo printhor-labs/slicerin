@@ -37,25 +37,26 @@ pub use document::{Form, ObjectId};
 pub use error::{CallError, OperationError, RecipeError};
 pub use job::{JobFile, JobObject};
 pub use operations::{
-    AdjustSettings, Alternative, ArrangeObjects, Bytes, ChangeSettings, CheckObject, Combination,
-    CombineObjects, CompareAlternatives, Comparison, CopyObject, CreateDocument, CreateObject,
-    DefectGroup, DefectName, Deposit, Description, DiagnosticGroup, DiagnosticPlace, Done,
-    DrawLayer, DrawObjects, EdgeList, EdgeSummary, EditObject, Effect, Estimate, ExportModel,
-    ExportedModel, GUIDE, Gcode, GetRecipe, GetSettings, ImportModel, InspectObject, LayObject,
-    LegendEntry, ListEdges, ListObjects, MadeObject, MakePhotoSheet, Measurements, ModelFormat,
-    NamedFile, Needs, NewPlacement, ObjectList, ObjectSummary, Occurrence, OpenJob, Operation,
-    Orientation, PHOTO_ADVICE, PhotoSheet, Picture, PlaceObject, PlanId, PlanObjects, PlanSummary,
-    PreparedPlan, Printability, PrintabilityIssue, PrintabilityName, RecipeResponse, RedoChange,
-    RemoveObject, RenameObject, RepairSummary, Report, SaveJob, SectionObject, SectionSummary,
-    SettingsResponse, StepChange, StepSummary, SuggestOrientations, Suggestions, TurnObject,
+    AdjustSettings, Alternative, ArrangeObjects, Axis, Bytes, ChangeSettings, CheckObject,
+    Combination, CombineObjects, CompareAlternatives, Comparison, CopyObject, CreateDocument,
+    CreateObject, DefectGroup, DefectName, Deposit, Description, DiagnosticGroup, DiagnosticPlace,
+    Done, DrawLayer, DrawObjects, EdgeList, EdgeSummary, EditObject, Effect, Estimate, ExactFace,
+    ExportModel, ExportedModel, FaceList, FaceName, FaceSummary, GUIDE, Gcode, GetRecipe,
+    GetSettings, ImportModel, InspectObject, LayObject, LegendEntry, ListEdges, ListFaces,
+    ListObjects, MadeObject, MakePhotoSheet, Measurements, ModelFormat, NamedFile, Needs,
+    NewPlacement, ObjectList, ObjectSummary, Occurrence, OpenJob, Operation, Orientation,
+    PHOTO_ADVICE, PhotoSheet, Picture, PlaceObject, PlanId, PlanObjects, PlanSummary, PreparedPlan,
+    Printability, PrintabilityIssue, PrintabilityName, RecipeResponse, RedoChange, RemoveObject,
+    RenameObject, RepairSummary, Report, SaveJob, SectionObject, SectionSummary, SettingsResponse,
+    Side, SplitObject, StepChange, StepSummary, SuggestOrientations, Suggestions, TurnObject,
     UndoChange, VerifyPlan, WriteGcode, catalogue, is_photo, is_scan,
 };
 pub use placement::Placement;
 pub use recipe::{
-    Action, Body, Dimension, DimensionError, EdgeName, Edges, FileReference, FontName, LatticeName,
-    ModelReference, Outline, Path, PathPiece, PhotoLeftOut, PhotoSummary, Photos, Piece, Range,
-    Recipe, Repeat, Scan, ScanAlignment, ScanFile, ScanGap, ScanJob, ScanScale, ScanSummary, Shape,
-    Step, TextureName, TextureSide, Turn, scan_surface,
+    Action, Body, Dimension, DimensionError, EdgeName, Edges, Face, FileReference, FontName,
+    JobKind, LatticeName, ModelReference, Outline, Path, PathPiece, PhotoLeftOut, PhotoSummary,
+    Photos, Piece, Range, Recipe, Repeat, Scan, ScanAlignment, ScanFile, ScanGap, ScanJob,
+    ScanScale, ScanSummary, Shape, Step, TextureName, TextureSide, Turn, scan_surface,
 };
 pub use session::Session;
 pub use slicerin_cam::monitor::{

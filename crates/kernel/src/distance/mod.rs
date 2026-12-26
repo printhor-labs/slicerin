@@ -35,7 +35,7 @@ impl Region2 {
     ///
     /// # References
     ///
-    /// - [Line segment intersection](https://en.wikipedia.org/wiki/Line_segment_intersection)
+    /// - [Line segment intersection](https://en.wikipedia.org/wiki/Intersection_(geometry)#Two_line_segments)
     pub fn contains_segment(&self, segment: Line<Point2>, tolerance: f64) -> bool {
         Outline::new(self, tolerance).contains_segment(segment)
     }

@@ -16,7 +16,7 @@ use egui_kittest::{
 use slicerin_app::accessible::{Act, Element, Entry, Mirror};
 use slicerin_app::{
     Access, Answer, Call, Heard, Host, Job, JobEvent, JobRunner, Message, OpenedFile, Outbox,
-    RequestId, SlicerinApp, Task, Tool, investigate, slice, work,
+    RequestId, Server, SlicerinApp, Task, Tool, investigate, slice, work,
 };
 use slicerin_engine::{FdmSettings, InfillPattern, JobFile};
 #[cfg(target_arch = "wasm32")]
@@ -1174,6 +1174,8 @@ fn claude_makes_a_part_in_the_chat_and_looks_at_it() {
     assert!(user.sees("create object: done"));
 
     user.claude_says(uses("draw_objects", serde_json::json!({ "size": 64 })));
+    // The picture is drawn away from the page.
+    user.work();
     let (_, request) = user.claude_is_asked();
     let picture = &request["messages"][4]["content"][0]["content"][0];
     assert_eq!(picture["source"]["media_type"], "image/png");
@@ -1196,6 +1198,176 @@ fn claude_makes_a_part_in_the_chat_and_looks_at_it() {
 
     user.click("Disconnect");
     assert!(user.sees("API key"));
+}
+
+/// Connects the chat with a server of the user and says something.
+fn chat_with_server(user: &mut User, address: &str, key: &str, text: &str) {
+    use eframe::egui::accesskit::Role;
+    user.click("Chat");
+    let field = |user: &mut User, role, label: &str, text: &str| {
+        let harness = &mut user.harness;
+        harness.get_by_role_and_label(role, label).scroll_to_me();
+        harness.run();
+        harness.get_by_role_and_label(role, label).click();
+        harness.run();
+        harness.event(eframe::egui::Event::Text(text.to_owned()));
+        harness.run();
+    };
+    field(user, Role::TextInput, "Address of the server", address);
+    field(user, Role::PasswordInput, "Key of the server", key);
+    user.harness.key_press(Key::Enter);
+    user.harness.run();
+    let host = Server::new(address, "").map(|server| Access::Server(server).name().to_owned());
+    let label = format!("Message to {}", host.unwrap());
+    user.enter(Role::MultilineTextInput, &label, text);
+}
+
+#[test]
+fn a_server_of_the_user_takes_the_place_of_claude() {
+    let mut user = User::new();
+    chat_with_server(
+        &mut user,
+        "http://cellar:1111/docs/",
+        "sk-test",
+        "Make a plate",
+    );
+    let (call, request) = user.claude_is_asked();
+    let server = Server::new("http://cellar:1111", "sk-test").unwrap();
+    assert_eq!(call.access, Access::Server(server));
+    assert!(!request.to_string().contains("sk-test"));
+    assert!(user.sees("cellar is working…"));
+
+    let step = serde_json::json!({
+        "name": "base", "shape": "box", "width": 40, "depth": 20, "height": 3,
+    });
+    let made = serde_json::json!({ "name": "Plate", "steps": [step] });
+    user.claude_says(uses("create_object", made));
+    assert!(user.sees("40.00 × 20.00 × 3.00 mm"));
+    user.claude_says(BetaMessage::mock("Ready"));
+    user.click("Disconnect");
+    assert!(user.sees("Your own server"));
+}
+
+#[test]
+fn a_server_can_only_undo_its_own_changes() {
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    chat_with_server(&mut user, "http://cellar:1111", "", "Make it higher");
+    user.claude_says(uses("undo_change", serde_json::json!({})));
+    // The part of the user is still there, and the model hears why.
+    let (_, request) = user.claude_is_asked();
+    assert!(
+        request
+            .to_string()
+            .contains("the user made the last change")
+    );
+    assert!(user.sees("12.00 × 8.00 × 4.80 mm"));
+    let higher = serde_json::json!({ "object": 1, "face": "top", "distance": 2 });
+    user.claude_says(uses("move_face", higher));
+    user.work();
+    assert!(user.sees("12.00 × 8.00 × 6.80 mm"));
+    user.claude_says(uses("undo_change", serde_json::json!({})));
+    assert!(user.sees("12.00 × 8.00 × 4.80 mm"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+use slicerin_app::Caller;
+
+/// Talks to a real server. `AI_SERVER` is its address and `AI_KEY` its key:
+/// `AI_SERVER=http://localhost:8080 AI_KEY=… cargo test -p slicerin-app --test ui real_server -- --ignored --nocapture`
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a server with a model"]
+#[allow(clippy::print_stdout)]
+fn a_real_server_makes_and_changes_a_part() {
+    let read = |name| std::env::var(name).unwrap_or_default();
+    let mut user = User::new();
+    let text = "Haz una placa de 40 x 20 x 3 mm con un agujero de 5 mm de diámetro en el centro";
+    chat_with_server(&mut user, &read("AI_SERVER"), &read("AI_KEY"), text);
+    let outbox = user.outbox.borrow().clone().unwrap();
+    let mut caller = Caller::new(outbox);
+    let mut made = 0;
+    let mut converse = |user: &mut User| {
+        let start = std::time::Instant::now();
+        while user.sees("is working…") {
+            let calls = user.asked.borrow().calls.len();
+            if calls > made {
+                made = calls;
+                caller.call(user.claude_is_asked().0);
+            }
+            assert!(start.elapsed().as_secs() < 120, "it takes too long");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            user.harness.run_steps(2);
+        }
+        let last = user.claude_is_asked().1["messages"].to_string();
+        println!("{:.1} s: {last}", start.elapsed().as_secs_f64());
+    };
+    converse(&mut user);
+    assert!(user.sees("40.00 × 20.00 × 3.00 mm"));
+    use eframe::egui::accesskit::Role;
+    let host = Server::new(&read("AI_SERVER"), "").map(Access::Server);
+    let label = format!("Message to {}", host.unwrap().name());
+    user.enter(Role::MultilineTextInput, &label, "Hazla de 60 mm de ancho");
+    converse(&mut user);
+    assert!(user.sees("60.00 × 20.00 × 3.00 mm"));
+}
+
+/// Prints what a real server does with the text `AI_TEXT`, message by message, for `AI_SECONDS`.
+/// `AI_MODEL` is the path of an STL file to open first, if there is one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a server with a model"]
+#[allow(clippy::print_stdout)]
+fn a_real_server_is_watched() {
+    let read = |name| std::env::var(name).unwrap_or_default();
+    let mut user = User::new();
+    if let Ok(model) = std::fs::read(read("AI_MODEL")) {
+        user.open(&[("model.stl", &model)]);
+    }
+    chat_with_server(
+        &mut user,
+        &read("AI_SERVER"),
+        &read("AI_KEY"),
+        &read("AI_TEXT"),
+    );
+    let outbox = user.outbox.borrow().clone().unwrap();
+    let mut caller = Caller::new(outbox);
+    let (mut made, mut shown, mut done) = (0, 0, 0);
+    let start = std::time::Instant::now();
+    let limit = read("AI_SECONDS").parse().unwrap_or(60);
+    while user.sees("is working…") && start.elapsed().as_secs() < limit {
+        let calls = user.asked.borrow().calls.len();
+        if calls > made {
+            made = calls;
+            let (call, request) = user.claude_is_asked();
+            let messages = request["messages"].as_array().unwrap();
+            for message in &messages[shown..] {
+                println!("{:.1} s: {message}", start.elapsed().as_secs_f64());
+            }
+            shown = messages.len();
+            caller.call(call);
+        }
+        let jobs = user.asked.borrow().jobs.len();
+        if jobs > done {
+            done = jobs;
+            // The chat shows that it is busy, so the page never comes to rest.
+            let job = user.asked.borrow().jobs.last().unwrap().clone();
+            let event = work(&job, &());
+            let outbox = user.outbox.borrow().clone().unwrap();
+            outbox.send(Message::Job(job.run, event));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        user.harness.run_steps(2);
+    }
+    for text in [
+        "times. Go on?",
+        "too long",
+        "not complete",
+        "cannot be reached",
+    ] {
+        println!("{text}: {}", user.sees(text));
+    }
+    println!("{:.1} s, {made} calls", start.elapsed().as_secs_f64());
 }
 
 #[test]
@@ -1306,8 +1478,10 @@ impl User {
     /// Does the last job, whatever it is.
     fn work(&mut self) {
         let job = self.asked.borrow().jobs.last().unwrap().clone();
-        let event = work(&job, &());
-        self.hear(Message::Job(job.run, event));
+        let message = Message::Job(job.run, work(&job, &()));
+        self.outbox.borrow().as_ref().unwrap().send(message);
+        // The chat may go on, see `hear_claude`.
+        self.harness.run_steps(8);
     }
 }
 
@@ -1329,12 +1503,12 @@ fn a_scan_is_calculated_away_from_the_page() {
     assert!(user.sees("ball.xyz is on the bed") && user.sees("2 parts on the bed"));
     assert!(user.sees("1500 points"));
 
-    // Slicing gets the surface, so it does not calculate it again.
+    // Slicing gets the surface and the part, so it does not calculate them again.
     user.harness
         .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
     user.harness.run();
     let job = user.asked.borrow().jobs.last().unwrap().clone();
-    assert_eq!((job.models.len(), job.surfaces.len()), (2, 1));
+    assert_eq!((job.models.len(), job.surfaces.len()), (2, 2));
     user.finish_job();
     assert!(user.sees("The G-code is ready"));
 
@@ -1349,6 +1523,75 @@ fn a_scan_is_calculated_away_from_the_page() {
     user.work();
     user.click("Model");
     assert!(user.sees("2 parts on the bed"));
+}
+
+#[test]
+fn a_surface_becomes_smooth_away_from_the_page() {
+    use serde_json::json;
+
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    user.click("Assistant");
+    let step = json!({ "name": "smooth", "do": { "smooth": { "size_mm": 1 } } });
+    let request = json!({ "object": 1, "steps": [{ "put": { "step": step } }] });
+    assert_eq!(user.assistant_asks("edit_object", request), None);
+    assert!(user.sees("Making the part"));
+    user.work();
+    let made = user.assistant_hears(1).unwrap().unwrap();
+    assert_eq!(made["steps"][1]["name"], "smooth");
+    // Neither does the page wait for these.
+    for (id, tool) in [(2, "suggest_orientations"), (3, "check_object")] {
+        assert_eq!(user.assistant_asks(tool, json!({ "object": 1 })), None);
+        assert_eq!(user.asked.borrow().jobs.last().unwrap().surfaces.len(), 2);
+        user.work();
+        assert!(user.assistant_hears(id).unwrap().is_ok());
+    }
+}
+
+#[test]
+fn what_the_user_does_meanwhile_is_done_afterwards() {
+    use serde_json::json;
+
+    let mut user = User::new();
+    user.click("Assistant");
+    // The ball makes the part something that is not quick to make.
+    let step = |name, shape| {
+        let body = json!({ "shape": shape, "at_mm": [0, 0, 5] });
+        json!({ "name": name, "do": { "add": body } })
+    };
+    let steps = [
+        step("block", json!({ "box": { "size_mm": ["width", 10, 10] } })),
+        step("ball", json!({ "sphere": { "radius_mm": 1 } })),
+    ];
+    let recipe = json!({ "parameters": { "width": 16 }, "steps": steps });
+    let request = json!({ "name": "Block", "recipe": recipe });
+    assert_eq!(user.assistant_asks("create_object", request), None);
+    user.work();
+    assert!(user.assistant_hears(1).unwrap().is_ok());
+    assert!(user.sees("16.00 × 10.00 × 11.00 mm"));
+
+    // While the first size is calculated, only the last one of the others is kept.
+    let count = user.asked.borrow().jobs.len();
+    for width in ["18", "19", "20"] {
+        user.write("width", width);
+    }
+    assert_eq!(user.asked.borrow().jobs.len(), count + 1);
+    user.work();
+    assert_eq!(user.asked.borrow().jobs.len(), count + 2);
+    user.work();
+    assert!(user.sees("20.00 × 10.00 × 11.00 mm"));
+    assert_eq!(user.asked.borrow().jobs.len(), count + 2);
+
+    // The user's change comes first, and the assistant is told.
+    assert_eq!(
+        user.assistant_asks("check_object", json!({ "object": 1 })),
+        None
+    );
+    user.write("width", "24");
+    let answer = user.assistant_hears(2).unwrap();
+    assert!(answer.unwrap_err().contains("changed the document"));
+    user.work();
+    assert!(user.sees("24.00 × 10.00 × 11.00 mm"));
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! Straight lines without ends.
 
+use serde::{Deserialize, Serialize};
+
 use crate::primitives::{Point, Point2, Point3, Vector};
 
 /// Largest sine of the angle between two directions that is attributed to
@@ -12,7 +14,11 @@ const PARALLEL_ROUNDING: f64 = 1e-14;
 /// # References
 ///
 /// - [Line](https://en.wikipedia.org/wiki/Line_(geometry))
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "P: Serialize, P::Vector: Serialize",
+    deserialize = "P: Deserialize<'de>, P::Vector: Deserialize<'de>"
+))]
 pub struct InfiniteLine<P: Point> {
     origin: P,
     direction: P::Vector,

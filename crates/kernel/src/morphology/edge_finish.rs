@@ -17,9 +17,9 @@
 //!
 //! - [Fillet](https://en.wikipedia.org/wiki/Fillet_(mechanics))
 //! - [Chamfer](https://en.wikipedia.org/wiki/Chamfer)
-//! - G. Kós, R. R. Martin and T. Várady (2000), *Methods to recover constant radius rolling ball
-//!   blends in reverse engineering*,
-//!   [doi:10.1016/S0167-8396(99)00043-6](https://doi.org/10.1016/S0167-8396(99)00043-6)
+//! - J. Vida, R. R. Martin and T. Várady (1994), *A survey of blending methods that use parametric
+//!   surfaces*,
+//!   [doi:10.1016/0010-4485(94)90023-X](https://doi.org/10.1016/0010-4485(94)90023-X)
 
 use std::collections::BTreeMap;
 
@@ -440,7 +440,7 @@ struct Tool<'a> {
 ///
 /// # References
 ///
-/// - [Slerp](https://en.wikipedia.org/wiki/Slerp)
+/// - [Spherical linear interpolation](https://en.wikipedia.org/wiki/Spherical_linear_interpolation)
 fn between([a, b]: [Vec3; 2], share: f64) -> Vec3 {
     let angle = a.angle_to(b);
     let mixed = a * libm::sin(angle * (1.0 - share)) + b * libm::sin(angle * share);

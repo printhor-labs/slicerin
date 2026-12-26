@@ -181,11 +181,12 @@ type Loops = Vec<(Plane, Vec<[u32; 2]>)>;
 
 /// Joins sides into loops, and loops in one plane into one group.
 ///
-/// The normal of a loop is the sum of the cross products of its corners, which is Newell's method.
+/// The normal of a loop is the direction of its vector area, the sum of the cross products of its
+/// corners.
 ///
 /// # References
 ///
-/// - [Newell's algorithm](https://en.wikipedia.org/wiki/Newell%27s_algorithm)
+/// - [Vector area](https://en.wikipedia.org/wiki/Vector_area)
 fn planar_loops(
     mut sides: Vec<[u32; 2]>,
     point: &impl Fn(u32) -> Point3,

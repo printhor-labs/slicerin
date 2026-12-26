@@ -24,7 +24,7 @@ pub struct Fill {
 ///
 /// # References
 ///
-/// - [Sparse table](https://en.wikipedia.org/wiki/Range_minimum_query#Solution_using_constant_time_and_linearithmic_space)
+/// - [Sparse table](https://en.wikipedia.org/wiki/Range_minimum_query#Solution_using_constant_time_after_linearithmic_space_and_time_pre-computation)
 /// - [Boolean operations on polygons](https://en.wikipedia.org/wiki/Boolean_operations_on_polygons)
 pub struct Common<'a> {
     sections: &'a [Region2],

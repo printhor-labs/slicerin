@@ -434,8 +434,12 @@ async function main(browser, server) {
 
   await press("z", "KeyZ", 90);
   const photos = Array.from({ length: 20 }, (_, i) => `${String(i).padStart(2, "0")}.jpg`);
-  for (const name of photos) await drop(name, readFileSync(join(FIXTURES, "photos", name)));
-  await says("20 photos are ready");
+  // The part depends on the order of the photos, and files that are dropped one after another may be
+  // read in another order.
+  for (const [i, name] of photos.entries()) {
+    await drop(name, readFileSync(join(FIXTURES, "photos", name)));
+    await says(`${i + 1} photos are ready`);
+  }
   await picture("photos");
   await pressNamed("Make the part");
   await says("Calculating the surface");
@@ -546,6 +550,7 @@ async function main(browser, server) {
   await pressNamed("Chat");
   await picture("chat-key");
   await showText(true);
+  await examine("the access to the chat");
   await writeNamed("API key", "sk-test");
   await useNamed("Connect");
   await writeNamed("Message to Claude", "Make a block");

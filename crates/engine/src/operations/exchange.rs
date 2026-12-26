@@ -16,12 +16,12 @@ use slicerin_kernel::{Bounds2, Model, Point2, Point3, Tolerance};
 
 use super::modelling::{make, materials, recipe};
 use super::{Effect, ObjectList, Operation};
-use crate::document::{Command, Object, ObjectId, Origin, Placed};
+use crate::document::{Command, Object, ObjectId, Origin, Placed, Turned};
 use crate::error::OperationError;
 use crate::placement::Placement;
 use crate::recipe::{
-    Action, Body, Cloud, FileReference, ModelReference, Photos, Recipe, Scan, ScanFile, ScanScale,
-    Shape,
+    Action, Body, Cloud, FileReference, ModelReference, Photos, Recipe, Scan, ScanFile, ScanJob,
+    ScanScale, Shape,
 };
 use crate::session::Session;
 
@@ -122,9 +122,27 @@ impl Operation for ImportModel {
             let name = self.name.clone();
             return Err(OperationError::NotCloud { name });
         }
-        let objects = read_model(&self.name, &self.content.0, &session.tolerance)?;
+        let objects = objects_of(session, &self.name, &self.content.0)?;
         add_objects(session, objects, self.replaces)
     }
+}
+
+/// The objects of a file with a model. A session that defers does not read large ones itself.
+pub(super) fn objects_of(
+    session: &Session,
+    name: &str,
+    content: &[u8],
+) -> Result<Vec<Object>, OperationError> {
+    /// The size of a file that is read in some milliseconds, in bytes.
+    const SMALL: usize = 150_000;
+    if !session.is_deferring || content.len() <= SMALL {
+        return read_model(name, content, &session.tolerance);
+    }
+    let file = FileReference::new(name, content);
+    let ready = session.ready_files.iter().find(|ready| ready.file == file);
+    ready
+        .map(|ready| ready.objects.clone())
+        .ok_or_else(|| OperationError::NeedsScan(Box::new(ScanJob::file(name, content))))
 }
 
 /// A format for models.
@@ -464,7 +482,7 @@ fn beside(objects: Vec<Object>, taken: &[Bounds2]) -> Vec<Placed> {
 }
 
 /// All objects of a file, in the order of the file.
-pub fn read_model(
+pub(crate) fn read_model(
     name: &str,
     bytes: &[u8],
     tolerance: &Tolerance,
@@ -505,6 +523,7 @@ pub fn read_model(
                 origin: Origin::File(ModelReference { file, item }),
                 solid,
                 repairs: imported.repairs,
+                turned: Turned::default(),
             })
         },
     );

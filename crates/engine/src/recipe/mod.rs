@@ -8,20 +8,24 @@
 //! - [Parametric design](https://en.wikipedia.org/wiki/Parametric_design)
 //! - [Constructive solid geometry](https://en.wikipedia.org/wiki/Constructive_solid_geometry)
 
+mod away;
 mod build;
 mod expression;
 mod path;
 mod scan;
+mod smooth;
 mod text;
 mod texture;
 
+pub(crate) use away::{ReadyFile, ReadyPart, request as request_part};
 pub(crate) use build::{Materials, Workshop, chosen_lines};
 pub use expression::{Dimension, DimensionError};
-pub(crate) use scan::{Cloud, ReadyScan};
+pub(crate) use scan::{Cloud, ReadyScan, ReadySurface, pack_scan, pack_smooth};
 pub use scan::{
-    PhotoLeftOut, PhotoSummary, Photos, Scan, ScanAlignment, ScanFile, ScanGap, ScanJob, ScanScale,
-    ScanSummary, scan_surface,
+    JobKind, PhotoLeftOut, PhotoSummary, Photos, Scan, ScanAlignment, ScanFile, ScanGap, ScanJob,
+    ScanScale, ScanSummary, scan_surface,
 };
+pub(crate) use smooth::Smoothed;
 
 use std::collections::BTreeMap;
 
@@ -142,6 +146,27 @@ pub enum Action {
         /// The box. It must contain the whole detail, and at a hole through the part both ends.
         within: Range,
     },
+    /// Pushes or pulls a whole face: makes a part higher, a wall thicker, a pocket deeper or a hole
+    /// wider. The faces next to it get longer or shorter. The face must be flat or exactly round;
+    /// `flatten` makes a rough one flat first.
+    MoveFace {
+        /// The direction that a flat face looks to, out of the material, such as `[0, 0, 1]` for the
+        /// top. The largest one that looks there moves. Leave it out for a round face.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        towards: Option<[Dimension; 3]>,
+        /// Whether the farthest face in the direction moves, and not the largest: the top of the back
+        /// of a chair, and not its seat. Tiny faces do not count, and it is an error if the part
+        /// does not end there in a flat face.
+        #[serde(default)]
+        outermost: bool,
+        /// Only faces that lie entirely in this box, such as the wall of one hole. Without `towards`
+        /// it is needed, and the largest round face in it moves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        within: Option<Range>,
+        /// How far, in mm: positive out of the material, negative into it. A hole becomes wider with
+        /// a negative one, by twice as much in diameter.
+        distance_mm: Dimension,
+    },
     /// Improves the resolution of round surfaces, for example of a coarse model from a file:
     /// divides their triangles and moves the new points outwards to where the round surface should
     /// be. Flat faces and sharp edges stay.
@@ -153,6 +178,20 @@ pub enum Action {
         /// models: a cylinder with 8 sides needs more than `"pi / 4"`.
         #[serde(default = "sharp")]
         sharp_rad: Dimension,
+    },
+    /// Makes a rough surface smooth, for example that of a scan, of photos or of an uneven model.
+    /// Wide forms keep their size, and flat faces and long sharp edges stay.
+    Smooth {
+        /// Bumps and hollows narrower than about this disappear, in mm. Try 2 to 5; larger values
+        /// also remove small details of the object.
+        #[serde(default = "smooth_size")]
+        size_mm: Dimension,
+        /// Edges sharper than this angle, in radians, stay sharp.
+        #[serde(default = "smooth_sharp")]
+        sharp_rad: Dimension,
+        /// Only change what lies in this box.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        within: Option<Range>,
     },
     /// Uses fewer triangles, and loses details smaller than the error. Good for heavy models from
     /// scans.
@@ -290,6 +329,14 @@ fn fine() -> Dimension {
     Dimension::Number(0.02)
 }
 
+fn smooth_size() -> Dimension {
+    Dimension::Number(3.0)
+}
+
+fn smooth_sharp() -> Dimension {
+    Dimension::Number(1.0)
+}
+
 fn sharp() -> Dimension {
     Dimension::Number(SHARP)
 }
@@ -308,6 +355,12 @@ pub enum LatticeName {
 }
 
 /// A shape and where it is. It is turned first, then moved, and then repeated.
+///
+/// With `on` it stands on a face of the part that the steps before have made. To extrude something
+/// from a face, add a shape on it; to cut into the face, remove one. For example, a peg of 10 mm on
+/// the front: `{"add": {"shape": {"cylinder": {"radius_mm": 3, "height_mm": 10}}, "on":
+/// [{"towards": [0, -1, 0]}]}}`, and a hole of 5 mm into it: `{"remove": {"shape": {"cylinder":
+/// {"radius_mm": 2, "height_mm": 6}}, "at_mm": [0, 0, -5], "on": [{"towards": [0, -1, 0]}]}}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Body {
@@ -322,6 +375,24 @@ pub struct Body {
     /// Copies. If there are several, each repeats what the previous ones made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repeat: Vec<Repeat>,
+    /// Faces of the part to stand on, with one copy on each. Then the coordinates of everything
+    /// else here are those of the face: the origin is its middle, X is to the right for someone who
+    /// looks at it from outside, Y is up (to the back on a horizontal face) and Z points out of
+    /// the material.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<Face>,
+}
+
+/// A face of a part: the largest one that looks in a direction. It may be rough or a little round.
+/// `list_faces` shows them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Face {
+    /// The direction that it looks to, out of the material, such as `[1, 0, 0]` for the right side.
+    pub towards: [Dimension; 3],
+    /// Only look for it in this box, to choose a smaller one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<Range>,
 }
 
 /// A rotation.
@@ -464,6 +535,16 @@ pub enum Shape {
         /// and remove a cone at its mouth instead.
         #[serde(default)]
         lead_in: bool,
+    },
+    /// The outline of the flat face that it stands on, with its holes, as a body: a lid, a rim, or
+    /// the same form longer. It needs `on`, whose box, if there is one, must contain the whole face.
+    FaceOutline {
+        /// How much wider than the face it is on all sides, in mm. Negative for narrower.
+        #[serde(default)]
+        margin_mm: Dimension,
+        /// Its height out of the material, in mm. A negative one goes into it, to remove a pocket
+        /// with the form of the face.
+        height_mm: Dimension,
     },
     /// The surface through measured points, from PLY or XYZ files that were imported.
     Scan(Scan),
@@ -695,6 +776,17 @@ impl Recipe {
         }
     }
 
+    /// Whether it has a step that makes a surface smooth, also inside of parts.
+    pub(crate) fn is_smoothed(&self) -> bool {
+        self.steps.iter().any(|step| match &step.action {
+            Action::Smooth { .. } => true,
+            Action::Add(body) | Action::Remove(body) | Action::Intersect(body) => {
+                matches!(&body.shape, Shape::Part { recipe, .. } if recipe.is_smoothed())
+            }
+            _ => false,
+        })
+    }
+
     /// Calls `visit` for each file with points that it uses.
     pub(crate) fn for_each_cloud<'a>(&'a self, visit: &mut impl FnMut(&'a FileReference)) {
         for step in &self.steps {
@@ -732,6 +824,7 @@ impl From<Shape> for Body {
             turn: Vec::new(),
             at_mm: Default::default(),
             repeat: Vec::new(),
+            on: Vec::new(),
         }
     }
 }

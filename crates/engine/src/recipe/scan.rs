@@ -10,12 +10,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Monitor;
 use slicerin_formats::{Limits, import_cloud, photo};
-use slicerin_kernel::{Affine3, Bounds3, Point3, Solid, Tolerance, Vec3};
+use slicerin_kernel::{Affine3, Bounds3, PackedSolid, Point3, Solid, Tolerance, Vec3};
 use slicerin_reconstruct::{
     Options, Photo, PhotoError, PhotoOptions, PhotoReport, PhotoUse, ReconstructError,
     Reconstruction, Stopped, reconstruct, reconstruct_photos,
 };
 
+use super::away::{PackedObject, PackedPart, PartRequest, ReadyFile, ReadyPart, unpack};
+use super::smooth::{PackedSmooth, SmoothRequest, Smoothed};
 use super::{Dimension, FileReference, Range, Turn};
 use crate::error::{OperationError, RecipeError};
 
@@ -198,11 +200,45 @@ pub(crate) struct PlacedFile {
     pub place: [[f64; 3]; 4],
 }
 
-/// The surface of a scan that something has to calculate.
+/// What takes long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    /// The surface of a scan or of photos.
+    Scan,
+    /// Making a surface smooth.
+    Smooth,
+    /// The steps of a part.
+    Part,
+    /// Reading a file with a model.
+    File,
+}
+
+/// A surface that something has to calculate: that of a scan, or one that becomes smooth.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanJob {
-    request: ScanRequest,
+    request: SurfaceRequest,
     clouds: Vec<Arc<Cloud>>,
+    kind: JobKind,
+}
+
+/// What has to be calculated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum SurfaceRequest {
+    Scan(ScanRequest),
+    Smooth(SmoothRequest),
+    Part(PartRequest),
+    /// A file with a model, given its name.
+    File(String),
+}
+
+/// A result from another instance of the program.
+#[derive(Debug)]
+pub(crate) enum ReadySurface {
+    Scan(ReadyScan),
+    Smooth(Smoothed),
+    /// Also has the surfaces that were calculated for it.
+    Part(Box<ReadyPart>, Vec<Vec<u8>>),
+    File(ReadyFile),
 }
 
 /// The surface of a scan.
@@ -216,11 +252,15 @@ pub(crate) struct Scanned {
 
 /// What goes from one instance of the program to another.
 #[derive(Serialize, Deserialize)]
-struct Packed {
-    request: ScanRequest,
-    vertices: Vec<[f64; 3]>,
-    triangles: Vec<[u32; 3]>,
-    summary: ScanSummary,
+pub(super) enum Packed {
+    Scan {
+        request: ScanRequest,
+        form: PackedSolid,
+        summary: ScanSummary,
+    },
+    Smooth(PackedSmooth),
+    Part(PackedPart),
+    File(FileReference, Vec<PackedObject>),
 }
 
 /// The result of a scan without its files.
@@ -237,7 +277,48 @@ pub(crate) fn vector([x, y, z]: [f64; 3]) -> Vec3 {
 
 impl ScanJob {
     pub(crate) fn new(request: ScanRequest, clouds: Vec<Arc<Cloud>>) -> Self {
-        Self { request, clouds }
+        Self {
+            request: SurfaceRequest::Scan(request),
+            clouds,
+            kind: JobKind::Scan,
+        }
+    }
+
+    pub(crate) fn smooth(request: SmoothRequest) -> Self {
+        Self {
+            request: SurfaceRequest::Smooth(request),
+            clouds: Vec::new(),
+            kind: JobKind::Smooth,
+        }
+    }
+
+    pub(super) fn part(request: PartRequest, clouds: Vec<Arc<Cloud>>, is_measuring: bool) -> Self {
+        Self {
+            request: SurfaceRequest::Part(request),
+            clouds,
+            kind: if is_measuring {
+                JobKind::Scan
+            } else {
+                JobKind::Part
+            },
+        }
+    }
+
+    pub(crate) fn file(name: &str, content: &[u8]) -> Self {
+        let cloud = Cloud {
+            file: FileReference::new(name, content),
+            content: Arc::from(content),
+        };
+        Self {
+            request: SurfaceRequest::File(name.to_owned()),
+            clouds: vec![Arc::new(cloud)],
+            kind: JobKind::File,
+        }
+    }
+
+    /// What takes long, to tell the user.
+    pub fn kind(&self) -> JobKind {
+        self.kind
     }
 
     /// What has to be calculated, for [`scan_surface`] in another instance of the program.
@@ -253,15 +334,6 @@ impl ScanJob {
             .map(|cloud| Arc::clone(&cloud.content))
             .collect()
     }
-
-    pub(crate) fn run(
-        &self,
-        tolerance: &Tolerance,
-        monitor: &dyn Monitor,
-    ) -> Result<ReadyScan, OperationError> {
-        let files = self.files();
-        calculate(self.request.clone(), &files, tolerance, monitor)
-    }
 }
 
 /// Calculates the surface that [`ScanJob::request`] describes. The result is for
@@ -272,10 +344,45 @@ pub fn scan_surface(
     monitor: &dyn Monitor,
 ) -> Result<Vec<u8>, OperationError> {
     let request = postcard::from_bytes(request).map_err(|_| OperationError::DamagedScan)?;
-    calculate(request, files, &Tolerance::default(), monitor)?.pack()
+    let tolerance = Tolerance::default();
+    match request {
+        SurfaceRequest::Scan(request) => calculate(request, files, &tolerance, monitor)?.pack(),
+        SurfaceRequest::Smooth(request) => pack_smooth(&request.run(&tolerance)?),
+        SurfaceRequest::Part(request) => {
+            pack(&Packed::Part(request.run(files, &tolerance, monitor)?))
+        }
+        SurfaceRequest::File(name) => {
+            let content = files.first().ok_or(OperationError::DamagedScan)?;
+            let objects = crate::operations::read_model(&name, content, &tolerance)?;
+            let objects = objects.iter().filter_map(PackedObject::new).collect();
+            pack(&Packed::File(FileReference::new(&name, content), objects))
+        }
+    }
 }
 
-fn calculate(
+/// A smooth surface for [`Session::add_scan`](crate::Session::add_scan).
+pub(crate) fn pack_smooth(smoothed: &Smoothed) -> Result<Vec<u8>, OperationError> {
+    pack(&Packed::Smooth(smoothed.pack()))
+}
+
+pub(super) fn pack(packed: &Packed) -> Result<Vec<u8>, OperationError> {
+    postcard::to_allocvec(packed).map_err(|_| OperationError::DamagedScan)
+}
+
+/// The surface of a scan as a message.
+pub(crate) fn pack_scan(
+    request: &ScanRequest,
+    solid: &Solid,
+    summary: &ScanSummary,
+) -> Result<Vec<u8>, OperationError> {
+    pack(&Packed::Scan {
+        request: request.clone(),
+        form: solid.pack(),
+        summary: summary.clone(),
+    })
+}
+
+pub(crate) fn calculate(
     request: ScanRequest,
     files: &[Arc<[u8]>],
     tolerance: &Tolerance,
@@ -456,30 +563,33 @@ fn coordinates(point: Point3) -> [f64; 3] {
 
 impl ReadyScan {
     pub fn pack(&self) -> Result<Vec<u8>, OperationError> {
-        let mesh = self.solid.mesh();
-        let packed = Packed {
-            request: self.request.clone(),
-            vertices: mesh.vertices().iter().map(|&p| coordinates(p)).collect(),
-            triangles: mesh.triangles().to_vec(),
-            summary: self.summary.clone(),
-        };
-        postcard::to_allocvec(&packed).map_err(|_| OperationError::DamagedScan)
+        pack_scan(&self.request, &self.solid, &self.summary)
     }
+}
 
-    pub fn unpack(bytes: &[u8], tolerance: &Tolerance) -> Result<Self, OperationError> {
-        let damaged = || OperationError::DamagedScan;
-        let packed: Packed = postcard::from_bytes(bytes).map_err(|_| damaged())?;
-        let corner = |index: u32| packed.vertices.get(index as usize).copied();
-        let triangles = packed.triangles.iter().map(|&[a, b, c]| {
-            let corners = [corner(a)?, corner(b)?, corner(c)?];
-            Some(corners.map(|corner| Point3::ORIGIN + vector(corner)))
-        });
-        let triangles: Option<Vec<_>> = triangles.collect();
-        let triangles = triangles.ok_or_else(damaged)?;
-        Ok(Self {
-            request: packed.request,
-            solid: Solid::from_triangles(&triangles, tolerance)?.solid,
-            summary: packed.summary,
+impl ReadySurface {
+    pub fn unpack(bytes: &[u8]) -> Result<Self, OperationError> {
+        let packed = postcard::from_bytes(bytes).map_err(|_| OperationError::DamagedScan)?;
+        Ok(match packed {
+            Packed::Scan {
+                request,
+                form,
+                summary,
+            } => Self::Scan(ReadyScan {
+                solid: unpack(form)?,
+                request,
+                summary,
+            }),
+            Packed::Smooth(packed) => Self::Smooth(packed.unpack()?),
+            Packed::Part(packed) => {
+                let (part, surfaces) = packed.unpack()?;
+                Self::Part(Box::new(part), surfaces)
+            }
+            Packed::File(file, objects) => {
+                let objects = objects.into_iter().map(PackedObject::unpack);
+                let objects = objects.collect::<Result<_, _>>()?;
+                Self::File(ReadyFile { file, objects })
+            }
         })
     }
 }

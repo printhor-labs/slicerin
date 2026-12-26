@@ -1,6 +1,6 @@
 # 0010: Making and changing parts
 
-Status: accepted and implemented, except for analytic faces.
+Status: accepted and implemented. Exact faces came with [0017](0017-exact-faces-and-work-away-from-the-page.md).
 Date: 2026-12-23.
 
 The most important purpose of the project is that an AI client can create, edit and manipulate models.
@@ -36,7 +36,7 @@ The most important purpose of the project is that an AI client can create, edit 
 
 ## Consequences
 
-- Created parts are meshes at most `fit` away from the true shape. Sections recover arcs from them as for any STL. Faces that are
-  cylinders or cones by definition would remove that step, and are still open.
+- Created parts are meshes at most `fit` away from the true shape. Sections recover arcs from them as for any STL. Solids know
+  their exact faces since [0017](0017-exact-faces-and-work-away-from-the-page.md), but sections do not use them yet.
 - Exact booleans are slower than rounded ones.
 - Edges, threads, letters and changes of surfaces came later: see [0011](0011-finishing-and-reshaping.md).

@@ -18,6 +18,8 @@ order of work. These decision records explain the reasons and alternatives:
 - [0010](decisions/0010-making-parts.md): recipes that people and AI clients can edit, and exact booleans of solids.
 - [0011](decisions/0011-finishing-and-reshaping.md): edges, threads, letters, paths and changes of surfaces.
 - [0012](decisions/0012-chat-with-claude.md): a chat with Claude in the app, with the key of the user.
+- [0016](decisions/0016-own-ai-server.md): a server of the user in the place of Claude, with simpler tools.
+- [0017](decisions/0017-exact-faces-and-work-away-from-the-page.md): exact faces of solids, and no long work on the thread of the interface.
 
 Slicerin turns geometry into machine motion. It targets FDM printing first, then cutting (laser, plasma, drag knife) and
 milling, at first with 3 axes and later with 5. It is written in Rust and runs entirely in the browser as WebAssembly:
@@ -274,7 +276,13 @@ profile (`thread.rs`).
 
 **Changing solids.** Edges are rounded or chamfered by adding or removing the volume next to them, one tool for each edge, joined at
 the corners (`edge_finish.rs`). `reshape.rs` moves points: it refines, deforms, simplifies and adds textures. `detail.rs`
-flattens surfaces and removes details. Decision [0011](decisions/0011-finishing-and-reshaping.md) has the reasons.
+flattens surfaces and removes details. `smoothing.rs` is a low-pass filter for rough surfaces. `side.rs` finds the face that looks in
+a direction, also a rough one, so that a shape of a recipe can stand on it (`on`).
+
+**Exact faces.** Each triangle may know the exact surface that it lies on (`geometry/surface.rs`): a plane, cylinder, cone, sphere, torus or
+NURBS. Extrusions and revolutions create them, and booleans and movements keep them; other changes leave faces of triangles.
+`faces.rs` joins triangles into faces, moves a whole face, and gives the outline of a flat one with exact arcs. Decision
+[0017](decisions/0017-exact-faces-and-work-away-from-the-page.md) has the reasons. Decision [0011](decisions/0011-finishing-and-reshaping.md) has the reasons.
 
 **Recipes.** `engine::recipe` describes a part as named dimensions and named steps. `edit_object` replaces a dimension or a step
 and makes the part again. A model from a file is a recipe with one step, so it can be drilled or cut too. Jobs keep the recipe,
@@ -423,10 +431,10 @@ collisions from `kinematics`.
 | `topology` | Connectivity, incidence, orientation, components, holes | Winding rules, half-edges, meshes and their defects | B-rep (14) |
 | `primitives` | Points, vectors, rotations, transforms, planes, boxes | Complete for `f64`; exact points, planes and rotations | – |
 | `spatial` | Candidates that may touch or be near | Bounding volume hierarchy, welding of points with a hash table, k-d tree of points | GPU (9), R-tree (10) |
-| `geometry` | Evaluate, split, measure and convert shapes | Curves in the plane and in space, NURBS, helices, paths, regions, solids made of triangles, arcs for polygons | Surfaces (14) |
+| `geometry` | Evaluate, split, measure and convert shapes | Curves in the plane and in space, NURBS, helices, paths, regions, solids made of triangles, arcs for polygons, exact surfaces of triangles | |
 | `boolean` | Regularised union, intersection, difference; clipping | 2D and 3D with exact arrangements, hatching, plane sections of solids | – |
 | `distance` | Closest point, inside or outside, deviation | Point location in a region, with the winding rule of `topology`; ways around its edge; middle lines of narrow places | Distance fields (11), closest point of a mesh (12) |
-| `morphology` | Offset, Minkowski sum, swept volume, tool compensation, removed material | Offsets of curves, regions and solids; extrusion, revolution, sweeps, threads and lattices; finished edges and changed surfaces | Swept volumes of tools (11) |
+| `morphology` | Offset, Minkowski sum, swept volume, tool compensation, removed material | Offsets of curves, regions and solids; extrusion, revolution, sweeps, threads and lattices; finished edges, changed surfaces and moved faces | Swept volumes of tools (11) |
 | `kinematics` | Rigid motion in time, limits, collisions | Speed along a path, with a certificate | Collisions (12), rotary axes (17) |
 
 `Tolerance` and the notes about lost accuracy are part of the interface: every service that approximates takes the first
@@ -525,8 +533,9 @@ were guessed, because a plausible surface is not a measured one.
 | `surface` | The triangles where this function has its middle value |
 | `photos` | Points from photos of an object on a printed sheet: marks, cameras, matching of pairs, and what they agree on |
 
-A scan and a set of photos are shapes of a recipe. A host with workers calls `Session::defer_scans`; then an operation that needs a surface answers
-`NeedsScan` with the work to do, and the host repeats the operation when a worker has finished.
+A scan and a set of photos are shapes of a recipe. A host with an interface calls `Session::defer_scans`; then an operation that needs
+something that takes long (a surface, a part with more than a few simple steps, a large file) answers `NeedsScan` with the work to do
+(`recipe/away.rs`), and the host repeats the operation when a worker has finished.
 
 ## 7. Browser and native hosts
 
@@ -539,7 +548,8 @@ in [0005](decisions/0005-browser-app.md).
 | `job` | `Job`, `JobRunner`, and `slice`, which repeats a job file from the start |
 | `host` | What the interface needs from its system: files and jobs. Answers arrive as messages |
 | `chat` | The conversation with Claude: what was said, which tool or call comes next. No drawing and no network |
-| `claude` | The only connection with Claude, through its SDK |
+| `claude` | The only connection with Claude, or with a server of the user that has the same API, through its SDK |
+| `simple` | Fewer and flat tools for the small model of such a server, translated to the operations of `engine` |
 | `ui`, `theme` | Pages and panels, in the style of Printhor Studio |
 | `view` | Camera, picking and the `wgpu` scene |
 | `native`, `thread` | The host of the native window |
@@ -555,7 +565,8 @@ in [0005](decisions/0005-browser-app.md).
 - Layers are planned in groups by several threads, or by up to eight workers. Each worker opens the same job, the page gives a
   group to whoever is free, and the first worker puts them together (`Session::prepare_plan` and `finish_plan`). This avoids
   `SharedArrayBuffer` and the special HTTP headers it requires. Decided in [0008](decisions/0008-performance.md).
-- The page keeps the document and runs its small operations. A job goes to the worker as a job file with its models, so the
+- The page keeps the document and runs its small operations. Everything else, also a part of an operation, is a job, and what the user
+  does meanwhile waits in a queue (`studio.rs`). A job goes to the worker as a job file with its models, so the
   worker does the same as `slicerin slice --job`.
 - Files are read and saved locally through browser APIs. Settings live in browser storage. A service worker keeps the app
   itself, so it starts without a network.

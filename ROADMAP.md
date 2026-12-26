@@ -314,6 +314,8 @@ Independent tasks, ordered by expected benefit:
 - [x] A clear choice by the user before any data leaves the device; everything else works without AI.
 - [x] A chat with Claude in the app, with the key of the user and the same operations
       ([0012](docs/decisions/0012-chat-with-claude.md)).
+- [x] A server of the user with the same API in the place of Claude, with simpler tools for a small model
+      ([0016](docs/decisions/0016-own-ai-server.md)).
 - [ ] Try the chat with a real key: make a part, change it and slice it.
 - [ ] Try the page with the assistant of a real browser, when one offers WebMCP without a trial.
 
@@ -325,12 +327,14 @@ Independent tasks, ordered by expected benefit:
 
 ## 14. Object creation
 
-- [ ] Analytic faces in `Solid` (plane, cylinder, cone, sphere, torus, NURBS), combined with mesh faces.
+- [x] Analytic faces in `Solid` (plane, cylinder, cone, sphere, torus, NURBS), combined with mesh faces.
 - [x] Implicit surfaces, for shapes such as lattices.
 - [x] Primitives; extrusion and revolution of `Region2`.
 - [x] Union, difference and intersection of solids, and offsets as Minkowski sums.
 - [x] Round edges and chamfers, chosen by their place; metric threads; letters; outlines along a path.
-- [x] Changes of surfaces: flatten, erase details, refine, simplify, textures, bend, twist and taper.
+- [x] Changes of surfaces: flatten, erase details, refine, simplify, smooth, textures, bend, twist and taper.
+- [x] Shapes that stand on a face or are cut into it, chosen by its direction, and objects cut into pieces.
+- [x] Push and pull a whole face, and extrude the outline of a face.
 - [x] Parametric history: change a dimension and rebuild.
 - [x] Printability checks: closed surface, wall thickness, overhangs, build volume.
 - [x] The same operations in the app, the CLI and MCP.
@@ -405,8 +409,8 @@ until they are done, nobody knows how the G-code really prints, and the document
 ## Next step
 
 By decision of the project owner (2026-12-23), milestones 13, 14, 15 and 16 come before 10, 11 and 12. The
-main goal is that an AI client can create, edit and manipulate models. Of 14, only analytic faces are open: created parts
-are meshes within the tolerance `fit`. 15 is done, and 16 needs photos of a
+main goal is that an AI client can create, edit and manipulate models. 14 is done: created parts
+are meshes within the tolerance `fit` that know their exact faces. 15 is done, and 16 needs photos of a
 real phone and a printed part.
 
 Milestones 0, 7 and 9 still need the repository to be published, to see the CI workflow pass with its browser test and its

@@ -118,7 +118,7 @@ impl Affine2 {
     ///
     /// # References
     ///
-    /// - [Invertible matrix](https://en.wikipedia.org/wiki/Invertible_matrix#Inversion_of_2_%C3%97_2_matrices)
+    /// - [Invertible matrix](https://en.wikipedia.org/wiki/Invertible_matrix#Methods_of_matrix_inversion)
     pub fn inverse(self) -> Option<Self> {
         let determinant = self.determinant();
         if !determinant.is_normal() {
@@ -209,7 +209,7 @@ impl Affine3 {
     ///
     /// # References
     ///
-    /// - [Invertible matrix](https://en.wikipedia.org/wiki/Invertible_matrix#Inversion_of_3_%C3%97_3_matrices)
+    /// - [Invertible matrix](https://en.wikipedia.org/wiki/Invertible_matrix#Methods_of_matrix_inversion)
     pub fn inverse(self) -> Option<Self> {
         let determinant = self.determinant();
         if !determinant.is_normal() {

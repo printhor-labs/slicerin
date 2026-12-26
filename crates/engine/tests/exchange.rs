@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use slicerin_engine::{
-    Bytes, ExportModel, ImportModel, JobFile, ModelFormat, NamedFile, ObjectId, OpenJob,
+    Bytes, ExportModel, ImportModel, JobFile, JobKind, ModelFormat, NamedFile, ObjectId, OpenJob,
     OperationError, PlanObjects, RenameObject, SaveJob, Session, UndoChange, WriteGcode,
     scan_surface,
 };
@@ -192,13 +192,16 @@ fn a_scan_becomes_an_object_that_can_be_changed() {
     let open = OpenJob { job, files };
     let mut repeated = Session::default();
     repeated.defer_scans();
-    assert!(matches!(
-        repeated.run(&open, &()),
-        Err(OperationError::NeedsScan(_))
-    ));
     for surface in session.scan_surfaces().unwrap() {
         repeated.add_scan(&surface).unwrap();
     }
+    // The part has more steps, which are somebody else's work too.
+    let Err(OperationError::NeedsScan(job)) = repeated.run(&open, &()) else {
+        panic!("it should not wait");
+    };
+    assert_eq!(job.kind(), JobKind::Part);
+    let part = scan_surface(&job.request(), &job.files(), &()).unwrap();
+    repeated.add_scan(&part).unwrap();
     repeated.run(&open, &()).unwrap();
     let plan = repeated.run(&PlanObjects::default(), &()).unwrap().plan;
     assert_eq!(repeated.run(&WriteGcode { plan }, &()).unwrap().text, gcode);
@@ -281,6 +284,40 @@ fn something_else_can_calculate_the_surface() {
     session.add_scan(&surface).unwrap();
     session.run(&request, &()).unwrap();
     assert_eq!(measure(&mut session, 1), measure(&mut direct, 1));
+}
+
+#[test]
+fn something_else_can_make_a_surface_smooth() {
+    let recipe = serde_json::json!({ "name": "stone", "recipe": { "steps": [
+        { "name": "stone", "do": { "add": { "shape": { "sphere": { "radius_mm": 8 } } } } },
+        { "name": "rough", "do": { "texture": { "pattern": "rough", "size_mm": 2, "depth_mm": 0.2,
+            "on": { "around": {} } } } },
+        { "name": "smooth", "do": { "smooth": { "size_mm": 3 } } },
+    ] } });
+    let mut direct = Session::default();
+    direct.call("create_object", recipe.clone(), &()).unwrap();
+    let mut session = Session::default();
+    session.defer_scans();
+    let request = serde_json::from_value::<slicerin_engine::CreateObject>(recipe).unwrap();
+    let Err(OperationError::NeedsScan(job)) = session.run(&request, &()) else {
+        panic!("it should not wait");
+    };
+    assert!(job.kind() == JobKind::Part && job.files().is_empty());
+    let surface = scan_surface(&job.request(), &[], &()).unwrap();
+    assert!(session.add_scan(&surface[..surface.len() / 2]).is_err());
+    session.add_scan(&surface).unwrap();
+    session.run(&request, &()).unwrap();
+    assert_eq!(measure(&mut session, 1), measure(&mut direct, 1));
+    // Slicing gets the part too, and needs nothing else.
+    let job = session.run(&SaveJob {}, &()).unwrap();
+    let mut other = Session::default();
+    other.defer_scans();
+    for known in session.scan_surfaces().unwrap() {
+        other.add_scan(&known).unwrap();
+    }
+    let files = Vec::new();
+    other.run(&OpenJob { job, files }, &()).unwrap();
+    assert_eq!(measure(&mut other, 1), measure(&mut direct, 1));
 }
 
 #[test]

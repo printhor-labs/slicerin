@@ -98,7 +98,7 @@ impl Outline {
     ///
     /// # References
     ///
-    /// - [Line segment intersection](https://en.wikipedia.org/wiki/Line_segment_intersection)
+    /// - [Line segment intersection](https://en.wikipedia.org/wiki/Intersection_(geometry)#Two_line_segments)
     pub fn contains_segment(&self, segment: Line<Point2>) -> bool {
         self.chords().all(|chord| !touch(segment, chord))
             && self.locate(segment.start) == Location::Inside

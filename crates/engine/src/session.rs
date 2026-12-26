@@ -10,7 +10,9 @@ use slicerin_motion::{Program, Verified, verify};
 use crate::document::{Document, Form, History, ObjectId};
 use crate::error::OperationError;
 use crate::operations::{Effect, Occurrence, Operation, PlanId, materials};
-use crate::recipe::ReadyScan;
+use crate::recipe::{
+    ReadyFile, ReadyPart, ReadyScan, ReadySurface, Smoothed, pack_scan, pack_smooth,
+};
 use crate::stages::{StageFile, motion_files};
 
 /// A document, its history and the latest plan. It has no user interface and touches no
@@ -22,7 +24,13 @@ pub struct Session {
     pub(crate) tolerance: Tolerance,
     /// Surfaces of scans that something else has calculated.
     pub(crate) ready_scans: Vec<Arc<ReadyScan>>,
-    /// Whether scans are never calculated here.
+    /// Smooth surfaces that something else has calculated.
+    pub(crate) ready_smooth: Vec<Arc<Smoothed>>,
+    /// Parts that something else has made.
+    pub(crate) ready_parts: Vec<Arc<ReadyPart>>,
+    /// Files that something else has read.
+    pub(crate) ready_files: Vec<Arc<ReadyFile>>,
+    /// Whether nothing that takes long is done here.
     pub(crate) is_deferring: bool,
 }
 
@@ -68,6 +76,10 @@ impl Session {
         if O::EFFECT != Effect::ReadOnly {
             let extra = self.ready_scans.len().saturating_sub(MOST_SCANS);
             self.ready_scans.drain(..extra);
+            let extra = self.ready_smooth.len().saturating_sub(MOST_SCANS);
+            self.ready_smooth.drain(..extra);
+            self.ready_files.clear();
+            self.forget_parts(MOST_SCANS);
         }
         Ok(response)
     }
@@ -92,9 +104,10 @@ impl Session {
         self.history.depth()
     }
 
-    /// From now on, an operation that needs the surface of a scan fails with
-    /// [`OperationError::NeedsScan`] instead of calculating it, which takes long. The host lets
-    /// something else do it, gives the result to [`add_scan`](Self::add_scan) and tries again.
+    /// From now on, an operation that needs something that takes long fails with
+    /// [`OperationError::NeedsScan`] instead of doing it: the surface of a scan, a part with more
+    /// than a few simple steps, or a large file. The host lets something else do it, gives the
+    /// result to [`add_scan`](Self::add_scan) and tries again, until there is an answer.
     pub fn defer_scans(&mut self) {
         self.is_deferring = true;
     }
@@ -102,24 +115,55 @@ impl Session {
     /// Takes the result of [`scan_surface`](crate::scan_surface), so that it is not calculated
     /// again.
     pub fn add_scan(&mut self, surface: &[u8]) -> Result<(), OperationError> {
-        let ready = ReadyScan::unpack(surface, &self.tolerance)?;
-        self.ready_scans.push(Arc::new(ready));
+        match ReadySurface::unpack(surface)? {
+            ReadySurface::Scan(ready) => self.ready_scans.push(Arc::new(ready)),
+            ReadySurface::Smooth(ready) => self.ready_smooth.push(Arc::new(ready)),
+            ReadySurface::File(ready) => self.ready_files.push(Arc::new(ready)),
+            ReadySurface::Part(ready, surfaces) => {
+                for surface in surfaces {
+                    self.add_scan(&surface)?;
+                }
+                self.ready_parts.push(Arc::from(ready));
+            }
+        }
         Ok(())
     }
 
-    /// The surfaces of all scans of the document, for [`add_scan`](Self::add_scan) of a session that
+    /// The surfaces of all scans of the document and the smooth ones, for [`add_scan`](Self::add_scan) of a session that
     /// opens the same document.
     pub fn scan_surfaces(&self) -> Result<Vec<Vec<u8>>, OperationError> {
         let materials = materials(self);
-        let surfaces = materials.scans.iter().map(|scanned| {
-            let ready = ReadyScan {
-                request: scanned.request.clone(),
-                solid: scanned.solid.clone(),
-                summary: scanned.summary.clone(),
-            };
-            ready.pack()
-        });
-        surfaces.collect()
+        let surfaces = materials
+            .scans
+            .iter()
+            .map(|scanned| pack_scan(&scanned.request, &scanned.solid, &scanned.summary));
+        let smoothed = materials.smoothed.iter();
+        surfaces
+            .chain(smoothed.map(|smoothed| pack_smooth(smoothed)))
+            .chain(self.parts_in_use().map(|part| Ok(part.packed.to_vec())))
+            .collect()
+    }
+
+    /// The parts of objects that something else has made.
+    fn parts_in_use(&self) -> impl Iterator<Item = &Arc<ReadyPart>> {
+        let is_used = |part: &&Arc<ReadyPart>| {
+            let mut objects = self.document().objects.values();
+            objects.any(|placed| placed.object.solid == part.solid)
+        };
+        self.ready_parts.iter().filter(is_used)
+    }
+
+    /// Forgets the older parts, unless an object is made of them.
+    fn forget_parts(&mut self, kept: usize) {
+        let extra = self.ready_parts.len().saturating_sub(kept);
+        if extra > 0 {
+            let old = self.parts_in_use().cloned().collect::<Vec<_>>();
+            let mut index = 0;
+            self.ready_parts.retain(|part| {
+                index += 1;
+                index > extra || old.iter().any(|used| Arc::ptr_eq(used, part))
+            });
+        }
     }
 
     /// The form of an object, to compare it with an earlier one.

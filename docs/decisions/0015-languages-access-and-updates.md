@@ -10,7 +10,7 @@ Date: 2026-12-24.
    depend on the user. A test looks through the source of the interface and fails if a text has no translation.
 2. **The page has an accessible version made of HTML elements.** The interface is a canvas, that is a picture, which cannot meet
    [WCAG 2.2](https://www.w3.org/TR/WCAG22/) on level AAA: among others, criterion 1.4.9 does not allow pictures of text. The standard permits a
-   [conforming alternate version](https://www.w3.org/TR/WCAG22/#dfn-conforming-alternate-version). `egui` describes each frame as a tree
+   [conforming alternate version](https://www.w3.org/TR/WCAG22/#dfn-conforming-alternate-versions). `egui` describes each frame as a tree
    for [AccessKit](https://accesskit.dev); `accessible.rs` turns it into simple elements, and `web/text-view.js` keeps the page equal to them. What the
    reader does goes back to `egui` as an action of AccessKit. So there is one interface, and both versions always have the same functions.
    The link to it is the first thing that the keyboard or a screen reader finds, and is not visible otherwise, by decision of the project owner.

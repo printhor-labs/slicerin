@@ -29,7 +29,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use super::triangulation::{Place, Side, triangulate};
-use crate::geometry::{Solid, SolidError};
+use crate::geometry::{Solid, SolidError, Surfaces};
 use crate::numeric::{Exact, Orientation, orientation_2d, orientation_3d};
 use crate::primitives::exact::{CrossingInSpace, EdgeCrossing, Turn, WeightedMean};
 use crate::primitives::{Bounds2, Bounds3, ExactPoint3, Point2, Point3, Tolerance};
@@ -79,7 +79,8 @@ impl Solid {
         }
         let all = solids.iter().flat_map(|solid| solid.mesh().corners());
         let all: Vec<_> = all.map(|corners| (corners, Operand::First)).collect();
-        Self::from_arrangement(&all, |[count, _]| count > 0, tolerance)
+        let surfaces = surfaces_of(solids.iter());
+        Self::from_arrangement(&all, &surfaces, |[count, _]| count > 0, tolerance)
     }
 
     fn combined(
@@ -100,13 +101,15 @@ impl Solid {
             .corners()
             .map(|corners| (corners, Operand::Second));
         let triangles: Vec<_> = first.chain(second).collect();
-        Self::from_arrangement(&triangles, is_inside, tolerance)
+        let surfaces = surfaces_of([self, other].into_iter());
+        Self::from_arrangement(&triangles, &surfaces, is_inside, tolerance)
     }
 
     /// The solid of the points where `is_inside` holds. It receives how often the triangles of
     /// each operand surround a point. They must form closed surfaces, with any crossings.
     pub(crate) fn from_arrangement(
         triangles: &[([Point3; 3], Operand)],
+        surfaces: &Surfaces,
         is_inside: impl Fn([i32; 2]) -> bool,
         tolerance: &Tolerance,
     ) -> Result<Self, SolidError> {
@@ -122,9 +125,18 @@ impl Solid {
         }
         let mut arrangement = Arrangement::new(triangles);
         arrangement.divide();
-        let surface = arrangement.surface(is_inside, MAX_WIDTH * tolerance.grid);
-        Ok(Self::from_triangles(&surface, tolerance)?.solid)
+        let (surface, sources) = arrangement.surface(is_inside, MAX_WIDTH * tolerance.grid);
+        let surfaces = surfaces.chosen(sources.into_iter());
+        Ok(Self::from_faces(&surface, &surfaces, tolerance)?.solid)
     }
+}
+
+/// The surfaces of the triangles of some solids, one after another.
+fn surfaces_of<'a>(solids: impl Iterator<Item = &'a Solid>) -> Surfaces {
+    Surfaces::joined(solids.map(|solid| {
+        let mesh = solid.mesh();
+        (mesh.surfaces(), mesh.triangles().len())
+    }))
 }
 
 /// An input triangle with area.
@@ -134,6 +146,8 @@ struct Face {
     points: [u32; 3],
     operand: Operand,
     view: View,
+    /// Its place in the input.
+    source: usize,
 }
 
 /// A direction along one of the axes in which a triangle has an area, and how it looks from
@@ -247,21 +261,25 @@ impl Arrangement {
         let mut points: Vec<Point3> = all.collect();
         points.sort_unstable_by(compare);
         points.dedup();
-        let faces = triangles.iter().filter_map(|&(corners, operand)| {
-            let corners = corners.map(clean);
-            // A triangle without area surrounds nothing, and others touch its sides too.
-            let view = View::new(corners)?;
-            let number = |corner: Point3| {
-                let found = points.binary_search_by(|point| compare(point, &corner));
-                found.expect("all corners are in the list") as u32
-            };
-            Some(Face {
-                corners,
-                points: corners.map(number),
-                operand,
-                view,
-            })
-        });
+        let faces = triangles
+            .iter()
+            .enumerate()
+            .filter_map(|(source, &(corners, operand))| {
+                let corners = corners.map(clean);
+                // A triangle without area surrounds nothing, and others touch its sides too.
+                let view = View::new(corners)?;
+                let number = |corner: Point3| {
+                    let found = points.binary_search_by(|point| compare(point, &corner));
+                    found.expect("all corners are in the list") as u32
+                };
+                Some(Face {
+                    corners,
+                    points: corners.map(number),
+                    operand,
+                    view,
+                    source,
+                })
+            });
         Self {
             faces: faces.collect(),
             points: points.iter().copied().map(ExactPoint3::from).collect(),
@@ -424,11 +442,15 @@ impl Arrangement {
         }
     }
 
-    /// Steps 3 and 4.
-    fn surface(&self, is_inside: impl Fn([i32; 2]) -> bool, precision: f64) -> Vec<[Point3; 3]> {
+    /// Steps 3 and 4. Also tells of which triangle of the input each one is a part.
+    fn surface(
+        &self,
+        is_inside: impl Fn([i32; 2]) -> bool,
+        precision: f64,
+    ) -> (Vec<[Point3; 3]>, Vec<usize>) {
         let sides = self.classify();
         let mut rounded: Vec<Option<Point3>> = vec![None; self.points.len()];
-        let mut surface = Vec::new();
+        let (mut surface, mut sources) = (Vec::new(), Vec::new());
         for (tile, sides) in self.tiles.iter().zip(sides) {
             let is_turned = match (is_inside(sides.front), is_inside(sides.back)) {
                 (false, true) => false,
@@ -440,8 +462,9 @@ impl Arrangement {
                 *position.get_or_insert_with(|| round(&self.points[point as usize], precision))
             });
             surface.push(if is_turned { [a, c, b] } else { [a, b, c] });
+            sources.push(self.faces[tile.face as usize].source);
         }
-        surface
+        (surface, sources)
     }
 
     /// How often the operands surround both sides of each tile.

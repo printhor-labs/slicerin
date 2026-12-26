@@ -6,6 +6,7 @@ mod fit;
 mod path;
 pub(crate) mod region;
 mod solid;
+mod surface;
 mod svg;
 
 pub use cloud::PointCloud;
@@ -16,5 +17,7 @@ pub(crate) use curve::{algorithms, enclosure};
 pub use fit::FittedPath;
 pub use path::{InvalidPath, Path2};
 pub use region::{Part, Region2};
-pub use solid::{Assembled, Defect, Mesh, Model, Repairs, Solid, SolidError};
+pub use solid::{Assembled, Defect, Mesh, Model, PackedSolid, Repairs, Solid, SolidError};
+pub(crate) use surface::{NO_SURFACE, Surfaces};
+pub use surface::{NurbsSurface, Surface};
 pub use svg::{path_data, to_svg};

@@ -1,7 +1,5 @@
 //! Where an object is, and how it is turned and scaled.
 
-use std::borrow::Cow;
-
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_fdm::InvalidSetting;
@@ -79,19 +77,20 @@ impl Placement {
         if wrong.is_empty() { Ok(()) } else { Err(wrong) }
     }
 
-    /// The solid, scaled and turned. Without changes it is the original, not even rounded.
-    pub(crate) fn apply<'a>(
+    /// The solid, scaled and turned, or `None` if that changes nothing: then the original must be
+    /// used, not even rounded.
+    pub(crate) fn apply(
         &self,
-        solid: &'a Solid,
+        solid: &Solid,
         tolerance: &Tolerance,
-    ) -> Result<Cow<'a, Solid>, SolidError> {
+    ) -> Result<Option<Solid>, SolidError> {
         let rotation = self.rotation().unwrap_or(Rotation3::IDENTITY);
         if rotation == Rotation3::IDENTITY && self.scale == [1.0; 3] {
-            return Ok(Cow::Borrowed(solid));
+            return Ok(None);
         }
         let [x, y, z] = self.scale;
         let transform = Affine3::rotation(rotation) * Affine3::scale(Vec3::new(x, y, z));
-        solid.transformed(transform, tolerance).map(Cow::Owned)
+        solid.transformed(transform, tolerance).map(Some)
     }
 
     /// The box that a solid, already scaled and turned, takes on the bed, seen from the middle

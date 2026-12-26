@@ -415,6 +415,111 @@ fn fewer_triangles_keep_the_form() {
 }
 
 #[test]
+fn the_largest_face_in_a_direction_is_found() {
+    let cube = block([20.0, 10.0, 8.0], [5.0, 0.0, 0.0]);
+    let find = |solid: &Solid, x: f64, y: f64, z: f64| {
+        solid
+            .face_towards(Vec3::new(x, y, z), None, &EXACT)
+            .unwrap()
+    };
+    let front = find(&cube, 0.0, -1.0, 0.0);
+    assert_eq!(front.center, Point3::new(5.0, -5.0, 4.0));
+    assert_eq!((front.right, front.up), (Vec3::X, Vec3::Z));
+    assert_eq!(
+        (front.size, front.area, front.depth),
+        ([20.0, 8.0], 160.0, 0.0)
+    );
+    let left = find(&cube, -2.0, 0.0, 0.0);
+    assert_eq!(left.center, Point3::new(-5.0, 0.0, 4.0));
+    assert_eq!((left.right, left.size), (-Vec3::Y, [10.0, 8.0]));
+    assert_eq!(find(&cube, 0.0, 0.0, 1.0).up, Vec3::Y);
+
+    // Only a part of a face, whose triangles are larger.
+    let part = Bounds3::from_points([Point3::new(7.0, -9.0, 2.0), Point3::new(99.0, 9.0, 4.0)]);
+    let part = cube.face_towards(-Vec3::Y, part, &EXACT).unwrap();
+    assert!(part.center.is_close(Point3::new(11.0, -5.0, 3.0), 1e-9));
+    assert_close!(part.size[0], 8.0, 1e-9);
+    assert_close!(part.size[1], 2.0, 1e-9);
+
+    // A ball on it has a smaller face, and a box can choose it.
+    let ball = Solid::ball(4.0, &EXACT).unwrap();
+    let up = Affine3::translation(Vec3::new(5.0, 0.0, 11.0));
+    let both = cube
+        .union(&ball.transformed(up, &EXACT).unwrap(), &EXACT)
+        .unwrap();
+    assert_eq!(find(&both, 0.0, -1.0, 0.0).center, front.center);
+    let above = Bounds3::from_points([Point3::new(-9.0, -9.0, 8.1), Point3::new(19.0, 9.0, 99.0)]);
+    let round = both.face_towards(-Vec3::Y, above, &EXACT).unwrap();
+    assert_close!(round.center.y, -4.0, 0.3);
+    assert!(round.depth > 0.5);
+    assert_eq!(cube.face_towards(Vec3::X, above, &EXACT), None);
+}
+
+/// How far the points of a ball are from the round form, on average.
+fn roughness(ball: &Solid) -> f64 {
+    let points = ball.mesh().vertices();
+    let off = points
+        .iter()
+        .map(|p| (p.distance(Point3::ORIGIN) - 10.0).abs());
+    off.sum::<f64>() / points.len() as f64
+}
+
+/// A wave with this height and length in all directions.
+fn wave(point: Point3, height: f64, length: f64) -> f64 {
+    let at = |x: f64| libm::sin(TAU * x / length);
+    height * at(point.x) * at(point.y + 0.3) * at(point.z + 0.7)
+}
+
+#[test]
+fn smoothing_removes_what_is_narrow_and_keeps_what_is_wide() {
+    let ball = Solid::ball(10.0, &EXACT).unwrap();
+    let rough = |length: f64| {
+        let height = |p: Point3, _: Vec3| wave(p, 0.2, length);
+        ball.textured(0.5, SHARP, None, height, &EXACT).unwrap()
+    };
+    let narrow = rough(2.0);
+    let smooth = narrow.smoothed(3.0, 1.0, None, &EXACT).unwrap();
+    assert!(smooth.is_closed());
+    assert_eq!(smooth.defects(), []);
+    assert!(roughness(&narrow) > 0.04, "{}", roughness(&narrow));
+    assert!(roughness(&smooth) < 0.01, "{}", roughness(&smooth));
+    // Averaging would make it smaller.
+    assert_close!(smooth.volume(), ball.volume(), 0.003 * ball.volume());
+    let wide = rough(20.0);
+    let kept = wide.smoothed(2.0, 1.0, None, &EXACT).unwrap();
+    assert_close!(roughness(&kept), roughness(&wide), 0.05 * roughness(&wide));
+}
+
+#[test]
+fn smoothing_keeps_flat_faces_and_sharp_edges() {
+    let cube = block([20.0; 3], [0.0; 3]);
+    let same = cube.smoothed(3.0, 1.0, None, &EXACT).unwrap();
+    check(&same, 8000.0);
+    assert_eq!(same.sharp_lines(SHARP, &EXACT).len(), 12);
+
+    // Only the top is rough, and only one half of it becomes smooth.
+    let height = |p: Point3, normal: Vec3| normal.z.max(0.0) * wave(p, 0.2, 2.0);
+    let rough = cube.textured(0.5, SHARP, None, height, &EXACT).unwrap();
+    let half = Bounds3::from_points(
+        [[-20.0, -20.0, 5.0], [0.0, 20.0, 30.0]].map(|[x, y, z]| Point3::new(x, y, z)),
+    );
+    let smooth = rough.smoothed(3.0, 1.0, half, &EXACT).unwrap();
+    let top = rough.bounds().max().z.min(20.0);
+    let uneven = |solid: &Solid, side: f64| {
+        let points = solid.mesh().vertices().iter();
+        let inner =
+            points.filter(|p| p.z > 15.0 && (2.0..8.0).contains(&(p.x * side)) && p.y.abs() < 8.0);
+        inner.map(|p| (p.z - top).abs()).fold(0.0, f64::max)
+    };
+    assert!(uneven(&rough, -1.0) > 0.1 && uneven(&smooth, 1.0) > 0.1);
+    assert!(uneven(&smooth, -1.0) < 0.03, "{}", uneven(&smooth, -1.0));
+    assert!(smooth.bounds().min().z.abs() < 1e-6);
+    let open = Solid::from_triangles(&[cube.mesh().corners().next().unwrap()], &EXACT);
+    let open = open.unwrap().solid;
+    assert_eq!(open.smoothed(3.0, 1.0, None, &EXACT), Err(SolidError::Open));
+}
+
+#[test]
 fn deformations_keep_or_change_the_volume_as_expected() {
     let bar = block([6.0, 4.0, 40.0], [0.0; 3]);
     let change = |deformation| bar.deformed(Point3::ORIGIN, Vec3::Z, deformation, &EXACT);
@@ -517,6 +622,10 @@ fn results_are_identical_on_every_platform() {
             .unwrap()
             .simplified(0.1, &EXACT)
             .unwrap(),
+        cube.textured(1.0, SHARP, None, |p, _| wave(p, 0.2, 3.0), &EXACT)
+            .unwrap()
+            .smoothed(2.0, 1.0, None, &EXACT)
+            .unwrap(),
         round,
     ];
     let hashes = results.map(|solid| {
@@ -530,6 +639,7 @@ fn results_are_identical_on_every_platform() {
         13_763_621_664_190_104_269,
         5_254_651_518_726_747_896,
         14_790_388_354_891_249_712,
+        7_279_680_733_300_150_299,
         18_169_146_587_442_800_237,
     ];
     assert_eq!(hashes, expected);

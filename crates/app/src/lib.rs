@@ -12,6 +12,7 @@ mod host;
 mod job;
 mod language;
 mod saved;
+mod simple;
 mod studio;
 mod theme;
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,7 +28,7 @@ use eframe::egui_wgpu::RenderState;
 use slicerin_engine::{FdmSettings, ObjectId, Vec3};
 
 pub use assistant::{Answer, RequestId, Tool};
-pub use claude::{Access, Call, CallId, Caller, Heard, listen};
+pub use claude::{Access, Call, CallId, Caller, Heard, Server, listen};
 pub use host::{Host, Message, OpenedFile, Outbox};
 pub use job::{
     Job, JobEvent, JobRunner, Question, RunId, SharedJob, Shares, Sliced, Summary, Task,
@@ -70,6 +71,9 @@ const VERSION: &str = concat!("Version ", env!("CARGO_PKG_VERSION"));
 /// Where the key for Claude is kept, if the user wants that.
 const KEY_KEY: &str = "slicerin.claude.key";
 
+/// Where the server that takes the place of Claude is kept, if the user wants that.
+const SERVER_KEY: &str = "slicerin.server";
+
 /// The narrowest window with room for the chat next to the page and the scene.
 const WIDE: f32 = 1100.0;
 
@@ -99,6 +103,8 @@ pub struct SlicerinApp {
     is_assisted: bool,
     /// Who waits for the current run.
     waiting: Option<Asker>,
+    /// Whether that is a question about the document, or slicing it.
+    is_asking: bool,
     chat: Chat,
     chat_page: ChatPage,
     is_chat_open: bool,
@@ -165,6 +171,7 @@ impl SlicerinApp {
             announced: Status::default(),
             is_assisted: false,
             waiting: None,
+            is_asking: false,
             chat: Chat::default(),
             chat_page: ChatPage::default(),
             is_chat_open: false,
@@ -209,6 +216,10 @@ impl SlicerinApp {
         }
         if let Some(key) = key.filter(|key| !key.is_empty()) {
             app.chat.connect(Access::Key(key));
+            app.chat_page.is_remembered = true;
+        }
+        if let Some(server) = read(SERVER_KEY).and_then(|text| serde_json::from_str(&text).ok()) {
+            app.chat.connect(Access::Server(server));
             app.chat_page.is_remembered = true;
         }
         app
@@ -307,6 +318,10 @@ impl SlicerinApp {
         }
         self.show_saved(ui);
         if let Some(job) = self.studio.take_job() {
+            // It takes the place of what the assistant wanted to know about the old document.
+            if self.studio.is_run_of_user() && self.is_asking {
+                self.answer_waiting(Err("the user changed the document meanwhile".to_owned()));
+            }
             self.host.start(job);
         }
         self.announce();
@@ -392,7 +407,11 @@ impl SlicerinApp {
                         match &event {
                             JobEvent::Progress(_) | JobEvent::Scanned(_) => {}
                             JobEvent::Answered(value) => self.answer_waiting(Ok(value.clone())),
-                            JobEvent::Failed(error) => self.answer_waiting(Err(error.clone())),
+                            JobEvent::Failed(error) => {
+                                if !self.studio.is_run_of_user() {
+                                    self.answer_waiting(Err(error.clone()));
+                                }
+                            }
                             JobEvent::Done(sliced) => {
                                 let summary = serde_json::to_value(&sliced.summary);
                                 self.answer_waiting(summary.map_err(|error| error.to_string()));
@@ -423,6 +442,9 @@ impl SlicerinApp {
                     }
                 }
             }
+        }
+        if let Some(answer) = self.studio.take_answer() {
+            self.answer_waiting(answer);
         }
         let dropped = ui.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
         if !dropped.is_empty() {
@@ -541,6 +563,7 @@ impl SlicerinApp {
             match job {
                 Some(job) => {
                     self.waiting = Some(asker);
+                    self.is_asking = true;
                     return self.host.start(job);
                 }
                 None => refuse("the document cannot be used now"),
@@ -559,6 +582,7 @@ impl SlicerinApp {
 
     /// Answers whoever waits for the current run, if there is someone.
     fn answer_waiting(&mut self, answer: Answer) {
+        self.is_asking = false;
         if let Some(asker) = self.waiting.take() {
             self.answer(asker, answer);
         }
@@ -566,7 +590,10 @@ impl SlicerinApp {
 
     /// Uses the next tool for the chat, one per frame, so that the user sees each step.
     fn work_for_chat(&mut self, ui: &Ui) {
-        if let Some(tool) = self.chat.take_tool() {
+        let studio = &mut self.studio;
+        self.chat.may_undo = studio.is_last_change_assisted();
+        let mut recipe_of = |object| studio.recipe_of(object);
+        if let Some(tool) = self.chat.take_tool_with(&mut recipe_of) {
             self.assist(Asker::Chat, &tool.name, tool.request);
             ui.ctx().request_repaint();
         }
@@ -586,7 +613,14 @@ impl SlicerinApp {
         };
         match request {
             ChatRequest::Connect(access) => self.chat.connect(access),
-            ChatRequest::Say(text) => self.chat.say(&text),
+            ChatRequest::Say(text) => {
+                let parts = self.studio.parts().iter();
+                let parts = parts.map(|part| &part.summary);
+                let objects: Vec<_> = parts
+                    .map(|part| (part.object.0, part.name.as_str()))
+                    .collect();
+                self.chat.say_about(&text, &objects);
+            }
             ChatRequest::Retry => self.chat.retry(),
             ChatRequest::Stop | ChatRequest::Clear | ChatRequest::Disconnect => {
                 self.host.stop_claude();
@@ -1038,12 +1072,18 @@ impl eframe::App for SlicerinApp {
         if let Some(language) = self.language {
             storage.set_string(LANGUAGE_KEY, language.code().to_owned());
         }
-        // An empty text takes the place of a key that the user does not want to keep any more.
-        let key = match self.chat.access() {
-            Some(Access::Key(key)) if self.chat_page.is_remembered => key.clone(),
-            _ => String::new(),
+        // An empty text takes the place of what the user does not want to keep any more.
+        let access = self.chat.access();
+        let (key, server) = match access.filter(|_| self.chat_page.is_remembered) {
+            Some(Access::Key(key)) => (key.clone(), String::new()),
+            Some(Access::Server(server)) => {
+                let server = serde_json::to_string(server);
+                (String::new(), server.unwrap_or_default())
+            }
+            Some(Access::SignIn) | None => Default::default(),
         };
         storage.set_string(KEY_KEY, key);
+        storage.set_string(SERVER_KEY, server);
     }
 
     fn auto_save_interval(&self) -> std::time::Duration {

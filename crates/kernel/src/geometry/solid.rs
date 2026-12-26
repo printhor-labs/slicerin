@@ -1,9 +1,11 @@
 //! Solids and models.
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::surface::{Surface, Surfaces};
 use crate::geometry::Path2;
-use crate::primitives::{Affine3, Bounds3, InvalidTolerance, Point3, Tolerance};
+use crate::primitives::{Affine3, Bounds3, InvalidTolerance, Point, Point3, Tolerance};
 use crate::spatial::weld;
 use crate::topology::{DefectKind, TriangleEdges, ends};
 
@@ -26,6 +28,11 @@ impl From<Solid> for Model {
 ///
 /// The surface is a [`Mesh`] whose triangles run counter-clockwise when seen from
 /// outside. It may have [defects](Self::defects) if the source had them.
+///
+/// It is hybrid: a triangle may know the exact [`Surface`] that it comes from, or be only a
+/// triangle, as in a file. Solids that are made from areas know theirs, and booleans and transforms
+/// keep them. Operations that move single points lose them. The triangles decide what is inside;
+/// their corners are at most the tolerance `fit` away from their surface.
 ///
 /// ```
 /// use slicerin_kernel::{Point3, Solid, Tolerance};
@@ -56,6 +63,46 @@ pub struct Mesh {
     vertices: Vec<Point3>,
     triangles: Vec<[u32; 3]>,
     edges: TriangleEdges,
+    surfaces: Surfaces,
+}
+
+/// A solid without what follows from the rest, to send it somewhere else.
+///
+/// It comes back exactly as it was, without searching for points at the same place again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PackedSolid {
+    vertices: Vec<Point3>,
+    triangles: Vec<[u32; 3]>,
+    surfaces: Surfaces,
+}
+
+impl PackedSolid {
+    /// The solid, or `None` if the numbers do not fit to each other.
+    pub fn unpack(self) -> Option<Solid> {
+        let Self {
+            vertices,
+            triangles,
+            surfaces,
+        } = self;
+        let is_known = |&vertex: &u32| (vertex as usize) < vertices.len();
+        let is_sound = |corners: &[u32; 3]| {
+            let [a, b, c] = corners;
+            corners.iter().all(is_known) && a != b && b != c && c != a
+        };
+        let is_valid = !triangles.is_empty()
+            && triangles.len() <= Solid::MAX_TRIANGLES
+            && triangles.iter().all(is_sound)
+            && vertices.iter().all(|vertex| vertex.is_finite())
+            && surfaces.is_valid(triangles.len());
+        is_valid.then(|| Solid {
+            mesh: Mesh {
+                edges: TriangleEdges::new(&triangles),
+                vertices,
+                triangles,
+                surfaces,
+            },
+        })
+    }
 }
 
 /// A solid made from separate triangles, with what had to be changed.
@@ -68,7 +115,7 @@ pub struct Assembled {
 }
 
 /// Changes made to separate triangles to turn them into a solid.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Repairs {
     /// How many vertices at the border of a gap were moved to close it.
     pub moved_vertices: usize,
@@ -151,6 +198,21 @@ pub enum SolidError {
         /// Position of the triangle in the list, starting with zero.
         index: usize,
     },
+    /// A face that is not known exactly cannot be moved.
+    #[error("the face near ({:.2}, {:.2}, {:.2}) is not flat or exactly round", at.x, at.y, at.z)]
+    Rough {
+        /// A point of the face.
+        at: Point3,
+    },
+    /// A round face cannot move, because its neighbours are not at a right angle to it.
+    #[error("the round face near ({:.2}, {:.2}, {:.2}) cannot be moved, because the faces next to it are not at a right angle", at.x, at.y, at.z)]
+    Slanted {
+        /// A point of its border.
+        at: Point3,
+    },
+    /// A round face would have no radius left.
+    #[error("the distance is larger than the radius of the face: to close a hole, erase it")]
+    Vanished,
     /// The coordinates are too large to tell points apart that are a grid step away.
     #[error("coordinates up to {size} mm are too large for a grid of {grid} mm")]
     TooLarge {
@@ -185,6 +247,15 @@ impl Solid {
         triangles: &[[Point3; 3]],
         tolerance: &Tolerance,
     ) -> Result<Assembled, SolidError> {
+        Self::from_faces(triangles, &Surfaces::default(), tolerance)
+    }
+
+    /// The same for triangles that know their surfaces.
+    pub(crate) fn from_faces(
+        triangles: &[[Point3; 3]],
+        surfaces: &Surfaces,
+        tolerance: &Tolerance,
+    ) -> Result<Assembled, SolidError> {
         tolerance.validate()?;
         check_coordinates(triangles, tolerance.grid)?;
 
@@ -192,7 +263,7 @@ impl Solid {
         let joined = weld(corners, tolerance.grid);
         let mut error = largest_move(corners, &joined);
         let numbered: Vec<[u32; 3]> = joined.as_chunks().0.to_vec();
-        let mut mesh = Mesh::new(corners, &numbered);
+        let mut mesh = Mesh::new(corners, &numbered, surfaces);
 
         let mut moved_vertices = 0;
         if let Some((closed, moved, distance)) = mesh.with_closed_gaps(tolerance.fit) {
@@ -236,7 +307,18 @@ impl Solid {
             if is_mirrored { [a, c, b] } else { [a, b, c] }
         });
         let triangles: Vec<_> = moved.collect();
-        Ok(Self::from_triangles(&triangles, tolerance)?.solid)
+        let surfaces = &self.mesh.surfaces;
+        let surfaces = surfaces.map(|surface| surface.transformed(&transform));
+        Ok(Self::from_faces(&triangles, &surfaces, tolerance)?.solid)
+    }
+
+    /// The solid as a value that can be sent somewhere else.
+    pub fn pack(&self) -> PackedSolid {
+        PackedSolid {
+            vertices: self.mesh.vertices.clone(),
+            triangles: self.mesh.triangles.clone(),
+            surfaces: self.mesh.surfaces.clone(),
+        }
     }
 
     /// The surface.
@@ -294,6 +376,7 @@ impl Solid {
             vertices,
             triangles,
             edges,
+            ..
         } = &self.mesh;
         let at_edges = edges.edge_defects().iter().map(|&(kind, half_edge)| {
             let [a, b] = ends(triangles, half_edge).map(|vertex| vertices[vertex as usize]);
@@ -313,11 +396,13 @@ impl Solid {
 
 impl Mesh {
     /// Keeps the vertices that are used, and the triangles with three different ones.
-    fn new(points: &[Point3], triangles: &[[u32; 3]]) -> Self {
+    fn new(points: &[Point3], triangles: &[[u32; 3]], surfaces: &Surfaces) -> Self {
         const UNUSED: u32 = u32::MAX;
         let mut numbers = vec![UNUSED; points.len()];
         let mut vertices = Vec::new();
         let is_flat = |[a, b, c]: &[u32; 3]| a == b || b == c || c == a;
+        let numbers_kept = (0..triangles.len()).filter(|&index| !is_flat(&triangles[index]));
+        let surfaces = surfaces.chosen(numbers_kept);
         let kept = triangles.iter().filter(|triangle| !is_flat(triangle));
         let triangles: Vec<[u32; 3]> = kept
             .map(|triangle| {
@@ -335,6 +420,7 @@ impl Mesh {
             edges: TriangleEdges::new(&triangles),
             vertices,
             triangles,
+            surfaces,
         }
     }
 
@@ -363,7 +449,7 @@ impl Mesh {
             .iter()
             .map(|triangle| triangle.map(|vertex| numbers[vertex as usize]))
             .collect();
-        let closed = Self::new(&self.vertices, &triangles);
+        let closed = Self::new(&self.vertices, &triangles, &self.surfaces);
         let is_better = closed.edges.unpaired().count() < self.edges.unpaired().count();
         is_better.then(|| (closed, moved, largest_move(&points, &joined)))
     }
@@ -376,6 +462,16 @@ impl Mesh {
     /// The triangles, as positions in [`vertices`](Self::vertices).
     pub fn triangles(&self) -> &[[u32; 3]] {
         &self.triangles
+    }
+
+    /// The exact surface of a triangle, given by its position in [`triangles`](Self::triangles), or
+    /// `None` if it is only a triangle.
+    pub fn surface(&self, triangle: usize) -> Option<&Surface> {
+        self.surfaces.get(triangle)
+    }
+
+    pub(crate) fn surfaces(&self) -> &Surfaces {
+        &self.surfaces
     }
 
     pub(crate) fn edges(&self) -> &TriangleEdges {

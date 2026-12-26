@@ -208,7 +208,7 @@ impl Vec2 {
     ///
     /// # References
     ///
-    /// - [Hypot](https://en.wikipedia.org/wiki/Hypot)
+    /// - [Pythagorean addition](https://en.wikipedia.org/wiki/Pythagorean_addition)
     pub fn norm(self) -> f64 {
         libm::hypot(self.x, self.y)
     }
@@ -329,7 +329,7 @@ impl Vec3 {
     ///
     /// # References
     ///
-    /// - [Hypot](https://en.wikipedia.org/wiki/Hypot)
+    /// - [Pythagorean addition](https://en.wikipedia.org/wiki/Pythagorean_addition)
     pub fn norm(self) -> f64 {
         libm::hypot(libm::hypot(self.x, self.y), self.z)
     }

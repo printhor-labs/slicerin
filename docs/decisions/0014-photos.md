@@ -30,9 +30,9 @@ tried with a real phone and this sheet**; see "What is missing".
 | Alternative | Why not |
 |---|---|
 | Finding the cameras from the object itself (structure from motion, as in COLMAP) | It needs many recognisable points on the object, gives no size, and is much slower. It would allow photos without a sheet, so it may come later |
-| Choosing the best photos for each pixel ([Schönberger et al. 2016](https://doi.org/10.1007/978-3-319-46487-9_31)) | It finds more in photos without a plan, but needs far more time without a graphics card |
-| Neural networks for pairs, such as [FoundationStereo](https://arxiv.org/abs/2501.09898) (2025) | They lead the benchmarks, but need large trained models and a graphics card. We found no measurements of them in a browser |
-| Neural networks for all photos at once (DUSt3R, VGGT) | A [comparison of 2025](https://arxiv.org/pdf/2507.14798v2) finds that they work with few photos, and that classic methods remain the most exact ones for ordinary sets |
+| Other photos for each pixel, as in COLMAP: J. L. Schönberger et al. (2016), *Pixelwise View Selection for Unstructured Multi-View Stereo*, [doi:10.1007/978-3-319-46487-9_31](https://doi.org/10.1007/978-3-319-46487-9_31) | It finds more in photos without a plan, but needs far more time without a graphics card |
+| Neural networks for pairs, such as *FoundationStereo* (2025), [doi:10.48550/arXiv.2501.09898](https://doi.org/10.48550/arXiv.2501.09898) | They lead the benchmarks, but need large trained models and a graphics card. We found no measurements of them in a browser |
+| Neural networks for all photos at once (DUSt3R, VGGT) | They do well with fewer than ten photos, but their cameras get worse with more of them, so they do not replace classic methods. This was measured with photos from the air: *An Evaluation of DUSt3R/MASt3R/VGGT 3D Reconstruction on Photogrammetric Aerial Blocks* (2025), [doi:10.48550/arXiv.2507.14798](https://doi.org/10.48550/arXiv.2507.14798) |
 | Moving a small patch until it fits best (Furukawa and Ponce) | We tried it: twice the time for little gain |
 
 We found no comparison of all of these on small objects. Matching is a separate step, so another method can replace it.
@@ -40,7 +40,7 @@ We found no comparison of all of these on small objects. Matching is a separate 
 ## Results
 
 **Public benchmark for pairs**: [Middlebury, version 3](https://vision.middlebury.edu/stereo/submit3/), the 15 training pairs at a quarter of the size.
-MIDDLEBURY_TABLE
+The test `middlebury` of `crates/reconstruct/src/photos/matching.rs` measures it with the downloaded files. Its results are not recorded here yet.
 
 **Public photos of objects** with known cameras ([Middlebury multi-view](https://vision.middlebury.edu/mview/data/), `templeRing` and
 `dinoRing`, 47 and 48 photos of 640 x 480 pixels): both give closed, recognisable objects. Their exact shape is not public, so there

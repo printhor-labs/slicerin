@@ -248,13 +248,41 @@ impl<P: Point> Nurbs<P> {
 
     /// The curve whose control points are the images of these. For an affine `map`
     /// that is the image of the curve.
-    pub(super) fn map_points<Q: Point>(&self, map: impl Fn(P) -> Q) -> Nurbs<Q> {
+    pub(crate) fn map_points<Q: Point>(&self, map: impl Fn(P) -> Q) -> Nurbs<Q> {
         Nurbs {
             degree: self.degree,
             knots: self.knots.clone(),
             points: self.points.iter().copied().map(map).collect(),
             weights: self.weights.clone(),
         }
+    }
+
+    /// A curve from values that are known to be valid.
+    pub(super) fn unchecked(
+        degree: usize,
+        knots: Vec<f64>,
+        points: Vec<P>,
+        weights: Vec<f64>,
+    ) -> Self {
+        Self {
+            degree,
+            knots,
+            points,
+            weights,
+        }
+    }
+
+    /// The curve with all weights multiplied by a positive factor. Its points are the same.
+    pub(crate) fn weighted(mut self, factor: f64) -> Self {
+        for weight in &mut self.weights {
+            *weight *= factor;
+        }
+        self
+    }
+
+    /// The weight at `t`: the denominator of the curve.
+    pub(crate) fn weight(&self, t: f64) -> f64 {
+        self.homogeneous_derivatives(t)[0].weight
     }
 
     /// The different knots, from 0 to 1.

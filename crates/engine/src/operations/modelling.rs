@@ -6,17 +6,18 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Monitor;
-use slicerin_kernel::{Bounds3, EdgeKind, Repairs};
+use slicerin_kernel::{Bounds3, EdgeKind, Point3, Repairs, Rotation3, SolidFace, Surface, Vec3};
 
+use super::documents::ObjectList;
 use super::exchange::add_objects;
 use super::inspection::{InspectObject, Measurements};
 use super::{Effect, Operation};
-use crate::document::{Command, Object, ObjectId, Origin, Placed};
+use crate::document::{Command, Object, ObjectId, Origin, Placed, Turned};
 use crate::error::{OperationError, RecipeError};
 use crate::placement::Placement;
 use crate::recipe::{
     Action, Body, Dimension, EdgeName, Edges, Materials, Recipe, Shape, Step, Turn, Workshop,
-    chosen_lines,
+    chosen_lines, request_part,
 };
 use crate::session::Session;
 
@@ -81,6 +82,192 @@ pub struct EdgeSummary {
     pub from_mm: [f64; 3],
     /// The largest coordinates of its box, in mm.
     pub to_mm: [f64; 3],
+}
+
+/// Cuts an object into pieces with parallel flat cuts. Each piece becomes an object, and all of them
+/// lie next to each other on the bed, in the place of the old one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SplitObject {
+    /// The object.
+    pub object: ObjectId,
+    /// The direction in which the pieces follow each other, as the object stands on the bed now:
+    /// `x` from left to right, `y` from front to back, `z` from bottom to top.
+    pub axis: Axis,
+    /// The number of equal pieces, from 2 to 50. By default 2. Not used with `at_mm`.
+    #[serde(default = "two")]
+    #[schemars(range(min = 2, max = 50))]
+    pub pieces: usize,
+    /// Where to cut instead, in mm from the left, front or lower end of the object.
+    #[serde(default)]
+    pub at_mm: Vec<f64>,
+}
+
+fn two() -> usize {
+    2
+}
+
+/// An axis of the bed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Axis {
+    /// From left to right.
+    X,
+    /// From front to back.
+    Y,
+    /// From bottom to top.
+    Z,
+}
+
+/// Lists the largest face of an object on each side, to put something on it with `on`. The places
+/// are in the coordinates of the recipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListFaces {
+    /// The object.
+    pub object: ObjectId,
+}
+
+/// The faces of an object.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct FaceList {
+    /// At most one for each side.
+    pub faces: Vec<FaceSummary>,
+    /// Those whose form is known exactly, the largest first, for `move_face` and `face_outline`.
+    /// Rough surfaces, such as those of scans, are not here. At most 40.
+    pub exact: Vec<ExactFace>,
+    /// How many exact ones there are.
+    pub exact_count: usize,
+}
+
+/// A face whose form is known exactly.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct ExactFace {
+    /// Its form.
+    pub kind: FaceName,
+    /// Its area, in mm².
+    pub area_mm2: f64,
+    /// The smallest coordinates of the box around it, for `within`, in mm.
+    pub from_mm: [f64; 3],
+    /// The largest ones, in mm.
+    pub to_mm: [f64; 3],
+    /// Only for flat ones: the direction that it looks to, for `towards`.
+    pub towards: Option<[f64; 3]>,
+    /// Only for cylinders, balls and rings: the radius, in mm. That of a ring is from its axis to the
+    /// middle of the tube.
+    pub radius_mm: Option<f64>,
+    /// Only for cylinders, cones and rings: the direction of the axis.
+    pub axis: Option<[f64; 3]>,
+    /// Whether it is round and goes around a hole or a hollow, and not around material.
+    pub is_hollow: bool,
+}
+
+/// The forms of faces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FaceName {
+    /// Flat.
+    Plane,
+    /// The side of a cylinder, such as the wall of a hole.
+    Cylinder,
+    /// The side of a cone.
+    Cone,
+    /// Part of a ball.
+    Sphere,
+    /// Part of a ring.
+    Torus,
+    /// A free form.
+    FreeForm,
+}
+
+impl ExactFace {
+    fn new(face: &SolidFace) -> Option<Self> {
+        let numbers = |v: Vec3| [v.x, v.y, v.z];
+        let (kind, radius_mm, axis) = match face.surface.as_ref()? {
+            Surface::Plane(_) => (FaceName::Plane, None, None),
+            Surface::Cylinder { axis, radius } => (FaceName::Cylinder, Some(*radius), Some(axis)),
+            Surface::Cone { axis, .. } => (FaceName::Cone, None, Some(axis)),
+            Surface::Sphere { radius, .. } => (FaceName::Sphere, Some(*radius), None),
+            Surface::Torus { axis, radius, .. } => (FaceName::Torus, Some(*radius), Some(axis)),
+            Surface::Nurbs(_) => (FaceName::FreeForm, None, None),
+        };
+        let [from_mm, to_mm] =
+            [face.bounds.min(), face.bounds.max()].map(|p| numbers(p - Point3::ORIGIN));
+        let is_round = !matches!(kind, FaceName::Plane | FaceName::FreeForm);
+        Some(Self {
+            kind,
+            area_mm2: face.area,
+            from_mm,
+            to_mm,
+            towards: face.plane().map(|plane| numbers(plane.normal())),
+            radius_mm,
+            axis: axis.map(|axis| numbers(axis.direction())),
+            is_hollow: is_round && !face.is_convex,
+        })
+    }
+}
+
+/// A face. It may be rough or a little round.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct FaceSummary {
+    /// The side, as the object stands on the bed now.
+    pub side: Side,
+    /// The direction for `on`. If the object was turned, it is not that of the bed.
+    pub towards: [f64; 3],
+    /// Its middle, in mm.
+    pub center_mm: [f64; 3],
+    /// Its size to the right and upwards for someone who looks at it, in mm.
+    pub size_mm: [f64; 2],
+    /// Its area, in mm².
+    pub area_mm2: f64,
+    /// How far parts of it are below its middle, in mm: 0 if it is flat.
+    pub depth_mm: f64,
+}
+
+/// The sides of an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    /// Towards the user, against Y.
+    Front,
+    /// Along Y.
+    Back,
+    /// Against X.
+    Left,
+    /// Along X.
+    Right,
+    /// Along Z.
+    Top,
+    /// On the bed.
+    Bottom,
+}
+
+impl Side {
+    /// All of them.
+    pub const ALL: [Self; 6] = [
+        Self::Front,
+        Self::Back,
+        Self::Left,
+        Self::Right,
+        Self::Top,
+        Self::Bottom,
+    ];
+
+    /// The direction in which it looks, in the coordinates of the recipe of an object that
+    /// stands like this.
+    pub fn towards(self, placement: &Placement) -> [f64; 3] {
+        let direction = match self {
+            Self::Front => -Vec3::Y,
+            Self::Back => Vec3::Y,
+            Self::Left => -Vec3::X,
+            Self::Right => Vec3::X,
+            Self::Top => Vec3::Z,
+            Self::Bottom => -Vec3::Z,
+        };
+        let turned = placement.rotation().filter(|turn| turn.angle() != 0.0);
+        let Vec3 { x, y, z } = turned.map_or(direction, |turn| turn.inverse() * direction);
+        [x, y, z]
+    }
 }
 
 /// Changes how an object is made: its dimensions, or some of its steps. What is not mentioned
@@ -206,12 +393,21 @@ pub(super) fn make(
     let workshop = Workshop {
         materials,
         ready: &session.ready_scans,
+        ready_smooth: &session.ready_smooth,
         is_deferring: session.is_deferring,
         used: Default::default(),
+        used_smooth: Default::default(),
         tolerance: &session.tolerance,
         monitor,
     };
-    let (solid, effects) = workshop.make(recipe)?;
+    let (solid, effects) = match workshop.recall(&session.ready_parts, recipe)? {
+        Some(ready) => ready,
+        None if session.is_deferring && !recipe.is_quick() => {
+            let job = request_part(recipe, &workshop)?;
+            return Err(OperationError::NeedsScan(Box::new(job)));
+        }
+        None => workshop.make(recipe)?,
+    };
     let steps = recipe.steps.iter().zip(effects);
     let steps = steps.map(|(step, effect)| StepSummary {
         name: step.name.clone(),
@@ -236,6 +432,7 @@ pub(super) fn make(
         used.clouds.extend(found.next().filter(|_| is_new).cloned());
     });
     used.scans = workshop.used.into_inner();
+    used.smoothed = workshop.used_smooth.into_inner();
     let object = Object {
         title: name.to_owned(),
         origin: Origin::Recipe {
@@ -244,6 +441,7 @@ pub(super) fn make(
         },
         solid,
         repairs: Repairs::default(),
+        turned: Turned::default(),
     };
     Ok((object, steps.collect()))
 }
@@ -335,6 +533,184 @@ impl Operation for GetRecipe {
             max_mm,
             placement: placed.placement,
         })
+    }
+}
+
+impl Operation for ListFaces {
+    type Response = FaceList;
+    const NAME: &'static str = "list_faces";
+    const SUMMARY: &'static str = "Lists the largest face on each side of an object with its middle and size, to extrude \
+         something from it or cut into it, and the flat and round faces that can be moved, such as the walls of holes.";
+    const EFFECT: Effect = Effect::ReadOnly;
+    const IS_IDEMPOTENT: bool = true;
+
+    fn run(&self, session: &mut Session, _: &dyn Monitor) -> Result<FaceList, OperationError> {
+        let placed = session.document().object(self.object)?;
+        let solid = &placed.object.solid;
+        let faces = Side::ALL.into_iter().filter_map(|side| {
+            let towards = side.towards(&placed.placement);
+            let [x, y, z] = towards;
+            let face = solid.face_towards(Vec3::new(x, y, z), None, &session.tolerance)?;
+            Some(FaceSummary {
+                side,
+                towards,
+                center_mm: [face.center.x, face.center.y, face.center.z],
+                size_mm: face.size,
+                area_mm2: face.area,
+                depth_mm: face.depth,
+            })
+        });
+        /// The most exact faces of an answer.
+        const MOST: usize = 40;
+        let faces = faces.collect();
+        let all = solid.faces(&session.tolerance);
+        let mut exact: Vec<_> = all.iter().filter_map(ExactFace::new).collect();
+        let exact_count = exact.len();
+        exact.truncate(MOST);
+        Ok(FaceList {
+            faces,
+            exact,
+            exact_count,
+        })
+    }
+}
+
+impl Operation for SplitObject {
+    type Response = ObjectList;
+    const NAME: &'static str = "split_object";
+    const SUMMARY: &'static str =
+        "Cuts an object into several pieces, which become objects next to each other.";
+    const EFFECT: Effect = Effect::Undoable;
+    const IS_IDEMPOTENT: bool = false;
+
+    fn run(
+        &self,
+        session: &mut Session,
+        monitor: &dyn Monitor,
+    ) -> Result<ObjectList, OperationError> {
+        /// The most pieces of one request.
+        const MOST: usize = 50;
+        /// Room between the pieces on the bed, in mm.
+        const GAP: f64 = 5.0;
+        let placed = session.document().object(self.object)?.clone();
+        let placement = placed.placement;
+        let bounds = placed.solid(&session.tolerance)?.bounds();
+        let direction = match self.axis {
+            Axis::X => Vec3::X,
+            Axis::Y => Vec3::Y,
+            Axis::Z => Vec3::Z,
+        };
+        let length = bounds.size().dot(direction);
+        let count = |count| {
+            let is_fine = (2..=MOST).contains(&count);
+            is_fine.then_some(count).ok_or(OperationError::Count {
+                name: "pieces",
+                count,
+                most: MOST,
+            })
+        };
+        let mut cuts = self.at_mm.clone();
+        if cuts.is_empty() {
+            let pieces = count(self.pieces)?;
+            cuts = (1..pieces)
+                .map(|index| length * index as f64 / pieces as f64)
+                .collect();
+        }
+        count(cuts.len() + 1)?;
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        for &value in &cuts {
+            // Written so that NaN is rejected too.
+            if !(value > 0.0 && value < length) {
+                let error = RecipeError::Range {
+                    name: "at_mm",
+                    value,
+                    min: 0.0,
+                    max: length,
+                };
+                let step = String::new();
+                return Err(OperationError::Recipe { step, error });
+            }
+        }
+
+        // The planes in the coordinates of the recipe, before the object was scaled and turned.
+        let back = placement
+            .rotation()
+            .unwrap_or(Rotation3::IDENTITY)
+            .inverse();
+        let [x, y, z] = placement.scale;
+        let across = back * direction;
+        let normal = Vec3::new(across.x * x, across.y * y, across.z * z);
+        let numbers = |v: Vec3| [v.x, v.y, v.z].map(Dimension::Number);
+        let plane = |cut: f64| {
+            let point = back * (bounds.min() + direction * cut - Point3::ORIGIN);
+            numbers(Vec3::new(point.x / x, point.y / y, point.z / z))
+        };
+        let all = materials(session);
+        let whole = recipe(&placed.object);
+        let free_name = |name: &str| {
+            let is_free = |name: &String| whole.steps.iter().all(|step| step.name != *name);
+            let names = (1..).map(|index| match index {
+                1 => name.to_owned(),
+                index => format!("{name} {index}"),
+            });
+            names.into_iter().find(is_free).unwrap_or_default()
+        };
+        let (start, end) = (free_name("cut before"), free_name("cut after"));
+        let mut pieces = Vec::new();
+        for index in 0..=cuts.len() {
+            let mut recipe = whole.clone();
+            let mut cut = |name: &str, at: f64, normal: Vec3| {
+                recipe.steps.push(Step {
+                    name: name.to_owned(),
+                    action: Action::Cut {
+                        at_mm: plane(at),
+                        normal: numbers(normal),
+                    },
+                });
+            };
+            if let Some(&at) = index.checked_sub(1).and_then(|before| cuts.get(before)) {
+                cut(&start, at, -normal);
+            }
+            if let Some(&at) = cuts.get(index) {
+                cut(&end, at, normal);
+            }
+            let name = format!("{} {}", placed.object.title, index + 1);
+            let (object, _) = make(session, &name, &recipe, &all, monitor)?;
+            let object = Arc::new(object);
+            pieces.push(Placed { object, placement });
+        }
+
+        // One after another in a row, also those that were above each other.
+        let row = if self.axis == Axis::Y {
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        let mut boxes = Vec::new();
+        for piece in &pieces {
+            boxes.push(piece.solid(&session.tolerance)?.bounds());
+        }
+        let lengths = boxes.iter().map(|bounds| bounds.size().dot(row));
+        let total = lengths.sum::<f64>() + GAP * cuts.len() as f64;
+        let mut at = -total / 2.0;
+        for (piece, own) in pieces.iter_mut().zip(&boxes) {
+            let size = own.size().dot(row);
+            // Across the row they stay in line with the whole.
+            let aside = own.center() - bounds.center();
+            let aside = aside - row * aside.dot(row) + row * (at + size / 2.0);
+            let [x, y] = placement.offset_mm;
+            piece.placement.offset_mm = [x + aside.x, y + aside.y];
+            at += size + GAP;
+        }
+        let first = session.document().next;
+        session.history.apply(Command::Add {
+            objects: pieces,
+            replaces: Some(self.object),
+        })?;
+        let mut list = ObjectList::new(session.document());
+        list.objects.retain(|summary| summary.object >= first);
+        Ok(list)
     }
 }
 
@@ -482,7 +858,7 @@ impl Operation for CopyObject {
             object.origin = Origin::Recipe { recipe, materials };
         }
         // Room for it as it stands, and the same scale and rotation.
-        let solid = original.solid(&session.tolerance)?.into_owned();
+        let solid = original.solid(&session.tolerance)?.clone();
         let id = {
             let mut trial = session.clone();
             let standing = Object {
@@ -549,6 +925,7 @@ impl Operation for CombineObjects {
                 turn: turn.into_iter().collect(),
                 at_mm,
                 repeat: Vec::new(),
+                on: Vec::new(),
             };
             steps.push(Step {
                 name: format!("{} ({id})", placed.object.title),

@@ -9,7 +9,7 @@ use slicerin_cam::monitor::Monitor;
 use slicerin_fdm::{FdmSettings, InvalidSetting};
 use slicerin_kernel::{Bounds2, Point2, Rotation3, Vec2, Vec3};
 
-use super::exchange::{Bytes, read_model};
+use super::exchange::{Bytes, objects_of};
 use super::modelling::make;
 use super::{Effect, Operation};
 use crate::document::{Command, Document, History, Object, ObjectId, Placed};
@@ -144,7 +144,7 @@ pub struct ChangeSettings {
 /// # References
 ///
 /// - P. Hoffman, J. Snell (2014), *JSON Merge Patch*,
-///   [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396)
+///   [doi:10.17487/RFC7396](https://doi.org/10.17487/RFC7396)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AdjustSettings {
@@ -278,7 +278,7 @@ impl Operation for OpenJob {
                 }));
             }
             if with_models.contains(source) {
-                let objects = read_model(&source.name, &file.0, &session.tolerance)?;
+                let objects = objects_of(session, &source.name, &file.0)?;
                 materials.models.extend(objects.into_iter().map(Arc::new));
             }
         }
@@ -643,7 +643,7 @@ pub(super) fn merged(
 /// # References
 ///
 /// - P. Hoffman, J. Snell (2014), *JSON Merge Patch*,
-///   [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396)
+///   [doi:10.17487/RFC7396](https://doi.org/10.17487/RFC7396)
 fn merge(target: &mut Value, patch: &Map<String, Value>) {
     if !target.is_object() {
         *target = Value::Object(Map::new());

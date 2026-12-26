@@ -149,7 +149,9 @@ impl Orientation {
     ///   in layered manufacturing*,
     ///   [doi:10.1016/S0010-4485(97)00083-3](https://doi.org/10.1016/S0010-4485(97)00083-3)
     pub(super) fn measure(solid: &Solid, down: Vec3, limit: f64, touching: f64) -> Measured {
-        let height = |point: slicerin_kernel::Point3| -(point - solid.bounds().center()).dot(down);
+        // The box visits all points, so it is only made once.
+        let center = solid.bounds().center();
+        let height = |point: slicerin_kernel::Point3| -(point - center).dot(down);
         let heights = solid.mesh().vertices().iter().map(|vertex| height(*vertex));
         let (lowest, highest) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |range, h| {
             (range.0.min(h), range.1.max(h))
@@ -304,7 +306,10 @@ impl Alternative {
             plan: None,
             tolerance: session.tolerance,
             ready_scans: session.ready_scans.clone(),
+            ready_smooth: session.ready_smooth.clone(),
             is_deferring: session.is_deferring,
+            ready_parts: Vec::new(),
+            ready_files: Vec::new(),
         };
         let settings = merged(trial.settings(), &self.settings)?;
         let settings = Command::ChangeSettings(Box::new(settings));

@@ -57,6 +57,30 @@ pub enum RecipeError {
     /// The first step does not add anything.
     #[error("there is nothing yet, so the first step must be `add`")]
     NothingYet,
+    /// No face looks in the direction.
+    #[error(
+        "no face of the part looks in this direction there; `list_faces` shows which there are"
+    )]
+    NoFace,
+    /// No flat or exactly round face is there.
+    #[error(
+        "no flat or exactly round face lies there entirely; `list_faces` shows them in `exact`, and `flatten` makes a rough one flat"
+    )]
+    NoExactFace,
+    /// What lies farthest in a direction is not a flat face.
+    #[error(
+        "the part does not end there in a flat face, but in something round or rough, so that end cannot be moved. Scale the part, or add something there"
+    )]
+    NotOutermost,
+    /// A face is chosen neither by its direction nor by a box.
+    #[error("say which face: `towards` for a flat one, or `within` for a round one")]
+    WhichFace,
+    /// The outline of a face cannot be that much wider or narrower.
+    #[error("the outline of the face cannot get this margin: {0}")]
+    Margin(#[source] RegionError),
+    /// The outline of a face without a face.
+    #[error("`face_outline` needs `on`, the face whose outline it takes")]
+    NotOnFace,
     /// The part has no volume after a step.
     #[error("nothing would be left of the part")]
     Nothing,
@@ -161,9 +185,9 @@ pub enum OperationError {
         /// What is wrong.
         error: RecipeError,
     },
-    /// The surface of a scan is missing. It only happens after
+    /// The surface of a scan, or a smooth one, is missing. It only happens after
     /// [`Session::defer_scans`](crate::Session::defer_scans).
-    #[error("the surface of the scan must be calculated first")]
+    #[error("the surface must be calculated first")]
     NeedsScan(Box<ScanJob>),
     /// A photo cannot be read.
     #[error("the photo `{file}` cannot be read: {error}")]

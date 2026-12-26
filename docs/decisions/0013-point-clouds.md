@@ -9,12 +9,12 @@ imported and changed models.
    scans join. The result is an ordinary solid, so every other step also works on it, an AI client changes a value and gets the part
    again, and the job file repeats everything from the original points. No later stage knows that a part was scanned.
 2. **`reconstruct` works in four steps**: clean, align, orient, and find the surface. It knows nothing about files or recipes.
-3. **The surface is that of screened Poisson reconstruction** (Kazhdan and Hoppe 2013): a function that is positive inside, whose gradient
+3. **The surface is that of screened Poisson reconstruction** ([Kazhdan and Hoppe 2013](https://doi.org/10.1145/2487228.2487237)): a function that is positive inside, whose gradient
    follows the directions of the points. We solve it with finite differences on blocks of 8 x 8 x 8 cells that are fine only near the
    points, from coarse to fine, and follow it with marching tetrahedra. The result is always closed. Its corners lie on a
    smooth function through the grid (a quadratic B-spline), because on the values between the nodes the grid was visible as waves.
 4. **Directions** come from the file, if it has them. Otherwise they come from the nearest points, a spanning tree makes them agree, and
-   a coarse solution of the same equation corrects what is still wrong, as in iPSR (Hou et al. 2022).
+   a coarse solution of the same equation corrects what is still wrong, as in iPSR ([Hou et al. 2022](https://doi.org/10.1145/3528223.3530096)).
 5. **Scans are aligned twice**: each one on those that have their place, the best fitting one first, and then each one on all others. They need
    no first position if the object turned by at most about 45° between scans that follow each other. Points at the edge of a view do not
    attract others. Scans that overlap by less than a quarter are refused with an explanation.
@@ -29,9 +29,9 @@ imported and changed models.
 
 | Method | Why not |
 |---|---|
-| Neural networks | They need a trained model and much more memory. A [survey with measurements](https://arxiv.org/html/2301.13656v4) finds that the screened Poisson method is often better than learned ones on objects unlike those of the training |
-| [Winding numbers](https://arxiv.org/html/2405.16634v2) of points without directions (2024) | Its advantage is finding directions, where we only need a correction. It adds a sum over all points for each step |
-| [Diffused gradients of winding numbers](https://www.arxiv.org/pdf/2602.13801) (2026) | Promising for large clouds, but very recent and made for graphics cards |
+| Neural networks | They need a trained model and much more memory. Learned methods give better surfaces when the scans are like those of the training, but traditional ones cope better with the defects of real scans: *A Survey and Benchmark of Automatic Surface Reconstruction from Point Clouds* (2023), [doi:10.48550/arXiv.2301.13656](https://doi.org/10.48550/arXiv.2301.13656) |
+| Winding numbers of points without directions: *Fast and Globally Consistent Normal Orientation based on the Winding Number Normal Consistency* (2024), [doi:10.48550/arXiv.2405.16634](https://doi.org/10.48550/arXiv.2405.16634) | Its advantage is finding directions, where we only need a correction. It adds a sum over all points for each step |
+| Smooth winding numbers with optimised directions and weights: *Joint Orientation and Weight Optimization for Robust Watertight Surface Reconstruction via Dirichlet-Regularized Winding Fields* (2026), [doi:10.48550/arXiv.2602.13801](https://doi.org/10.48550/arXiv.2602.13801) | Promising for clouds with noise and uneven density, but very recent |
 | Joining the points with triangles (ball pivoting, Delaunay) | The noise stays in the surface, and gaps stay open |
 
 We found no measurements that compare all of these. The step that finds the surface is separate, so another one can replace it.
@@ -69,4 +69,4 @@ ears, and the visible grid. Both have a test now.
 - A round object looks the same after a turn, so its scans need a position, which is part of the recipe.
 - A thin wall needs points that are closer to each other than its thickness, or directions in the file.
 - Every part is still made of triangles, so there is nothing curved to export. A curved face is within 0.01 mm of its shape. Formats with
-  curved faces, such as STEP, need the analytic faces that are open in milestone 14.
+  curved faces, such as STEP, can build on the exact faces of [0017](0017-exact-faces-and-work-away-from-the-page.md), but do not exist yet.

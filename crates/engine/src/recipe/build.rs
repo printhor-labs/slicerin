@@ -7,19 +7,20 @@ use std::sync::Arc;
 
 use slicerin_cam::monitor::Monitor;
 use slicerin_kernel::{
-    Affine3, Arc2, Bezier, Bounds3, Curve2, Deformation, EdgeKind, FillRule, Finish, Lattice,
+    Affine3, Arc2, Bezier, Bounds3, Curve2, Deformation, EdgeKind, FillRule, Finish, Join, Lattice,
     LatticeKind, Line, Path2, Plane, Point2, Point3, Region2, Rotation3, SharpLine, Solid,
-    SolidError, Sweep, Thread, Tolerance, Vec2, Vec3,
+    SolidError, SolidFace, Sweep, Thread, Tolerance, Vec2, Vec3,
 };
 
 use super::expression::{Values, is_name};
 use super::path::curves;
-use super::scan::{Cloud, PlacedFile, ReadyScan, ScanRequest, Scanned};
+use super::scan::{Cloud, PlacedFile, ReadyScan, ScanRequest, Scanned, calculate};
+use super::smooth::{SmoothKey, SmoothRequest, Smoothed};
 use super::texture::{Side, Texture};
 use super::{
-    Action, Body, Dimension, DimensionError, EdgeName, Edges, FileReference, LatticeName, Outline,
-    Photos, Piece, Range, Recipe, Repeat, SHARP, Scan, ScanFile, ScanJob, ScanScale, Shape,
-    TextureSide,
+    Action, Body, Dimension, DimensionError, EdgeName, Edges, Face, FileReference, LatticeName,
+    Outline, Photos, Piece, Range, Recipe, Repeat, SHARP, Scan, ScanFile, ScanJob, ScanScale,
+    Shape, TextureSide,
 };
 use crate::document::Object;
 use crate::error::{OperationError, RecipeError};
@@ -47,6 +48,8 @@ pub(crate) struct Materials {
     pub clouds: Vec<Arc<Cloud>>,
     /// The surfaces of scans that were already calculated.
     pub scans: Vec<Arc<Scanned>>,
+    /// The smooth surfaces that were already calculated.
+    pub smoothed: Vec<Arc<Smoothed>>,
 }
 
 impl Materials {
@@ -62,6 +65,7 @@ impl Materials {
         add(&mut self.models, &others.models);
         add(&mut self.clouds, &others.clouds);
         add(&mut self.scans, &others.scans);
+        add(&mut self.smoothed, &others.smoothed);
     }
 }
 
@@ -70,10 +74,14 @@ pub(crate) struct Workshop<'a> {
     pub materials: &'a Materials,
     /// Surfaces of scans that something else has calculated.
     pub ready: &'a [Arc<ReadyScan>],
+    /// The same for smooth surfaces.
+    pub ready_smooth: &'a [Arc<Smoothed>],
     /// Whether an error asks for a surface that is missing, instead of calculating it here.
     pub is_deferring: bool,
     /// The surfaces that the part uses.
     pub used: RefCell<Vec<Arc<Scanned>>>,
+    /// The smooth surfaces that the part uses.
+    pub used_smooth: RefCell<Vec<Arc<Smoothed>>>,
     pub tolerance: &'a Tolerance,
     pub monitor: &'a dyn Monitor,
 }
@@ -190,6 +198,52 @@ impl Numbers {
     }
 }
 
+impl Recipe {
+    /// Whether making it is a matter of milliseconds, so that a user interface can wait: a few
+    /// booleans of simple shapes.
+    pub(crate) fn is_quick(&self) -> bool {
+        /// The effort of about 20 ms in a browser. A box is 1.
+        const MOST: f64 = 120.0;
+        let Ok(values) = Values::new(&self.parameters) else {
+            return true; // It fails at once.
+        };
+        let number = |value: &Dimension| values.get(value).unwrap_or(0.0);
+        let effort = |body: &Body| {
+            let shape = match &body.shape {
+                Shape::Box { .. } => 1.0,
+                Shape::Cylinder { .. } | Shape::Cone { .. } => 8.0,
+                Shape::Extrusion { outline, .. } => match outline {
+                    Outline::Rectangle { .. } | Outline::Circle { .. } => 8.0,
+                    Outline::RegularPolygon { sides, .. } => number(sides),
+                    Outline::Polygon { points_mm } => points_mm.len() as f64,
+                    Outline::Path { pieces, .. } => 8.0 * pieces.len() as f64,
+                    Outline::Text { .. } => return f64::INFINITY,
+                },
+                _ => return f64::INFINITY,
+            };
+            let copies = body.repeat.iter().map(|repeat| match repeat {
+                Repeat::Line { count, .. } | Repeat::Circle { count, .. } => number(count),
+                Repeat::Mirror { .. } => 2.0,
+            });
+            shape * copies.product::<f64>() * body.on.len().max(1) as f64
+        };
+        let steps = self.steps.iter().map(|step| match &step.action {
+            Action::Add(body) | Action::Remove(body) | Action::Intersect(body) => effort(body),
+            Action::Cut { .. } => 4.0,
+            _ => f64::INFINITY,
+        });
+        // Each step works on what the earlier ones made.
+        let mut sum = 0.0;
+        let total: f64 = steps
+            .map(|effort| {
+                sum += effort;
+                0.25 * sum + effort
+            })
+            .sum();
+        total <= MOST
+    }
+}
+
 impl Workshop<'_> {
     /// Makes the part and tells what each step did.
     pub fn make(&self, recipe: &Recipe) -> Result<(Solid, Vec<Effect>), OperationError> {
@@ -261,6 +315,9 @@ impl Workshop<'_> {
             let Action::Add(body) = action else {
                 return Err(RecipeError::NothingYet.into());
             };
+            if !body.on.is_empty() {
+                return Err(RecipeError::NothingYet.into());
+            }
             let mut copies = self.copies(body, numbers, depth)?;
             // A model alone stays as it is in its file, even with defects.
             return if copies.len() == 1 {
@@ -271,7 +328,25 @@ impl Workshop<'_> {
         };
         // The copies may touch each other, which the arrangement resolves.
         let joined = |body: &Body| -> Result<Solid, Failure> {
-            let mut copies = self.copies(body, numbers, depth)?;
+            let mut copies = match body.shape {
+                Shape::FaceOutline { .. } if !body.on.is_empty() => Vec::new(),
+                _ => self.copies(body, numbers, depth)?,
+            };
+            if let Shape::FaceOutline {
+                margin_mm,
+                height_mm,
+            } = &body.shape
+            {
+                for face in &body.on {
+                    let outline = self.outline(face, &part, margin_mm, height_mm, numbers)?;
+                    let placed = self.placed(body, &outline, numbers)?;
+                    let face = std::slice::from_ref(face);
+                    copies.extend(self.on_faces(&placed, face, &part, false, numbers)?);
+                }
+            } else if !body.on.is_empty() {
+                let is_added = matches!(action, Action::Add(_));
+                copies = self.on_faces(&copies, &body.on, &part, is_added, numbers)?;
+            }
             if copies.len() == 1 {
                 return Ok(copies.remove(0));
             }
@@ -343,6 +418,18 @@ impl Workshop<'_> {
                 let within = numbers.optional_range(within.as_ref())?;
                 part.flattened(plane, reach, within, tolerance)?
             }
+            Action::MoveFace {
+                towards,
+                outermost,
+                within,
+                distance_mm,
+            } => {
+                let distance = numbers.number("distance_mm", distance_mm, -FAR, FAR)?;
+                let towards = towards.as_ref().map(|it| numbers.vector("towards", it));
+                let within = numbers.optional_range(within.as_ref())?;
+                let face = chosen_face(&part, towards.transpose()?, *outermost, within, tolerance)?;
+                part.with_moved_face(&face, distance, tolerance)?
+            }
             Action::Erase { within } => part.without_details(numbers.range(within)?, tolerance)?,
             Action::Refine {
                 accuracy_mm,
@@ -351,6 +438,16 @@ impl Workshop<'_> {
                 let accuracy = numbers.number("accuracy_mm", accuracy_mm, 1e-3, 10.0)?;
                 let sharp = numbers.number("sharp_rad", sharp_rad, 0.0, PI)?;
                 part.refined(accuracy, sharp, tolerance)?
+            }
+            Action::Smooth {
+                size_mm,
+                sharp_rad,
+                within,
+            } => {
+                let size = numbers.number("size_mm", size_mm, 0.1, 100.0)?;
+                let sharp = numbers.number("sharp_rad", sharp_rad, 0.0, PI)?;
+                let within = numbers.optional_range(within.as_ref())?;
+                self.smooth(SmoothRequest::new(&part, size, sharp, within))?
             }
             Action::Simplify { error_mm } => {
                 part.simplified(numbers.length("error_mm", error_mm)?, tolerance)?
@@ -414,6 +511,11 @@ impl Workshop<'_> {
 
     /// A shape in all its places.
     fn copies(&self, body: &Body, numbers: &Numbers, depth: usize) -> Result<Vec<Solid>, Failure> {
+        self.placed(body, &self.shape(&body.shape, numbers, depth)?, numbers)
+    }
+
+    /// The copies of a shape in the places of a body.
+    fn placed(&self, body: &Body, shape: &Solid, numbers: &Numbers) -> Result<Vec<Solid>, Failure> {
         let mut place = Affine3::IDENTITY;
         for turn in &body.turn {
             let angle = numbers.number("angle_rad", &turn.angle_rad, -100.0, 100.0)?;
@@ -431,7 +533,6 @@ impl Workshop<'_> {
                 .flat_map(|step| places.iter().map(|place| *step * *place));
             places = all.collect();
         }
-        let shape = self.shape(&body.shape, numbers, depth)?;
         if shape.mesh().triangles().len() * places.len() > MOST_TRIANGLES {
             return Err(RecipeError::TooLarge.into());
         }
@@ -445,9 +546,78 @@ impl Workshop<'_> {
         placed.collect()
     }
 
+    /// Copies of shapes on each of some faces.
+    fn on_faces(
+        &self,
+        shapes: &[Solid],
+        faces: &[Face],
+        part: &Solid,
+        is_added: bool,
+        numbers: &Numbers,
+    ) -> Result<Vec<Solid>, Failure> {
+        if shapes.len() * faces.len() > MOST_COPIES {
+            return Err(RecipeError::TooLarge.into());
+        }
+        let mut result = Vec::new();
+        for Face { towards, within } in faces {
+            let direction = numbers.vector("towards", towards)?;
+            if direction.normalized().is_none() {
+                return Err(RecipeError::NoDirection("towards").into());
+            }
+            let within = numbers.optional_range(within.as_ref())?;
+            let face = part.face_towards(direction, within, self.tolerance);
+            let face = face.ok_or(RecipeError::NoFace)?;
+            for shape in shapes {
+                result.push(shape.transformed(face.placement(), self.tolerance)?);
+                // Where the face is rough or round, the shape has to reach down to it.
+                let bounds = shape.bounds();
+                let reach = face.depth.min(0.9 * bounds.size().z);
+                if is_added && reach > self.tolerance.fit && bounds.min().z.abs() < NEAR {
+                    let deeper = face.placement() * Affine3::translation(Vec3::Z * -reach);
+                    result.push(shape.transformed(deeper, self.tolerance)?);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// A body with the outline of a face, with its foot on the XY plane of the face.
+    fn outline(
+        &self,
+        Face { towards, within }: &Face,
+        part: &Solid,
+        margin_mm: &Dimension,
+        height_mm: &Dimension,
+        numbers: &Numbers,
+    ) -> Result<Solid, Failure> {
+        let tolerance = self.tolerance;
+        let direction = numbers.vector("towards", towards)?;
+        let range = numbers.optional_range(within.as_ref())?;
+        let margin = numbers.number("margin_mm", margin_mm, -FAR, FAR)?;
+        let height = numbers.number("height_mm", height_mm, -FAR, FAR)?;
+        let face = chosen_face(part, Some(direction), false, range, tolerance)?;
+        let spot = part.face_towards(direction, range, tolerance);
+        let spot = spot.ok_or(RecipeError::NoFace)?;
+        let mut outline = part.face_outline(&face, spot.placement(), tolerance)?;
+        if margin != 0.0 {
+            let join = Join::Miter { limit: 4.0 };
+            let wider = outline.offset(margin, join, tolerance);
+            outline = wider.map_err(RecipeError::Margin)?.region;
+        }
+        if outline.is_empty() {
+            return Err(RecipeError::NoArea.into());
+        }
+        let body = Solid::extrusion(&outline, height.abs(), tolerance)?;
+        // Exactly on the face, also if the middle of the spot is a little below it.
+        let plane = face.plane().ok_or(RecipeError::NoFace)?;
+        let shift = height.min(0.0) - plane.signed_distance(spot.center);
+        Ok(body.transformed(Affine3::translation(Vec3::Z * shift), tolerance)?)
+    }
+
     fn shape(&self, shape: &Shape, numbers: &Numbers, depth: usize) -> Result<Solid, Failure> {
         let tolerance = self.tolerance;
         let solid = match shape {
+            Shape::FaceOutline { .. } => return Err(RecipeError::NotOnFace.into()),
             Shape::Box { size_mm: [x, y, z] } => {
                 let side = |value| numbers.length("size_mm", value);
                 Solid::cuboid([side(x)?, side(y)?, side(z)?], tolerance)?
@@ -650,6 +820,53 @@ impl Workshop<'_> {
         })
     }
 
+    /// Notes that these surfaces are used. Returns `false` if one of them is not known.
+    pub(super) fn use_scans(&self, requests: &[ScanRequest]) -> bool {
+        requests.iter().all(|request| {
+            let clouds = request.files.iter().map(|placed| self.cloud(&placed.file));
+            let clouds: Result<Vec<_>, _> = clouds.collect();
+            clouds.is_ok_and(|clouds| self.surface(request.clone(), clouds).is_ok())
+        })
+    }
+
+    /// The same for smooth surfaces.
+    pub(super) fn use_smooth(&self, keys: &[SmoothKey]) -> bool {
+        keys.iter().all(|key| {
+            let mut known = self.materials.smoothed.iter().chain(self.ready_smooth);
+            let found = known.find(|smoothed| smoothed.key == *key).cloned();
+            let is_known = found.is_some();
+            self.used_smooth.borrow_mut().extend(found);
+            is_known
+        })
+    }
+
+    /// A smooth surface, which is only calculated if nobody has done it before.
+    fn smooth(&self, request: SmoothRequest) -> Result<Solid, Failure> {
+        let key = request.key();
+        let mut used = self.used_smooth.borrow_mut();
+        let known = used.iter().chain(&self.materials.smoothed);
+        let mut known = known.chain(self.ready_smooth);
+        let smoothed = match known.find(|smoothed| smoothed.key == key) {
+            Some(known) => Arc::clone(known),
+            None if self.is_deferring => {
+                let job = Box::new(ScanJob::smooth(request));
+                return Err(Failure::Inner(OperationError::NeedsScan(job)));
+            }
+            None => {
+                let made = request.run(self.tolerance);
+                Arc::new(made.map_err(|error| match error {
+                    OperationError::Recipe { error, .. } => Failure::Here(error),
+                    error => Failure::Inner(error),
+                })?)
+            }
+        };
+        let solid = smoothed.solid.clone();
+        if !used.iter().any(|other| Arc::ptr_eq(other, &smoothed)) {
+            used.push(smoothed);
+        }
+        Ok(solid)
+    }
+
     /// The surface that a request describes, from what is known or calculated now.
     fn surface(&self, request: ScanRequest, clouds: Vec<Arc<Cloud>>) -> Result<Solid, Failure> {
         let known = |scanned: &&Arc<Scanned>| scanned.request == request;
@@ -663,11 +880,12 @@ impl Workshop<'_> {
             let ready = if let Some(ready) = ready {
                 (**ready).clone()
             } else {
-                let job = ScanJob::new(request, clouds.clone());
                 if self.is_deferring {
-                    return Err(Failure::Inner(OperationError::NeedsScan(Box::new(job))));
+                    let job = Box::new(ScanJob::new(request, clouds));
+                    return Err(Failure::Inner(OperationError::NeedsScan(job)));
                 }
-                let made = job.run(self.tolerance, self.monitor);
+                let files: Vec<_> = clouds.iter().map(|c| Arc::clone(&c.content)).collect();
+                let made = calculate(request, &files, self.tolerance, self.monitor);
                 made.map_err(|error| match error {
                     OperationError::Recipe { error, .. } => Failure::Here(error),
                     error => Failure::Inner(error),
@@ -687,6 +905,65 @@ impl Workshop<'_> {
         }
         Ok(solid)
     }
+}
+
+/// The largest or outermost face that looks in a direction, or the largest round one, entirely in a
+/// box.
+fn chosen_face(
+    part: &Solid,
+    towards: Option<Vec3>,
+    is_outermost: bool,
+    within: Option<Bounds3>,
+    tolerance: &Tolerance,
+) -> Result<SolidFace, RecipeError> {
+    /// How far a face may turn away from the direction, as a cosine: about 25°.
+    const NEARLY: f64 = 0.9;
+    /// The smallest outermost face, compared with the largest one.
+    const SMALLEST: f64 = 0.02;
+    /// How far something may rise above the outermost face, in mm.
+    const BELOW: f64 = 0.1;
+    let direction = match towards.map(|towards| towards.normalized()) {
+        Some(None) => return Err(RecipeError::NoDirection("towards")),
+        Some(direction) => direction,
+        None if within.is_none() => return Err(RecipeError::WhichFace),
+        None => None,
+    };
+    let is_inside = |face: &SolidFace| {
+        within.is_none_or(|within| {
+            let room = Vec3::new(1.0, 1.0, 1.0) * NEAR;
+            let within = Bounds3::from_points([within.min() - room, within.max() + room]);
+            within.is_some_and(|within| {
+                within.contains(face.bounds.min()) && within.contains(face.bounds.max())
+            })
+        })
+    };
+    let is_chosen = |face: &SolidFace| match direction {
+        Some(direction) => {
+            let plane = face.plane();
+            plane.is_some_and(|plane| plane.normal().dot(direction) > NEARLY)
+        }
+        None => face.surface.is_some() && face.plane().is_none(),
+    };
+    // The largest one comes first.
+    let faces = part.faces(tolerance).into_iter();
+    let mut faces = faces.filter(|face| is_inside(face) && is_chosen(face));
+    let mut chosen = faces.next().ok_or(RecipeError::NoExactFace)?;
+    if let Some(direction) = direction.filter(|_| is_outermost) {
+        let height = |face: &SolidFace| (face.bounds.center() - Point3::ORIGIN).dot(direction);
+        let smallest = SMALLEST * chosen.area;
+        for face in faces.take_while(|face| face.area >= smallest) {
+            if height(&face) > height(&chosen) + NEAR {
+                chosen = face;
+            }
+        }
+        // Moving a face below the top of a ball would not make the part higher.
+        let vertices = part.mesh().vertices().iter();
+        let heights = vertices.map(|vertex| (*vertex - Point3::ORIGIN).dot(direction));
+        if heights.fold(f64::NEG_INFINITY, f64::max) > height(&chosen) + BELOW {
+            return Err(RecipeError::NotOutermost);
+        }
+    }
+    Ok(chosen)
 }
 
 /// Why a step does not work: here, or in a part that it uses.

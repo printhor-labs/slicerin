@@ -7,7 +7,7 @@
 //!
 //! # References
 //!
-//! - [WCAG 2.2: conforming alternate version](https://www.w3.org/TR/WCAG22/#dfn-conforming-alternate-version)
+//! - [WCAG 2.2: conforming alternate version](https://www.w3.org/TR/WCAG22/#dfn-conforming-alternate-versions)
 
 use std::collections::{HashMap, HashSet};
 

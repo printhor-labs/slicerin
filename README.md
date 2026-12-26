@@ -280,6 +280,16 @@ a plan of claude.ai is separate. In the native window, `ANTHROPIC_API_KEY` or th
 What you write and what Claude looks at is sent to Anthropic. The key is forgotten when you close the app, unless you choose to keep it.
 You can stop Claude and undo each change, and only you save files.
 
+A server of your own can take the place of Claude, if it has the Messages API of Anthropic: write its address and its key under
+"Your own server". Then nothing is sent to Anthropic. It gets [fewer tools](docs/decisions/0016-own-ai-server.md), so that a small model
+can make simple parts, change them and slice them. In a browser, the server has to allow requests from the page (CORS). If it does
+not, let `trunk serve` pass them on, and write the address of the page, such as `http://127.0.0.1:8080`, as that of the server:
+
+```sh
+trunk serve --proxy-backend http://my-server:1111/v1/ --proxy-rewrite /v1/
+AI_SERVER=http://my-server:1111 AI_KEY=… cargo test -p slicerin-app --test ui real_server -- --ignored --nocapture    # tries it
+```
+
 In a browser with [WebMCP](https://webmachinelearning.github.io/webmcp/), tick "Assistant" at the top of the page to let the assistant
 of the browser use the open document. It is off in every visit.
 

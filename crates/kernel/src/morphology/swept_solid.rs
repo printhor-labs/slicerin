@@ -1,8 +1,15 @@
 //! Solids that an area leaves behind when it moves, and the basic shapes.
 
 use crate::boolean::{Side, triangulate};
-use crate::geometry::{Arc2, Curve, Curve2, Line, Path2, Region2, Solid, SolidError};
-use crate::primitives::{ExactPoint2, Frame, Plane, Point2, Point3, Rotation2, Tolerance, Vec2};
+use crate::geometry::NO_SURFACE;
+use std::collections::HashMap;
+
+use crate::geometry::{
+    Arc2, Curve, Curve2, Line, Path2, Region2, Solid, SolidError, Surface, Surfaces,
+};
+use crate::primitives::{
+    ExactPoint2, Frame, Plane, Point2, Point3, Rotation2, Tolerance, Vec2, Vec3,
+};
 use crate::topology::FillRule;
 
 /// An area divided into triangles, and the segments around it with the material on their left.
@@ -10,13 +17,30 @@ pub(super) struct Profile {
     pub points: Vec<Point2>,
     pub triangles: Vec<[u32; 3]>,
     pub border: Vec<[u32; 2]>,
+    /// The curves around it.
+    curves: Vec<Curve2>,
+    /// The curve of each segment of the border.
+    sources: Vec<Option<usize>>,
 }
 
 impl Profile {
     /// Curves become segments at most `error` mm away.
     pub fn new(region: &Region2, error: f64) -> Self {
         let (mut points, mut sides) = (Vec::new(), Vec::new());
+        let mut curves: Vec<Curve2> = Vec::new();
+        let mut known = HashMap::new();
+        let key = |point: Point2| [point.x + 0.0, point.y + 0.0].map(f64::to_bits);
         for path in region.loops() {
+            // The same points as in the whole path, whose last one is the first again.
+            let mut last = path.start();
+            for curve in path.curves() {
+                for sample in &curve.flatten(error)[1..] {
+                    known.insert([key(last), key(sample.point)], curves.len());
+                    known.insert([key(last), key(path.start())], curves.len());
+                    last = sample.point;
+                }
+                curves.push(curve.clone());
+            }
             let mut corners = path.flatten(error);
             corners.pop(); // The start again.
             let (first, count) = (points.len() as u32, corners.len() as u32);
@@ -35,11 +59,27 @@ impl Profile {
         let mut edges: Vec<[u32; 2]> = all.collect();
         edges.sort_unstable();
         let is_border = |&&[start, end]: &&[u32; 2]| edges.binary_search(&[end, start]).is_err();
+        let points: Vec<Point2> = result.points.iter().map(ExactPoint2::to_point).collect();
+        let border: Vec<[u32; 2]> = edges.iter().filter(is_border).copied().collect();
+        let source = |ends: &[u32; 2]| {
+            let ends = ends.map(|end| key(points[end as usize]));
+            known.get(&ends).copied()
+        };
         Self {
-            points: result.points.iter().map(ExactPoint2::to_point).collect(),
-            border: edges.iter().filter(is_border).copied().collect(),
+            sources: border.iter().map(source).collect(),
+            points,
+            border,
             triangles: result.triangles,
+            curves,
         }
+    }
+
+    /// The numbers of the surfaces that the curves make, for each segment of the border.
+    fn surfaces(&self, all: &mut Surfaces, make: impl Fn(&Curve2) -> Option<Surface>) -> Vec<u32> {
+        let made = self.curves.iter().map(|curve| all.add(make(curve)));
+        let made: Vec<u32> = made.collect();
+        let number = |source: &Option<usize>| source.map_or(NO_SURFACE, |source| made[source]);
+        self.sources.iter().map(number).collect()
     }
 
     /// The triangles after placing their corners in space.
@@ -99,12 +139,20 @@ impl Solid {
         let at = |z: f64| move |point: Point2| Point3::new(point.x, point.y, z);
         let mut surface: Vec<[Point3; 3]> = profile.placed(at(low)).map(turned).collect();
         surface.extend(profile.placed(at(high)));
-        for ends in &profile.border {
+        let mut surfaces = Surfaces::default();
+        for z in [low, high] {
+            let plane = Plane::from_normal(Point3::new(0.0, 0.0, z), Vec3::Z);
+            let number = surfaces.add(plane.map(Surface::Plane));
+            surfaces.push(number, profile.triangles.len());
+        }
+        let walls = profile.surfaces(&mut surfaces, |curve| Surface::extruded(curve, [low, high]));
+        for (ends, wall) in profile.border.iter().zip(walls) {
+            surfaces.push(wall, 2);
             let [start, end] = ends.map(|end| profile.points[end as usize]);
             let (bottom, top) = (at(low), at(high));
             surface.extend(halves([bottom(start), bottom(end), top(end), top(start)]));
         }
-        Ok(Self::from_triangles(&surface, tolerance)?.solid)
+        Ok(Self::from_faces(&surface, &surfaces, tolerance)?.solid)
     }
 
     /// The solid that an area covers when it turns about the Z axis, counter-clockwise seen
@@ -167,24 +215,35 @@ impl Solid {
             }
         };
         let mut surface = Vec::new();
+        let mut surfaces = Surfaces::default();
+        let walls = profile.surfaces(&mut surfaces, Surface::revolved);
         for pair in turns.windows(2) {
             let (before, after) = (at(pair[0]), at(pair[1]));
-            for ends in &profile.border {
+            for (ends, &wall) in profile.border.iter().zip(&walls) {
                 let [start, end] = ends.map(|end| profile.points[end as usize]);
                 // At the axis one of the triangles has no area.
                 let sides = halves([before(start), after(start), after(end), before(end)]);
+                let before = surface.len();
                 surface.extend(
                     sides
                         .into_iter()
                         .filter(|[a, b, c]| a != b && b != c && c != a),
                 );
+                surfaces.push(wall, surface.len() - before);
             }
         }
         if !is_full {
             surface.extend(profile.placed(at(turns[0])));
             surface.extend(profile.placed(at(turns[steps])).map(turned));
+            for turn in [turns[0], turns[steps]] {
+                let along = turn.direction();
+                let normal = Vec3::new(along.y, -along.x, 0.0);
+                let plane = Plane::from_normal(Point3::ORIGIN, normal).map(Surface::Plane);
+                let number = surfaces.add(plane);
+                surfaces.push(number, profile.triangles.len());
+            }
         }
-        Ok(Self::from_triangles(&surface, tolerance)?.solid)
+        Ok(Self::from_faces(&surface, &surfaces, tolerance)?.solid)
     }
 
     /// A box on the XY plane, with its middle on the Z axis.

@@ -14,14 +14,14 @@ Almost every useful part needs round edges, threads or letters, and existing mod
 3. **Threads have the ISO basic profile**, as a helicoid. The clearance moves the whole surface outwards or inwards.
 4. **Letters are outlines** from the two fonts that the app already contains, so that a job gives the same part everywhere.
    A font from the system would differ between computers and is not available in the browser.
-5. **An outline along a path** keeps its direction with frames of minimal rotation (Wang et al. 2008), and has mitred corners.
-6. **Refinement moves new points to the estimated round surface** (after Vlachos et al. 2001) and keeps edges that are sharper
+5. **An outline along a path** keeps its direction with frames of minimal rotation ([Wang et al. 2008](https://doi.org/10.1145/1330511.1330513)), and has mitred corners.
+6. **Refinement moves new points to the estimated round surface** (after [Vlachos et al. 2001](https://doi.org/10.1145/364338.364387)) and keeps edges that are sharper
    than an angle. It is an estimate: the true form of a coarse model is not known.
-7. **Simplification contracts sides** in the order of quadric errors (Garland and Heckbert 1997), but its limit is the distance to
+7. **Simplification contracts sides** in the order of quadric errors ([Garland and Heckbert 1997](https://doi.org/10.1145/258734.258849)), but its limit is the distance to
    each original plane, in mm, because a user can understand that.
 8. **Flattening moves points into the plane** and closes the area with one face. Cutting and filling with booleans was tried first:
    the walls of holes were then almost, but not exactly, in the same place twice, which was slow and left defects.
-9. **Bending, twisting and tapering** follow Barr (1984), on triangles that are divided until they are close enough.
+9. **Bending, twisting and tapering** follow [Barr (1984)](https://doi.org/10.1145/800031.808573), on triangles that are divided until they are close enough.
 
 ## Consequences
 

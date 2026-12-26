@@ -1,7 +1,7 @@
 //! Cubic Bézier curves.
 
 use super::algorithms::{self, ControlPolygon, Piece, Subdivide};
-use super::{Curve, PlanarCurve, Sample, VectorOf};
+use super::{Curve, Nurbs, PlanarCurve, Sample, VectorOf};
 use crate::primitives::{Bounds2, Point, Point2, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +47,16 @@ impl<P: Point> Bezier<P> {
     /// that is the image of the curve.
     pub(super) fn map_points<Q: Point>(&self, map: impl Fn(P) -> Q) -> Bezier<Q> {
         Bezier::new(self.points.map(map))
+    }
+
+    /// The same curve as a NURBS with one piece.
+    ///
+    /// # References
+    ///
+    /// - [Non-uniform rational B-spline](https://en.wikipedia.org/wiki/Non-uniform_rational_B-spline)
+    pub fn to_nurbs(&self) -> Nurbs<P> {
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        Nurbs::unchecked(3, knots, self.points.to_vec(), vec![1.0; 4])
     }
 
     /// The curves before and after `t`, which are found while evaluating the point

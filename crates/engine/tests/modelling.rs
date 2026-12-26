@@ -595,6 +595,7 @@ fn surfaces_are_reshaped() {
         json!({ "twist": { "angle_rad": "pi / 2" } }),
         json!({ "bend": { "axis": [1, 0, 0], "at_mm": [-20, 0, 5], "towards": top, "angle_rad": "pi / 2" } }),
         json!({ "simplify": { "error_mm": 0.05 } }),
+        json!({ "smooth": {} }),
         json!({ "flatten": { "at_mm": [0, 0, 10], "normal": top, "reach_mm": 1, "within": wide } }),
     ] {
         let found = changes(&mut session, json!([block(), step(change.clone())]));
@@ -605,6 +606,162 @@ fn surfaces_are_reshaped() {
         json!([block(), step(json!({ "taper": { "end_scale": 0.5 } }))]),
     );
     near(found[0] + found[1], 12000.0 * 1.75 / 3.0);
+}
+
+#[test]
+fn an_object_is_cut_into_pieces() {
+    let mut session = Session::default();
+    let block = json!({ "name": "block", "do": { "add": {
+        "shape": { "box": { "size_mm": [40, 30, 20] } }, "at_mm": [100, 0, 0] } } });
+    changes(&mut session, json!([block]));
+    let split = |session: &mut Session, request: Value| {
+        let made = call(session, "split_object", request);
+        let objects = made["objects"].as_array().unwrap().iter();
+        let ids: Vec<Value> = objects.map(|object| object["object"].clone()).collect();
+        let sizes = ids.iter().map(|id| {
+            let measured = call(session, "inspect_object", json!({ "object": id }));
+            assert_eq!(measured["is_closed"], true);
+            [0, 1, 2].map(|axis| number(&measured["size_mm"][axis]).round())
+        });
+        let sizes = sizes.collect::<Vec<_>>();
+        (made, ids, sizes)
+    };
+    let (made, ids, sizes) = split(
+        &mut session,
+        json!({ "object": 1, "axis": "x", "pieces": 4 }),
+    );
+    assert_eq!(sizes, [[10.0, 30.0, 20.0]; 4]);
+    // In a row with some room between them.
+    let place = |index: usize| number(&made["objects"][index]["placement"]["offset_mm"][0]);
+    near(place(1) - place(0), 15.0);
+    assert!((place(0) + place(3)).abs() < 1e-9);
+    // A piece can be cut again, after it was turned and scaled.
+    let placement = json!({ "rotation": [1, 1, 0, 0], "scale": [2, 1, 1] });
+    call(
+        &mut session,
+        "place_object",
+        json!({ "object": ids[0], "placement": placement }),
+    );
+    let request = json!({ "object": ids[0], "axis": "z", "at_mm": [5, 12] });
+    let (_, _, sizes) = split(&mut session, request);
+    assert_eq!(
+        sizes,
+        [[20.0, 20.0, 5.0], [20.0, 20.0, 7.0], [20.0, 20.0, 18.0]]
+    );
+    // One undo brings the whole back.
+    for _ in 0..3 {
+        call(&mut session, "undo_change", json!({}));
+    }
+    call(&mut session, "inspect_object", json!({ "object": 1 }));
+    for wrong in [
+        json!({ "axis": "x", "pieces": 1 }),
+        json!({ "axis": "x", "at_mm": [40] }),
+    ] {
+        let mut request = wrong;
+        request["object"] = json!(1);
+        error(&mut session, "split_object", request);
+    }
+}
+
+#[test]
+fn shapes_stand_on_faces() {
+    let mut session = Session::default();
+    let block = json!({ "name": "block", "do": { "add": {
+        "shape": { "box": { "size_mm": [40, 30, 20] } }, "at_mm": [100, 0, 0] } } });
+    let sides = json!([{ "towards": [0, -1, 0] }, { "towards": [0, 1, 0] }, { "towards": [1, 0, 0] },
+        { "towards": [-1, 0, 0] }]);
+    let cubes = json!({ "name": "cubes", "do": { "add": {
+        "shape": { "box": { "size_mm": [10, 10, 10] } }, "on": sides } } });
+    let hole = json!({ "name": "hole", "do": { "remove": {
+        "shape": { "box": { "size_mm": [4, 2, 6] } }, "at_mm": [3, 0, -5],
+        "on": [{ "towards": [0, -1, 0], "within": { "from_mm": [0, -100, 0], "to_mm": [200, -20, 20] } }] } } });
+    let found = changes(&mut session, json!([block, cubes, hole]));
+    near(found[1], 4000.0);
+    near(found[2], -40.0);
+    let measured = call(&mut session, "inspect_object", json!({ "object": 1 }));
+    assert_eq!(measured["size_mm"], json!([60.0, 50.0, 20.0]));
+    let listed = call(&mut session, "list_faces", json!({ "object": 1 }));
+    let front = &listed["faces"][0];
+    assert_eq!(
+        (&front["side"], &front["center_mm"]),
+        (&json!("front"), &json!([100.0, -15.0, 10.0]))
+    );
+
+    // After turning it, the sides are those that the user sees.
+    call(
+        &mut session,
+        "turn_object",
+        json!({ "object": 1, "axis": [0, 0, 1], "angle_rad": std::f64::consts::FRAC_PI_2 }),
+    );
+    let turned = call(&mut session, "list_faces", json!({ "object": 1 }));
+    near(number(&turned["faces"][0]["towards"][0]), -1.0);
+
+    let nowhere = json!({ "name": "part", "recipe": { "steps": [{ "name": "peg", "do": { "add": {
+        "shape": { "box": { "size_mm": [1, 1, 1] } }, "on": [{ "towards": [0, 0, 1] }] } } }] } });
+    assert!(error(&mut session, "create_object", nowhere).contains("nothing yet"));
+}
+
+#[test]
+fn whole_faces_move_and_give_their_outline() {
+    let mut session = Session::default();
+    let plate = json!({ "name": "plate", "do": { "add": {
+        "shape": { "box": { "size_mm": [40, 30, 10] } } } } });
+    let hole = json!({ "name": "hole", "do": { "remove": {
+        "shape": { "cylinder": { "radius_mm": 4, "height_mm": 30 } }, "at_mm": [0, 0, -5] } } });
+    let higher = json!({ "name": "higher", "do": { "move_face": {
+        "towards": [0, 0, 1], "distance_mm": 5 } } });
+    let everywhere = json!({ "from_mm": [-10, -10, -10], "to_mm": [10, 10, 30] });
+    let wider = json!({ "name": "wider", "do": { "move_face": {
+        "within": everywhere, "distance_mm": -1 } } });
+    let lid = json!({ "name": "lid", "do": { "add": {
+        "shape": { "face_outline": { "margin_mm": -1, "height_mm": 2 } },
+        "on": [{ "towards": [0, 0, 1] }] } } });
+    let groove = json!({ "name": "groove", "do": { "remove": {
+        "shape": { "face_outline": { "margin_mm": -3, "height_mm": -1 } },
+        "on": [{ "towards": [0, 0, -1] }] } } });
+    let steps = json!([plate, hole, higher, wider, lid, groove]);
+    let found = changes(&mut session, steps.clone());
+    let close = |value: f64, expected: f64| {
+        assert!((value / expected - 1.0).abs() < 2e-3, "{value} {expected}");
+    };
+    close(found[2], 5.0 * (1200.0 - 16.0 * PI));
+    close(found[3], -15.0 * 9.0 * PI);
+    // A hole in the face becomes wider where the outline becomes narrower.
+    close(found[4], 2.0 * (38.0 * 28.0 - 36.0 * PI));
+    close(found[5], -(34.0 * 24.0 - 64.0 * PI));
+
+    let listed = call(&mut session, "list_faces", json!({ "object": 1 }));
+    let exact = listed["exact"].as_array().unwrap();
+    assert_eq!(listed["exact_count"], json!(exact.len()));
+    let wall = exact.iter().find(|face| face["kind"] == "cylinder");
+    let wall = wall.unwrap();
+    near(number(&wall["radius_mm"]), 5.0);
+    assert_eq!(wall["is_hollow"], json!(true));
+    near(number(&wall["axis"][2]).abs(), 1.0);
+
+    let mut wrong = |step: serde_json::Value| {
+        let mut steps = steps.as_array().unwrap()[..2].to_vec();
+        steps.push(json!({ "name": "wrong", "do": step }));
+        let request = json!({ "name": "part", "recipe": { "steps": steps } });
+        error(&mut session, "create_object", request)
+    };
+    let nothing = json!({ "move_face": { "distance_mm": 1 } });
+    assert!(wrong(nothing).contains("say which face"));
+    let nowhere = json!({ "move_face": { "towards": [1, 1, 1], "distance_mm": 1 } });
+    assert!(wrong(nowhere).contains("list_faces"));
+    let ball = json!({ "name": "ball", "do": { "add": {
+        "shape": { "sphere": { "radius_mm": 5 } }, "at_mm": [12, 0, 10] } } });
+    let request = json!({ "name": "part", "recipe": { "steps": [block(), ball,
+        { "name": "higher", "do": { "move_face": { "towards": [0, 0, 1], "outermost": true, "distance_mm": 5 } } }] } });
+    let round = error(&mut Session::default(), "create_object", request);
+    assert!(
+        round.contains("does not end there in a flat face"),
+        "{round}"
+    );
+    let closed = json!({ "move_face": { "within": everywhere, "distance_mm": 6 } });
+    assert!(wrong(closed).contains("erase"));
+    let loose = json!({ "add": { "shape": { "face_outline": { "height_mm": 2 } } } });
+    assert!(wrong(loose).contains("needs `on`"));
 }
 
 #[test]

@@ -57,6 +57,8 @@ mod solid_boolean_tests;
 #[cfg(test)]
 mod solid_creation_tests;
 #[cfg(test)]
+mod solid_face_tests;
+#[cfg(test)]
 mod solid_shaping_tests;
 #[cfg(test)]
 mod solid_tests;
@@ -67,15 +69,15 @@ pub use boolean::{HatchLine, Measured, Note, NoteKind, RegionError, Resolved};
 pub use distance::{MiddleLine, Outline, Stretch};
 pub use geometry::{
     Arc2, Arc3, Assembled, Bezier, Curve, Curve2, Curve3, Defect, FittedPath, InvalidNurbs,
-    InvalidPath, Line, Mesh, Model, Nurbs, Part, Path2, PlanarCurve, PointCloud, Region2, Repairs,
-    Sample, Solid, SolidError, path_data, to_svg,
+    InvalidPath, Line, Mesh, Model, Nurbs, NurbsSurface, PackedSolid, Part, Path2, PlanarCurve,
+    PointCloud, Region2, Repairs, Sample, Solid, SolidError, Surface, path_data, to_svg,
 };
 pub use kinematics::{
     Certificate, KinematicsError, Leg, MotionLimits, Phase, SpeedPlan, plan_speed,
 };
 pub use morphology::{
-    Approximated, CurveOffset, Deformation, EdgeKind, Finish, Join, Lattice, LatticeKind,
-    SharpLine, Sweep, Thread,
+    Approximated, CurveOffset, Deformation, EdgeKind, FaceSpot, Finish, Join, Lattice, LatticeKind,
+    SharpLine, SolidFace, Sweep, Thread,
 };
 pub use numeric::{Exact, Interval, Orientation};
 pub use primitives::{

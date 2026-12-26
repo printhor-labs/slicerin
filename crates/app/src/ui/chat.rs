@@ -8,7 +8,7 @@ use eframe::egui::{
 
 use super::card;
 use crate::chat::{Chat, Entry, ToolState};
-use crate::claude::Access;
+use crate::claude::{Access, Server};
 use crate::language::tr;
 use crate::theme;
 
@@ -44,8 +44,11 @@ pub enum ChatRequest {
 pub struct ChatPage {
     key: String,
     text: String,
-    /// Whether the key is kept for the next visit.
+    address: String,
+    server_key: String,
+    /// Whether the access is kept for the next visit.
     pub is_remembered: bool,
+    is_server_remembered: bool,
 }
 
 impl ChatPage {
@@ -60,7 +63,7 @@ impl ChatPage {
         }
         let mut request = None;
         ui.horizontal(|ui| {
-            super::heading(ui, &tr("Claude"));
+            super::heading(ui, &tr(chat.name()));
             let layout = egui::Layout::right_to_left(egui::Align::Center);
             ui.with_layout(layout, |ui| {
                 let forget = ui.button(tr("Disconnect"));
@@ -99,9 +102,10 @@ impl ChatPage {
                     show_entry(ui, entry);
                 }
                 if chat.is_busy() {
+                    let working = format!("{} is working…", chat.name());
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(tr("Claude is working…")).color(theme::MUTED));
+                        ui.label(RichText::new(tr(&working)).color(theme::MUTED));
                     });
                 } else if chat.can_retry() && ui.button(tr("Go on")).clicked() {
                     request = Some(ChatRequest::Retry);
@@ -154,6 +158,48 @@ impl ChatPage {
                  pictures, is sent to Anthropic. The key only goes there. You can undo every change.",
             ));
         });
+        access.or(self.connect_server(ui))
+    }
+
+    fn connect_server(&mut self, ui: &mut Ui) -> Option<Access> {
+        let mut access = None;
+        card(ui, "Your own server", |ui| {
+            let muted =
+                |text: &str| egui::Label::new(RichText::new(tr(text)).color(theme::MUTED)).wrap();
+            ui.add(muted(
+                "A server with a model of its own can take the place of Claude, if it has the \
+                 Messages API of Anthropic. It gets fewer tools: a small model makes simple parts.",
+            ));
+            let label = ui.label(tr("Address of the server"));
+            let field = TextEdit::singleline(&mut self.address)
+                .hint_text("http://localhost:8080")
+                .desired_width(f32::INFINITY);
+            ui.add(field).labelled_by(label.id);
+            let label = ui.label(tr("Key of the server"));
+            let field = TextEdit::singleline(&mut self.server_key)
+                .password(true)
+                .desired_width(f32::INFINITY);
+            let field = ui.add(field).labelled_by(label.id);
+            let is_entered = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+            let text = tr("Remember the server on this device");
+            let remember = ui.checkbox(&mut self.is_server_remembered, text);
+            remember.on_hover_text(tr("Keeps the key without encryption, so other people and pages that can read the data \
+                 of this app could use it. Otherwise it is forgotten when you close the app."));
+            let server = Server::new(&self.address, &self.server_key);
+            let text = tr("Connect to the server");
+            let connect = ui.add_enabled(server.is_some(), theme::primary(&text));
+            if (connect.clicked() || is_entered)
+                && let Some(server) = server
+            {
+                access = Some(Access::Server(server));
+                self.server_key.clear();
+                self.is_remembered = self.is_server_remembered;
+            }
+            ui.add(muted(
+                "What you write, and what the model looks at in the document, is sent to this \
+                 server, and nothing to Anthropic.",
+            ));
+        });
         access
     }
 
@@ -167,23 +213,24 @@ impl ChatPage {
                 thousands(usage.read_again),
                 thousands(usage.written)
             );
-            ui.label(RichText::new(tr(&text)).small().color(theme::MUTED))
-                .on_hover_text(tr(
+            let label = ui.label(RichText::new(tr(&text)).small().color(theme::MUTED));
+            if !chat.is_on_server() {
+                label.on_hover_text(tr(
                     "Your account pays for them. Those that are read again cost least.",
                 ));
+            }
         }
+        let name = tr(&format!("Message to {}", chat.name()));
         let field = TextEdit::multiline(&mut self.text)
             .id_salt("message to Claude")
-            .hint_text(tr("Message to Claude"))
+            .hint_text(name.as_str())
             .desired_rows(3)
             .desired_width(f32::INFINITY)
             // The plain key sends the message.
             .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter));
         let field = ui.add(field);
-        field.widget_info(|| {
-            let name = tr("Message to Claude");
-            egui::WidgetInfo::labeled(egui::Role::MultilineTextInput, true, name)
-        });
+        field
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::MultilineTextInput, true, &name));
         let is_sent = field.has_focus()
             && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
         if chat.is_busy() {

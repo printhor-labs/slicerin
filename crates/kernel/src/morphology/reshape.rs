@@ -25,9 +25,9 @@ pub enum Deformation {
 }
 
 /// A triangle mesh that can be divided. Neighbours always share their vertices.
-struct Pieces {
-    points: Vec<Point3>,
-    triangles: Vec<[u32; 3]>,
+pub(super) struct Pieces {
+    pub points: Vec<Point3>,
+    pub triangles: Vec<[u32; 3]>,
 }
 
 fn key(a: u32, b: u32) -> [u32; 2] {
@@ -35,7 +35,7 @@ fn key(a: u32, b: u32) -> [u32; 2] {
 }
 
 impl Pieces {
-    fn new(solid: &Solid) -> Self {
+    pub fn new(solid: &Solid) -> Self {
         Self {
             points: solid.mesh().vertices().to_vec(),
             triangles: solid.mesh().triangles().to_vec(),
@@ -105,7 +105,7 @@ impl Pieces {
     }
 
     /// Divides sides until none is longer than `longest` that comes into the box.
-    fn shorten(&mut self, longest: f64, within: Option<Bounds3>) -> Result<(), SolidError> {
+    pub fn shorten(&mut self, longest: f64, within: Option<Bounds3>) -> Result<(), SolidError> {
         loop {
             let mut middles = BTreeMap::new();
             for [a, b, c] in self.triangles.clone() {
@@ -130,7 +130,7 @@ impl Pieces {
         }
     }
 
-    fn solid(&self, tolerance: &Tolerance) -> Result<Solid, SolidError> {
+    pub fn solid(&self, tolerance: &Tolerance) -> Result<Solid, SolidError> {
         let corner = |vertex: u32| self.points[vertex as usize];
         let triangles: Vec<_> = self.triangles.iter().map(|t| t.map(corner)).collect();
         Ok(Solid::from_triangles(&triangles, tolerance)?.solid)
@@ -205,7 +205,7 @@ fn directions(solid: &Solid, sharp: f64) -> (Vec<[Vec3; 3]>, Vec<bool>) {
 }
 
 /// The half-edge after one in its triangle, which is also the corner where it ends.
-fn next(half_edge: usize) -> usize {
+pub(super) fn next(half_edge: usize) -> usize {
     half_edge - half_edge % 3 + (half_edge + 1) % 3
 }
 

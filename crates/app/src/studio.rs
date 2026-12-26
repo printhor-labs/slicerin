@@ -3,18 +3,18 @@
 //! Every change is an operation of `engine`. This module only keeps what the interface needs
 //! between two of them: the files, the values being edited, and the latest result.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use slicerin_engine::{
-    ArrangeObjects, Bytes, CallError, ChangeSettings, CreateObject, Done, EditObject, ExportModel,
-    FdmSettings, FileReference, Form, GetRecipe, ImportModel, InspectObject, InvalidSetting,
-    JobFile, LayObject, ListObjects, MachineSettings, MakePhotoSheet, Measurements, ModelFormat,
-    NamedFile, ObjectId, ObjectSummary, OpenJob, Operation, OperationError, PlaceObject, Placement,
-    Point3, Recipe, RedoChange, RemoveObject, RenameObject, SaveJob, ScanJob, Session, UndoChange,
-    Vec3, is_photo, is_scan,
+    ArrangeObjects, Bytes, CallError, ChangeSettings, CompareAlternatives, CreateObject, Done,
+    EditObject, ExportModel, FdmSettings, FileReference, Form, GetRecipe, ImportModel,
+    InspectObject, InvalidSetting, JobFile, JobKind, LayObject, ListObjects, MachineSettings,
+    MakePhotoSheet, Measurements, ModelFormat, NamedFile, ObjectId, ObjectSummary, OpenJob,
+    Operation, OperationError, PlaceObject, Placement, Point3, Recipe, RecipeResponse, RedoChange,
+    RemoveObject, RenameObject, SaveJob, ScanJob, Session, UndoChange, Vec3, is_photo, is_scan,
 };
 
 use crate::assistant::{self, Answer};
@@ -25,6 +25,8 @@ use crate::job::{Job, JobEvent, Question, RunId, Sliced, Task};
 #[derive(Debug, Default)]
 pub struct Studio {
     session: Session,
+    /// Who made each change that can be undone: an assistant or the user.
+    assisted: Vec<bool>,
     /// The files that were opened, also of objects that can come back with an undo.
     models: BTreeMap<FileReference, Arc<[u8]>>,
     /// The parts on the bed, in the order in which they came.
@@ -39,6 +41,10 @@ pub struct Studio {
     runs: RunId,
     /// A run that the studio needs by itself, to be started by the app.
     job: Option<Job>,
+    /// What the user did while something was calculated. It is done afterwards.
+    waiting: VecDeque<Action>,
+    /// The answer to one of these.
+    answer: Option<Answer>,
     /// Photos of an object that is not calculated yet.
     photos: Vec<OpenedFile>,
     result: Option<SlicedJob>,
@@ -54,6 +60,8 @@ pub struct Part {
     pub summary: ObjectSummary,
     /// Its size and defects.
     pub measurements: Measurements,
+    /// The machine for which they are.
+    machine: MachineSettings,
     /// Tells whether its surface changed.
     form: Form,
     /// Its surface, around the point on the bed below its middle.
@@ -72,11 +80,16 @@ struct Run {
     next: Option<Action>,
 }
 
-/// Something that needs the surface of a scan. It is done from the start when the surface is there.
+/// Something that needs what takes long, such as a part. It is done from the start when that is
+/// there.
 #[derive(Debug, Clone)]
 enum Action {
     Open(Vec<OpenedFile>),
     Photos,
+    Create {
+        name: String,
+        recipe: Recipe,
+    },
     Resize {
         object: ObjectId,
         name: String,
@@ -293,9 +306,7 @@ impl Studio {
     fn handle(&mut self, trouble: Trouble, next: Action) {
         match trouble {
             Trouble::Text(text) => self.complain(text),
-            Trouble::Scan(_) if self.run.is_some() => {
-                self.complain("Another calculation is running. Wait for it or cancel it first.");
-            }
+            Trouble::Scan(_) if self.is_scanning() => self.wait(next),
             Trouble::Scan(scan) => {
                 let file = JobFile {
                     version: JobFile::VERSION,
@@ -303,11 +314,52 @@ impl Studio {
                     settings: *self.settings(),
                 };
                 let task = Task::Scan(scan.request());
-                let news = "Calculating the surface of the scan…";
+                let news = match scan.kind() {
+                    JobKind::Scan => "Calculating the surface of the scan…",
+                    JobKind::Smooth => "Making the surface smooth…",
+                    JobKind::Part => "Making the part…",
+                    JobKind::File => "Reading the file…",
+                };
+                // A result that is being calculated would be that of the document before this.
                 let job = self.begin(file, scan.files(), Vec::new(), task, Some(next), news);
                 self.job = Some(job);
             }
         }
+    }
+
+    /// Does something later. While a dimension is dragged, only its latest value matters.
+    fn wait(&mut self, next: Action) {
+        if let Action::Resize { object, name, .. } = &next {
+            self.waiting.retain(|other| {
+                let same = matches!(other, Action::Resize { object: o, name: n, .. }
+                    if o == object && n == name);
+                !same
+            });
+        }
+        self.waiting.push_back(next);
+    }
+
+    /// Does what waits, until something takes long again.
+    fn go_on(&mut self) {
+        while self.run.is_none() {
+            let Some(next) = self.waiting.pop_front() else {
+                break;
+            };
+            if let Some(answer) = self.act(next) {
+                self.answer = Some(answer);
+            }
+        }
+    }
+
+    /// The answer to a tool of the assistant that had to wait for the user, once.
+    pub fn take_answer(&mut self) -> Option<Answer> {
+        self.answer.take()
+    }
+
+    /// Whether the current run is for something that the user did, and not for an assistant.
+    pub fn is_run_of_user(&self) -> bool {
+        let next = self.run.as_ref().and_then(|run| run.next.as_ref());
+        next.is_some_and(|next| !matches!(next, Action::Assist { .. }))
     }
 
     /// The run that the studio needs by itself, if there is one. The app starts it.
@@ -323,12 +375,17 @@ impl Studio {
             self.collect(photos);
         }
         let (scans, models): (Vec<_>, Vec<_>) = files.into_iter().partition(is_scan);
-        for model in models {
-            if let Err(trouble) = self.import_one(&model, &[]) {
-                return self.handle(trouble, Action::Open(vec![model]));
-            }
+        let mut models = VecDeque::from(models);
+        while let Some(model) = models.front() {
+            match self.import_one(&model.clone(), &[]) {
+                Ok(()) => models.pop_front(),
+                Err(trouble) => {
+                    // What is on the bed already is not opened again.
+                    let rest = models.into_iter().chain(scans).collect();
+                    return self.handle(trouble, Action::Open(rest));
+                }
+            };
         }
-        // Only these may have to wait, so nothing is opened twice.
         if let Some((first, others)) = scans.split_first()
             && let Err(trouble) = self.import_one(first, others)
         {
@@ -560,14 +617,17 @@ impl Studio {
     /// Puts a new part on the bed, whose dimensions can be changed.
     pub fn create(&mut self, name: &str, recipe: Recipe) {
         let name = name.to_owned();
-        let made = self.session.run(&CreateObject { name, recipe }, &());
-        match made {
+        let request = CreateObject { name, recipe };
+        match self.session.run(&request, &()) {
             Ok(made) => {
                 self.selected = Some(made.object);
                 self.changed();
                 self.say("The new part is on the bed. Change its dimensions on the left.");
             }
-            Err(error) => self.complain(error.to_string()),
+            Err(error) => {
+                let CreateObject { name, recipe } = request;
+                self.handle(error.into(), Action::Create { name, recipe });
+            }
         }
     }
 
@@ -619,7 +679,7 @@ impl Studio {
     pub fn obstacle(&self) -> Option<&'static str> {
         let mut parts = self.parts.iter();
         if self.is_scanning() {
-            Some("The surface of a scan is being calculated.")
+            Some("A part is being calculated.")
         } else if self.parts.is_empty() {
             Some("Open a model first.")
         } else if !self.problems.is_empty() {
@@ -636,6 +696,19 @@ impl Studio {
         self.run.as_ref().is_some_and(|run| run.next.is_some())
     }
 
+    /// How an object is made, if there is one with this number.
+    pub fn recipe_of(&mut self, object: u32) -> Option<RecipeResponse> {
+        let request = GetRecipe {
+            object: ObjectId(object),
+        };
+        self.session.run(&request, &()).ok()
+    }
+
+    /// Whether an assistant made the last change, so that it may take it back.
+    pub fn is_last_change_assisted(&self) -> bool {
+        self.assisted.last() == Some(&true)
+    }
+
     /// Uses a tool for the assistant. The user hears about every change, and can undo it. There is
     /// no answer yet if the surface of a scan is needed first.
     pub fn assist(&mut self, tool: &str, request: Value) -> Option<Answer> {
@@ -644,13 +717,10 @@ impl Studio {
             tool: tool.to_owned(),
             request: request.clone(),
         };
+        let (before, _) = self.session.depth();
         let answer = match self.session.call(tool, request, &()) {
             Ok(answer) => answer,
             Err(CallError::Operation(OperationError::NeedsScan(scan))) => {
-                if self.run.is_some() {
-                    let reason = "another calculation is running; try again later";
-                    return Some(Err(reason.to_owned()));
-                }
                 self.handle(Trouble::Scan(scan), next);
                 return None;
             }
@@ -658,6 +728,10 @@ impl Studio {
         };
         if !assistant::is_read_only(tool) {
             self.changed();
+            let (count, _) = self.session.depth();
+            if tool != UndoChange::NAME && count > before {
+                self.assisted[before..].fill(true);
+            }
             self.draft = *self.session.settings();
             self.problems.clear();
             let what = tool.replace('_', " ");
@@ -676,9 +750,17 @@ impl Studio {
             self.complain(error.to_string());
             return Some(Err(error.to_string()));
         }
-        match run.next? {
+        let answer = self.act(run.next?);
+        self.go_on();
+        answer
+    }
+
+    /// Does something that had to wait. Returns the answer if this was a tool of the assistant.
+    fn act(&mut self, action: Action) -> Option<Answer> {
+        match action {
             Action::Open(files) => self.open(files),
             Action::Photos => self.use_photos(),
+            Action::Create { name, recipe } => self.create(&name, recipe),
             Action::Resize {
                 object,
                 name,
@@ -702,7 +784,12 @@ impl Studio {
 
     /// Prepares a run that finds something out for the assistant.
     pub fn investigate(&mut self, question: Question) -> Option<Job> {
-        self.prepare(Task::Ask(question), "The assistant compares alternatives…")
+        let news = if question.name == CompareAlternatives::NAME {
+            "The assistant compares alternatives…"
+        } else {
+            "The assistant looks at the parts…"
+        };
+        self.prepare(Task::Ask(question), news)
     }
 
     fn prepare(&mut self, task: Task, news: &str) -> Option<Job> {
@@ -745,6 +832,7 @@ impl Studio {
     /// Forgets the run.
     pub fn cancel(&mut self) {
         self.job = None;
+        self.waiting.clear();
         if let Some(run) = self.run.take() {
             self.say(match run.next {
                 Some(_) => "The calculation was cancelled. Nothing has changed.",
@@ -766,8 +854,16 @@ impl Studio {
         match event {
             JobEvent::Progress(share) => run.progress = share,
             JobEvent::Failed(error) => {
-                self.run = None;
-                self.complain(error);
+                let next = self.run.take().and_then(|run| run.next);
+                self.complain(match &next {
+                    // Several files may have been opened at once.
+                    Some(Action::Open(files)) => match &files[..] {
+                        [file, ..] => format!("{}: {error}", file.name),
+                        [] => error,
+                    },
+                    _ => error,
+                });
+                self.go_on();
             }
             // The app gives it to `resume`.
             JobEvent::Scanned(_) => {}
@@ -823,6 +919,9 @@ impl Studio {
     }
 
     fn changed(&mut self) {
+        // What was undone is forgotten, and what is new comes from the user until something else is
+        // known.
+        self.assisted.resize(self.session.depth().0, false);
         if self.status.is_error {
             self.say("");
         }
@@ -851,6 +950,7 @@ impl Studio {
             (summary.object, placement.rotation, placement.scale)
         };
         let old = std::mem::take(&mut self.parts);
+        let machine = self.session.settings().machine;
         for summary in self.session.run(&ListObjects {}, &())?.objects {
             let object = summary.object;
             // Moving it does not change its shape.
@@ -861,8 +961,19 @@ impl Studio {
                 Some(old) => Arc::clone(&old.triangles),
                 None => Arc::new(self.session.triangles(object)?),
             };
+            // Large models are only measured again if there is a reason.
+            let is_same = |old: &&Part| {
+                old.form == form
+                    && old.machine == machine
+                    && old.summary.placement == summary.placement
+            };
+            let measurements = match old.iter().find(is_same) {
+                Some(old) => old.measurements.clone(),
+                None => self.session.run(&InspectObject { object }, &())?,
+            };
             self.parts.push(Part {
-                measurements: self.session.run(&InspectObject { object }, &())?,
+                measurements,
+                machine,
                 summary,
                 form,
                 triangles,
