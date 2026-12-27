@@ -142,6 +142,8 @@ const { port } = site.address();
 
 const profile = join(folder, "profile");
 const chrome = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
+  // Scrollbars that take room, as on a computer with a mouse.
+  "--disable-features=OverlayScrollbar",
   "--enable-unsafe-swiftshader", "--window-size=1300,900", ...(process.env.CI ? ["--no-sandbox"] : []), "about:blank"], { stdio: "ignore" });
 let isGood = false;
 try {
@@ -247,7 +249,7 @@ try {
   await visible(await open(await use("show_model")), "a part is visible");
   const [still] = [await settled(), await picture("part")];
   const { size } = await run("state()");
-  check(size.width === 720 && size.height === 480, "the page tells its size");
+  check(size.width === 720 && size.height === 480, `the page tells its size: ${size.width} x ${size.height}`);
   await drag(360, 300, 460);
   check((await settled()) !== still, "the user turns it");
   await picture("part-turned");

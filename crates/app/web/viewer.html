@@ -8,6 +8,8 @@
     <!-- Everything is in this file, because the frame of the client has no network. `extension/build.mjs` puts the
          program into the two scripts that are empty here. -->
     <style>
+      /* Until the client gives it its height, the page is higher than its frame. A scrollbar would make it narrower. */
+      html { scrollbar-width: none; }
       html, body { margin: 0; background: transparent; color: #e6ebf3; font: 15px/1.5 system-ui, sans-serif; }
       #frame { position: relative; box-sizing: border-box; height: 480px; overflow: hidden; background: #0b0f16; border-radius: 12px; }
       html[data-mode="fullscreen"] #frame { height: 100vh; border-radius: 0; }
