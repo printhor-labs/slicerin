@@ -358,5 +358,5 @@ fn first(problems: &[Problem]) -> String {
     if problems.len() > DESCRIBED {
         text.push(format!("and {} more", problems.len() - DESCRIBED));
     }
-    text.join("; ")
+    text.join("\n")
 }

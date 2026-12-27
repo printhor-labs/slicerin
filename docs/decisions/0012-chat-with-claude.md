@@ -13,8 +13,10 @@ Date: 2026-12-23.
    operations is `GUIDE` in `engine`, shared with `mcp`; each host adds how it handles files.
 3. **The conversation knows nothing about the network or the interface** (`chat.rs`). `claude.rs` is the only module that connects,
    with the official SDK, which uses `fetch` in wasm. So everything is tested with a server that is not real, on both targets.
-4. **The key stays in memory**, unless the user ticks "Remember it on this device". It is never in jobs, settings or logs, and only goes
-   to Anthropic. The page says what leaves the device before the user connects, and nothing leaves it before that.
+4. **The key is remembered on this device**, unless the user unticks "Remember it on this device" (until 2026-12-27 it was the other way
+   around; the owner did not want to write it in each visit). The same holds for the server of decision
+   [0016](0016-own-ai-server.md). Both stay known when the user goes from one to the other or disconnects; without the tick they are
+   deleted from the storage. The key is never in jobs, settings or logs, and only goes to Anthropic. The page says what leaves the device before the user connects, and nothing leaves it before that.
 5. **The user stays in control.** Each tool appears in the conversation, every change can be undone, and "Stop" ends the answer and its
    calculation. Tools that throw work away are not offered, and only the user saves files. After 60 rounds of tools, Claude stops and
    the user decides.
@@ -42,7 +44,7 @@ writes their own, and nobody else gets it.
 - The program for the browser grows from 12.6 to 16.1 MB (5.9 MB compressed), because the SDK describes the whole interface.
 - The instructions and tools are about 28,000 tokens. They are paid in full once per conversation, and then at the price of the cache.
 - An organization that does not keep data at all cannot use the chat from a browser, because the service refuses it.
-- Other pages of the same site and people with the same browser profile can read a key that is remembered.
+- Other pages of the same site and people with the same browser profile can read a key that is remembered. It is not encrypted.
 - Tools only run while the page is visible, as in decision 0009.
 - `draw_layer` plans everything again for each picture.
 - The app is tied to one company in `claude.rs` and in the types of `chat.rs`. All other parts work without it.

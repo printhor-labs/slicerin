@@ -15,7 +15,8 @@ struct Scene {
     // travels of that layer are visible in any case.
     top: vec4<u32>,
     // How much of the last piece is done, and what one unit of the screen measures at a distance
-    // of one. The third number is whether the parts are visible below the layer.
+    // of one. The third number is whether the parts are visible below the layer, and the last one
+    // what one point of the screen measures at a distance of one.
     end: vec4<f32>,
     // Where the camera is, and the height at which the parts are cut.
     eye: vec4<f32>,
@@ -46,6 +47,13 @@ fn line_fragment(in: Varying) -> @location(0) vec4<f32> {
     return in.color;
 }
 
+// Turns a vector by a quaternion, whose real part is the last number:
+// https://en.wikipedia.org/wiki/Quaternions_and_spatial_rotation
+fn turned(v: vec3<f32>, rotation: vec4<f32>) -> vec3<f32> {
+    let twice = 2.0 * cross(rotation.xyz, v);
+    return v + rotation.w * twice + cross(rotation.xyz, twice);
+}
+
 @vertex
 fn part_vertex(
     @location(0) position: vec3<f32>,
@@ -53,8 +61,10 @@ fn part_vertex(
     // The same for the whole part.
     @location(2) offset: vec3<f32>,
     @location(3) color: vec4<f32>,
+    @location(4) rotation: vec4<f32>,
 ) -> Varying {
-    return Varying(scene.projection * vec4(position + offset, 1.0), color, normal);
+    let place = turned(position, rotation) + offset;
+    return Varying(scene.projection * vec4(place, 1.0), color, turned(normal, rotation));
 }
 
 @fragment
@@ -63,7 +73,8 @@ fn lit_fragment(in: Varying) -> @location(0) vec4<f32> {
 }
 
 // The arrows of the axes are as thick on the screen from near as from far. For a point in front of
-// the camera, W is its distance.
+// the camera, W is its distance. Their names look at the camera. Those have no normal, but a longer
+// vector whose X is how much nearer they are.
 @vertex
 fn arrow_vertex(
     @location(0) at: vec3<f32>,
@@ -72,6 +83,21 @@ fn arrow_vertex(
     @location(3) color: vec4<f32>,
 ) -> Varying {
     let distance = max((scene.projection * vec4(at, 1.0)).w, 0.0);
+    if dot(normal, normal) > 2.0 {
+        // The first two rows of the matrix are the directions to the right and up.
+        let m = scene.projection;
+        let right = normalize(vec3(m[0].x, m[1].x, m[2].x));
+        let up = normalize(vec3(m[0].y, m[1].y, m[2].y));
+        let size = distance * scene.end.w;
+        let middle = at + normalize(at) * from_there.z * size;
+        let place = middle + (right * from_there.x + up * from_there.y) * size;
+        // Only the depth changes, and not the place on the screen.
+        let shown = scene.projection * vec4(place, 1.0);
+        let nearer = place + normalize(scene.eye.xyz - place) * normal.x * size;
+        let depth = scene.projection * vec4(nearer, 1.0);
+        let position = vec4(shown.xy, depth.z / depth.w * shown.w, shown.w);
+        return Varying(position, color, scene.light.xyz);
+    }
     let place = at + from_there * distance * scene.end.y;
     return Varying(scene.projection * vec4(place, 1.0), color, normal);
 }
@@ -90,11 +116,12 @@ fn cut_vertex(
     @location(1) normal: vec3<f32>,
     @location(2) offset: vec3<f32>,
     @location(3) color: vec4<f32>,
+    @location(4) rotation: vec4<f32>,
 ) -> CutVarying {
-    var place = position + offset;
+    var place = turned(position, rotation) + offset;
     // The face on the bed is a little above it, or the lines of the bed would shine through.
     place.z = max(place.z, 0.02);
-    return CutVarying(scene.projection * vec4(place, 1.0), color, normal, place);
+    return CutVarying(scene.projection * vec4(place, 1.0), color, turned(normal, rotation), place);
 }
 
 // The surface of a part without what is above the cut. Nothing closes it there, so the inside is

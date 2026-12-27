@@ -661,7 +661,7 @@ impl ResultPage {
         let name = if walk.is_playing { "Pause" } else { "Play" };
         // The same width for both names, so that the other buttons stay where they are.
         let name = tr(name);
-        let button = theme::primary(&name).min_size(egui::vec2(76.0, 30.0));
+        let button = theme::primary(&name).min_size(egui::vec2(104.0, 30.0));
         toggles |= ui.add(button).on_hover_text(tr("Space")).clicked();
         if ui
             .button(tr("Back"))

@@ -44,7 +44,7 @@ pub use thread::ThreadRunner;
 use chat::Chat;
 use saved::SavedSettings;
 use studio::{Status, Studio};
-use ui::chat::{ChatPage, ChatRequest};
+use ui::chat::{ChatPage, ChatRequest, Choice, Service};
 use ui::saved::{SavedPage, SavedRequest};
 use ui::{
     Cameras, Editor, ModelPage, ModelRequest, Page, ResultPage, Room,
@@ -73,6 +73,12 @@ const VERSION: &str = concat!("Version ", env!("CARGO_PKG_VERSION"));
 
 /// Where the key for Claude is kept, if the user wants that.
 const KEY_KEY: &str = "slicerin.claude.key";
+
+/// Where the speed of the port of the printer is kept.
+const BAUD_RATE_KEY: &str = "slicerin.printer.baud_rate";
+
+/// Where the last choice of the chat is kept: who answers, and what is remembered.
+const ACCESS_KEY: &str = "slicerin.access";
 
 /// Where the server that takes the place of Claude is kept, if the user wants that.
 const SERVER_KEY: &str = "slicerin.server";
@@ -120,14 +126,23 @@ pub struct SlicerinApp {
     /// The settings with a name, and the window for them.
     saved: SavedSettings,
     saved_page: SavedPage,
-    /// What the host has already stored of them.
-    stored: SavedSettings,
+    /// What the host has already stored.
+    stored: Stored,
     /// The language, if the user chose one.
     language: Option<Language>,
     /// Whether a newer version waits, and the user has not closed the notice.
     is_outdated: bool,
     /// Whether the host asks before the page goes, because there is work to lose.
     is_guarded: bool,
+}
+
+/// What is stored as soon as it changes, because the page may be gone a moment later.
+#[derive(Default, PartialEq)]
+struct Stored {
+    settings: Settings,
+    saved: SavedSettings,
+    choice: Choice,
+    language: Option<Language>,
 }
 
 /// Who wants to use a tool.
@@ -183,7 +198,7 @@ impl SlicerinApp {
             page_height: 0.0,
             saved: SavedSettings::default(),
             saved_page: SavedPage::default(),
-            stored: SavedSettings::default(),
+            stored: Stored::default(),
             language: None,
             is_outdated: false,
             is_guarded: false,
@@ -199,9 +214,6 @@ impl SlicerinApp {
             // Settings of another version may not fit any more.
             serde_json::from_str(&storage.get_string(SETTINGS_KEY)?).ok()
         });
-        let key = context
-            .storage
-            .and_then(|storage| storage.get_string(KEY_KEY));
         let (outbox, inbox) = Outbox::new(context.egui_ctx.clone());
         let mut app = Self::new(
             &context.egui_ctx,
@@ -213,17 +225,26 @@ impl SlicerinApp {
         let read = |key| context.storage.and_then(|storage| storage.get_string(key));
         let saved = read(SAVED_KEY).and_then(|text| serde_json::from_str(&text).ok());
         app.saved = saved.unwrap_or_default();
-        app.stored = app.saved.clone();
         if let Some(language) = read(LANGUAGE_KEY).and_then(|tag| Language::from_tag(&tag)) {
             app.choose_language(language);
         }
-        if let Some(key) = key.filter(|key| !key.is_empty()) {
-            app.chat.connect(Access::Key(key));
-            app.chat_page.is_remembered = true;
+        if let Some(rate) = read(BAUD_RATE_KEY).and_then(|text| text.parse().ok()) {
+            app.result_page.printer.use_baud_rate(rate);
         }
-        if let Some(server) = read(SERVER_KEY).and_then(|text| serde_json::from_str(&text).ok()) {
-            app.chat.connect(Access::Server(server));
-            app.chat_page.is_remembered = true;
+        let key = read(KEY_KEY).filter(|key| !key.is_empty());
+        let server = read(SERVER_KEY).and_then(|text| serde_json::from_str(&text).ok());
+        let choice = read(ACCESS_KEY).and_then(|text| serde_json::from_str(&text).ok());
+        // Earlier versions only kept the access that was in use.
+        let choice = choice.unwrap_or_else(|| Choice {
+            service: match (&server, &key) {
+                (Some(_), _) => Some(Service::Server),
+                (None, Some(_)) => Some(Service::Claude),
+                (None, None) => None,
+            },
+            ..Choice::default()
+        });
+        if let Some(access) = app.chat_page.recall(choice, key, server) {
+            app.chat.connect(access);
         }
         app
     }
@@ -722,10 +743,7 @@ impl SlicerinApp {
                 }
                 match request {
                     ChatRequest::Clear => self.chat.clear(),
-                    ChatRequest::Disconnect => {
-                        self.chat.disconnect();
-                        self.chat_page.is_remembered = false;
-                    }
+                    ChatRequest::Disconnect => self.chat.disconnect(),
                     _ => {}
                 }
             }
@@ -988,7 +1006,16 @@ impl SlicerinApp {
         } else {
             tr(text)
         };
-        ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+        let label = egui::Label::new(RichText::new(&text).color(color)).wrap();
+        // To look it up or to ask someone about it.
+        ui.add(label.selectable(true));
+        if *is_error {
+            let copy = ui.button(tr("Copy"));
+            let help = tr("Copies the message, to paste it somewhere else");
+            if copy.on_hover_text(help).clicked() {
+                ui.ctx().copy_text(text);
+            }
+        }
         if room != Room::Wide {
             return; // The menu has the rest.
         }
@@ -1111,6 +1138,7 @@ impl SlicerinApp {
             Some(Focus::Everything) => self.view.fit(&self.studio),
             None => {}
         }
+        self.view.has_rings = self.page == Page::Model;
         let (response, pointed) = self.view.show(ui, &mut self.studio, layers);
         if let Some((place, sliced)) = pointed.zip(sliced.as_ref()) {
             if response.clicked() {
@@ -1160,11 +1188,18 @@ impl SlicerinApp {
 impl eframe::App for SlicerinApp {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.show(ui);
-        // Settings that the user has just saved do not wait for the next time.
-        if self.stored != self.saved
-            && let Some(storage) = frame.storage_mut()
-        {
-            self.stored = self.saved.clone();
+        let choice = self.chat_page.choice(self.chat.access());
+        let is_new = self.stored.settings != *self.studio.settings()
+            || self.stored.saved != self.saved
+            || self.stored.choice != choice
+            || self.stored.language != self.language;
+        if is_new && let Some(storage) = frame.storage_mut() {
+            self.stored = Stored {
+                settings: *self.studio.settings(),
+                saved: self.saved.clone(),
+                choice,
+                language: self.language,
+            };
             eframe::App::save(self, storage);
             storage.flush();
         }
@@ -1181,17 +1216,16 @@ impl eframe::App for SlicerinApp {
             storage.set_string(LANGUAGE_KEY, language.code().to_owned());
         }
         // An empty text takes the place of what the user does not want to keep any more.
-        let access = self.chat.access();
-        let (key, server) = match access.filter(|_| self.chat_page.is_remembered) {
-            Some(Access::Key(key)) => (key.clone(), String::new()),
-            Some(Access::Server(server)) => {
-                let server = serde_json::to_string(server);
-                (String::new(), server.unwrap_or_default())
-            }
-            Some(Access::SignIn) | None => Default::default(),
-        };
-        storage.set_string(KEY_KEY, key);
-        storage.set_string(SERVER_KEY, server);
+        let rate = self.result_page.printer.baud_rate();
+        storage.set_string(BAUD_RATE_KEY, rate.to_string());
+        let (key, server) = self.chat_page.kept();
+        storage.set_string(KEY_KEY, key.unwrap_or_default().to_owned());
+        let server = server.and_then(|server| serde_json::to_string(&server).ok());
+        storage.set_string(SERVER_KEY, server.unwrap_or_default());
+        let choice = self.chat_page.choice(self.chat.access());
+        if let Ok(choice) = serde_json::to_string(&choice) {
+            storage.set_string(ACCESS_KEY, choice);
+        }
     }
 
     fn auto_save_interval(&self) -> std::time::Duration {

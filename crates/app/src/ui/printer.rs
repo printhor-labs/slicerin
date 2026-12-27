@@ -83,6 +83,18 @@ impl PrinterPage {
         self.printed.as_ref().is_some_and(is_this) && self.ask(Stream::is_printing) == Some(true)
     }
 
+    /// The speed of the port, in bits per second.
+    pub fn baud_rate(&self) -> u32 {
+        self.baud_rate
+    }
+
+    /// Uses the speed of the last visit, if it is one of the list.
+    pub fn use_baud_rate(&mut self, rate: u32) {
+        if BAUD_RATES.contains(&rate) {
+            self.baud_rate = rate;
+        }
+    }
+
     /// Begins a connection. Returns the printer and the speed of its port.
     pub fn connect(&mut self) -> (Printer, u32) {
         let printer = Printer::new(Stream::default());

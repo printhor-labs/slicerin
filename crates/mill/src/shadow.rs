@@ -9,6 +9,9 @@ use slicerin_kernel::{
 /// Largest distance between two sections, in mm. A part that leans is wider in between.
 const FINEST: f64 = 0.5;
 
+/// Sections beside level faces are at least this far apart, in mm.
+const CLOSEST: f64 = 0.02;
+
 /// How many steps the round edge of a cutter is divided into.
 const EDGE_STEPS: u32 = 16;
 
@@ -61,6 +64,9 @@ pub fn bands(cutter: Cutter, edge: Edge) -> Vec<(f64, f64)> {
 impl Shadows {
     /// The areas at some heights. The sections are taken a little above, so that a flat face at the
     /// height itself is free.
+    ///
+    /// The part changes at once at a level face, and may be widest right there if its wall leans. So
+    /// there are also sections beside all level faces, on the side where the part is.
     pub fn new(
         parts: &[(&Solid, Vec3)],
         heights: impl IntoIterator<Item = f64>,
@@ -74,22 +80,32 @@ impl Shadows {
             .iter()
             .map(|(solid, offset)| solid.bounds().max().z + offset.z);
         let top = tops.fold(f64::NEG_INFINITY, f64::max);
-        let mut sampled = Vec::new();
+        // The planes, and the height for which each one is wanted.
+        let mut sampled: Vec<(f64, Option<f64>)> = Vec::new();
         let mut last = top;
         for &height in &wanted {
             let count = ((last - height) / FINEST).ceil().max(1.0) as u32;
             for index in 1..count {
                 let share = f64::from(index) / f64::from(count);
-                sampled.push((last + (height - last) * share, false));
+                sampled.push((last + (height - last) * share + tolerance.chord, None));
             }
-            sampled.push((height, true));
+            sampled.push((height + tolerance.chord, Some(height)));
             last = last.min(height);
         }
+        let lowest = last + tolerance.chord;
+        let beside = beside_level_faces(parts, tolerance.chord);
+        sampled.extend(
+            beside
+                .into_iter()
+                .filter(|plane| *plane > lowest)
+                .map(|plane| (plane, None)),
+        );
+        sampled.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut areas = vec![Region2::default(); sampled.len()];
         for (solid, offset) in parts {
-            let heights = sampled.iter().map(|(height, _)| height - offset.z);
+            let planes = sampled.iter().map(|(plane, _)| plane - offset.z);
             // From below to above.
-            let planes: Vec<f64> = heights.rev().map(|z| z + tolerance.chord).collect();
+            let planes: Vec<f64> = planes.rev().collect();
             let move_to = Affine2::translation(Vec2::new(offset.x, offset.y));
             let sections = solid.sections(&Frame::WORLD, planes, tolerance);
             for (section, area) in sections.zip(areas.iter_mut().rev()) {
@@ -104,7 +120,7 @@ impl Shadows {
         let mut levels = Vec::new();
         let mut covered = Region2::default();
         let mut previous = Region2::default();
-        for ((height, is_wanted), area) in sampled.into_iter().zip(areas) {
+        for ((_, wanted), area) in sampled.into_iter().zip(areas) {
             // Vertical walls have the same section again and again.
             if area != previous && !area.is_empty() {
                 covered = if covered.is_empty() {
@@ -114,7 +130,7 @@ impl Shadows {
                 };
             }
             previous = area;
-            if is_wanted {
+            if let Some(height) = wanted {
                 let smooth = covered.with_arcs(arcs, tolerance)?.region;
                 levels.push((height, smooth));
             }
@@ -159,4 +175,27 @@ impl Shadows {
         }
         Ok(blocked)
     }
+}
+
+/// The planes just below the level faces that look up, and just above those that look down.
+fn beside_level_faces(parts: &[(&Solid, Vec3)], distance: f64) -> Vec<f64> {
+    let mut planes = Vec::new();
+    for (solid, offset) in parts {
+        for [a, b, c] in solid.mesh().corners() {
+            let low = a.z.min(b.z).min(c.z);
+            let high = a.z.max(b.z).max(c.z);
+            if high - low > distance {
+                continue;
+            }
+            let up = (b - a).cross(c - a).z;
+            if up > 0.0 {
+                planes.push(low + offset.z - distance);
+            } else if up < 0.0 {
+                planes.push(high + offset.z + distance);
+            }
+        }
+    }
+    planes.sort_by(f64::total_cmp);
+    planes.dedup_by(|next, kept| *next - *kept < CLOSEST);
+    planes
 }

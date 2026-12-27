@@ -64,6 +64,11 @@ impl Server {
         })
     }
 
+    /// The address and the key.
+    pub fn parts(&self) -> [&str; 2] {
+        [&self.address, &self.key]
+    }
+
     /// The name of the computer.
     fn host(&self) -> &str {
         let (_, rest) = self.address.split_once("://").unwrap_or_default();

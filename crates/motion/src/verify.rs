@@ -217,8 +217,8 @@ pub enum Problem {
     StillOn,
     /// A fast movement goes through material.
     #[error(
-        "step {step}: a fast movement goes {depth:.2} mm deep into the material at {:.2}, {:.2}, \
-         {:.2}",
+        "a fast movement would go {depth:.2} mm deep into the material at X {:.1}, Y {:.1}, Z {:.1} \
+         (step {step}). The path is wrong there, so do not mill it: turn the part or try another cutter",
         position.x, position.y, position.z
     )]
     Crash {
@@ -231,7 +231,8 @@ pub enum Problem {
     },
     /// The cutter removes something of the part.
     #[error(
-        "step {step}: the cutter goes {depth:.2} mm deep into the part at {:.2}, {:.2}, {:.2}",
+        "the cutter would cut {depth:.2} mm into the part itself at X {:.1}, Y {:.1}, Z {:.1} \
+         (step {step}). Turn the part, or try a thinner cutter or another finish",
         position.x, position.y, position.z
     )]
     Gouge {
@@ -242,17 +243,43 @@ pub enum Problem {
         /// How deep, in mm.
         depth: f64,
     },
-    /// The holder of the tool, or its shaft, would touch the material.
+    /// The shaft of the tool, above its cutting part, would touch the material.
     #[error(
-        "step {step}: what is above the cutting part of the tool touches the material at {:.2}, \
-         {:.2}, {:.2}; use a longer tool or cut less deep",
-        position.x, position.y, position.z
+        "the cutting part of tool {tool} is too short: it is {length:.1} mm long, but at X {:.1}, \
+         Y {:.1} it needs at least {needed:.1} mm, or the shaft would rub against the material. Use a \
+         tool with a longer cutting part, or lay the part so that it is less high",
+        position.x, position.y
     )]
-    Holder {
-        /// The step.
+    Shaft {
+        /// The step where most is missing.
         step: usize,
         /// Where.
         position: Point3,
+        /// The number of the tool.
+        tool: u32,
+        /// How long its cutting part is, in mm.
+        length: f64,
+        /// How long it must be for the whole program, in mm.
+        needed: f64,
+    },
+    /// The holder of the tool would touch the material.
+    #[error(
+        "tool {tool} does not reach deep enough: it sticks {length:.1} mm out of its holder, but at \
+         X {:.1}, Y {:.1} it needs at least {needed:.1} mm, or the holder would hit the material. Let \
+         the tool stick out further, use a longer one, or lay the part so that it is less high",
+        position.x, position.y
+    )]
+    Holder {
+        /// The step where most is missing.
+        step: usize,
+        /// Where.
+        position: Point3,
+        /// The number of the tool.
+        tool: u32,
+        /// How far it sticks out of its holder, in mm.
+        length: f64,
+        /// How far it must stick out for the whole program, in mm.
+        needed: f64,
     },
 }
 
@@ -488,8 +515,51 @@ fn find_problems<'a>(
     (problems, blank)
 }
 
+/// A tool that is too short, at the place where most is missing.
+struct Shortage {
+    is_holder: bool,
+    step: usize,
+    position: Point3,
+    tool: u32,
+    length: f64,
+    needed: f64,
+}
+
+impl From<Shortage> for Problem {
+    fn from(shortage: Shortage) -> Self {
+        let Shortage {
+            is_holder,
+            step,
+            position,
+            tool,
+            length,
+            needed,
+        } = shortage;
+        // Rounded up to what is written, so that this length is enough.
+        let needed = (needed * 10.0 - 1e-3).ceil() / 10.0;
+        if is_holder {
+            Self::Holder {
+                step,
+                position,
+                tool,
+                length,
+                needed,
+            }
+        } else {
+            Self::Shaft {
+                step,
+                position,
+                tool,
+                length,
+                needed,
+            }
+        }
+    }
+}
+
 /// Follows what a cutter leaves of the material, and returns the volume that it removed. Only the
-/// first problem of each kind is reported, because the others usually follow from it.
+/// first cut into the part and the first fast movement in material are reported, because the others
+/// usually follow from them. A tool that is too short is reported once, with the length that it needs.
 ///
 /// # References
 ///
@@ -505,7 +575,8 @@ fn simulate(
     let mut left = blank.stock.clone();
     let mut removed = 0.0;
     let mut tool: Option<Tool> = None;
-    let mut found = [false; 3];
+    let mut found = [false; 2];
+    let mut shortages: Vec<Shortage> = Vec::new();
     let mut report = |kind: usize, problem: Problem| {
         if !std::mem::replace(&mut found[kind], true) {
             problems.push(problem);
@@ -557,13 +628,30 @@ fn simulate(
                 }
             }
             // Before the cut, because only the cutting part makes room.
-            for (shape, height) in [(shaft, tool.cutting_length), (holder, tool.length)] {
+            for (is_holder, shape, height) in [
+                (false, shaft, tool.cutting_length),
+                (true, holder, tool.length),
+            ] {
                 let bite = shape.and_then(|shape| {
                     left.deepest(shape, from + up(height), to + up(height), CONTACT)
                 });
                 if let Some(bite) = bite {
-                    let position = bite.place;
-                    report(2, Problem::Holder { step, position });
+                    let shortage = Shortage {
+                        is_holder,
+                        step,
+                        position: bite.place,
+                        tool: tool.number,
+                        length: height,
+                        needed: height + bite.depth,
+                    };
+                    let known = shortages
+                        .iter_mut()
+                        .find(|known| known.is_holder == is_holder && known.tool == tool.number);
+                    match known {
+                        Some(known) if known.needed < shortage.needed => *known = shortage,
+                        Some(_) => {}
+                        None => shortages.push(shortage),
+                    }
                 }
             }
             if is_work {
@@ -571,6 +659,7 @@ fn simulate(
             }
         }
     }
+    problems.extend(shortages.into_iter().map(Problem::from));
     (removed, left)
 }
 
@@ -1065,7 +1154,20 @@ mod tests {
         assert!(matches!(gouge[..], [Problem::Gouge { step: 2, depth, .. }] if depth == 2.0));
         let (start, end) = ([30.0, -5.0, -9.0], [30.0, 45.0, -9.0]);
         let deep = run(vec![mill(start, end)]).unwrap_err();
-        assert!(matches!(deep[..], [Problem::Holder { step: 2, .. }]));
+        // The slot is 9 mm deep, and only 8 mm of the tool cut.
+        assert!(
+            matches!(
+                deep[..],
+                [Problem::Shaft {
+                    step: 2,
+                    tool: 1,
+                    length: 8.0,
+                    needed: 9.0,
+                    ..
+                }]
+            ),
+            "{deep:?}"
+        );
         let still = [Event::Tool(tool), Event::Spindle(9e3), Event::Tool(tool)];
         let still = Program {
             steps: still.map(Step::Event).to_vec(),

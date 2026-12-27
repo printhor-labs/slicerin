@@ -80,24 +80,44 @@ pub enum MillError {
     /// There are no parts.
     #[error("there is nothing to mill")]
     Nothing,
-    /// The part and the way of the cutter around it are larger than the machine.
+    /// The part and the way of the cutter around it are larger than the bed.
     #[error(
-        "the parts and the cuts around them go from {:.1}, {:.1} to {:.1}, {:.1} and are \
-         {height:.1} mm high with the travels, but the machine only has {:.1} by {:.1} by {:.1} mm",
-        min.x, min.y, max.x, max.y, machine.x, machine.y, machine.z
+        "the cutter has to go around the parts, {around:.1} mm outside of them, from X {:.1} to {:.1} \
+         and from Y {:.1} to {:.1} mm, but the bed goes from 0 to {:.1} mm in X and to {:.1} mm in Y. \
+         Move the parts towards the middle, turn them, make them smaller or use a thinner cutter",
+        min.x, max.x, min.y, max.y, bed.x, bed.y
     )]
     DoesNotFit {
         /// The smallest coordinates.
         min: Point2,
         /// The largest ones.
         max: Point2,
-        /// From the lowest point of the tools to the height of the travels, in mm.
-        height: f64,
-        /// The size of the machine, in mm.
-        machine: Vec3,
+        /// How far the axis of the cutter goes outside of the parts, in mm.
+        around: f64,
+        /// The size of the bed, in mm.
+        bed: Vec2,
+    },
+    /// The material and the travels above it are higher than the machine.
+    #[error(
+        "milling this needs {:.1} mm of height, but the machine only has {available:.1} mm: the \
+         material is {thickness:.1} mm thick, the tool goes {below:.1} mm below it and travels \
+         {clearance:.1} mm above it. Lay the part on another side, divide it, or reduce the clearance",
+        thickness + below + clearance
+    )]
+    TooHigh {
+        /// The thickness of the material, in mm.
+        thickness: f64,
+        /// How far the tools go below it, in mm.
+        below: f64,
+        /// How far above it the travels are, in mm.
+        clearance: f64,
+        /// The height of the machine, in mm.
+        available: f64,
     },
     /// The passes are too thin for the height.
-    #[error("there would be more than {MOST_LEVELS} levels; use deeper passes")]
+    #[error(
+        "there would be more than {MOST_LEVELS} levels; use deeper passes, or larger scallops for the finish"
+    )]
     TooManyLevels,
     /// The geometry cannot be calculated.
     #[error(transparent)]
@@ -247,7 +267,6 @@ impl<'a> Job<'a> {
         let around = radius + process.allowance_mm;
         let machine = &settings.machine;
         let below = holes::lowest(&settings.drill, process.through_mm);
-        let height = thickness + below + process.clearance_mm;
         let (min, max) = (
             Point2::new(all.min().x - around, all.min().y - around),
             Point2::new(all.max().x + around, all.max().y + around),
@@ -255,18 +274,22 @@ impl<'a> Job<'a> {
         let is_inside = min.x >= 0.0
             && min.y >= 0.0
             && max.x <= machine.bed_width_mm
-            && max.y <= machine.bed_depth_mm
-            && height <= machine.max_height_mm;
+            && max.y <= machine.bed_depth_mm;
         if !is_inside {
             return Err(MillError::DoesNotFit {
                 min,
                 max,
-                height,
-                machine: Vec3::new(
-                    machine.bed_width_mm,
-                    machine.bed_depth_mm,
-                    machine.max_height_mm,
-                ),
+                around,
+                bed: Vec2::new(machine.bed_width_mm, machine.bed_depth_mm),
+            });
+        }
+        let clearance = process.clearance_mm;
+        if thickness + below + clearance > machine.max_height_mm {
+            return Err(MillError::TooHigh {
+                thickness,
+                below,
+                clearance,
+                available: machine.max_height_mm,
             });
         }
         // The material may not be larger than the bed.
@@ -932,6 +955,28 @@ mod tests {
         }
     }
 
+    /// Below a ledge whose wall leans inwards, the part is widest at the ledge itself.
+    #[test]
+    fn a_ledge_over_a_leaning_wall_is_not_cut() {
+        let turn = Rotation3::from_axis_angle(Vec3::X, std::f64::consts::FRAC_PI_2).unwrap();
+        let profile = polygon(&[
+            (3.0, 0.0),
+            (27.0, 0.0),
+            (30.0, 10.0),
+            (20.0, 10.0),
+            (20.0, 16.0),
+            (10.0, 16.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+        ]);
+        let part = block(&[profile], 20.0);
+        let part = part
+            .transformed(Affine3::rotation(turn), &TOLERANCE)
+            .unwrap();
+        // It panics if the verification finds that the part is touched.
+        milled(&part, &MillSettings::default());
+    }
+
     #[test]
     fn a_short_tool_is_refused_by_the_verification() {
         let part = block(&[rectangle(0.0, 0.0, 60.0, 40.0)], 20.0);
@@ -945,9 +990,19 @@ mod tests {
         let plan = plan(&input, &settings, &()).unwrap();
         let problems = verify(&plan.program, &plan.machine, &TOLERANCE).unwrap_err();
         assert!(
-            matches!(problems[..], [Problem::Holder { .. }]),
+            matches!(
+                problems[..],
+                [Problem::Holder {
+                    length: 10.0,
+                    needed: 20.2,
+                    ..
+                }]
+            ),
             "{problems:?}"
         );
+        // The length that it asks for is enough.
+        settings.cutter.length_mm = 20.2;
+        milled(&part, &settings);
     }
 
     #[test]
@@ -959,6 +1014,18 @@ mod tests {
         };
         let result = plan(&input, &MillSettings::default(), &());
         assert!(matches!(result, Err(MillError::DoesNotFit { .. })));
+        let part = block(&[rectangle(0.0, 0.0, 60.0, 40.0)], 78.0);
+        let input = MillInput {
+            parts: &[at(&part)],
+            tolerance: &TOLERANCE,
+        };
+        let error = plan(&input, &MillSettings::default(), &()).unwrap_err();
+        assert!(matches!(error, MillError::TooHigh { .. }));
+        let text = error.to_string();
+        assert!(
+            text.contains("83.2 mm") && text.contains("80.0 mm"),
+            "{text}"
+        );
         let nothing = MillInput {
             parts: &[],
             tolerance: &TOLERANCE,

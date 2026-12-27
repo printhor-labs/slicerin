@@ -308,7 +308,7 @@ fn shows_name_and_version() {
 fn a_profile_brings_its_own_settings_and_result() {
     let mut user = User::new();
     user.open(&[("step.stl", STEP)]);
-    user.click("Printer");
+    user.click("Machine");
     assert!(user.sees("Nozzle diameter"));
     user.click("Milling");
     assert!(user.sees("Max spindle") && !user.sees("Nozzle diameter"));
@@ -334,7 +334,7 @@ fn a_profile_brings_its_own_settings_and_result() {
     assert!(user.sees("Length of the cuts") && !user.sees("Simulated result"));
 
     // The settings of the printer are still there.
-    user.click("Laser");
+    user.click("Machine");
     user.click("3D printing");
     assert!(user.sees("Nozzle diameter"));
 }
@@ -697,7 +697,7 @@ fn the_interface_speaks_spanish() {
     assert!(user.sees("Guarda la hoja e imprímela"));
     user.open(&[("step.stl", STEP)]);
     assert!(user.sees("1 pieza en la cama"));
-    for page in ["Impresora", "Filamento", "Proceso", "Laminar", "Modelo"] {
+    for page in ["Máquina", "Filamento", "Proceso", "Laminar", "Modelo"] {
         user.click(page);
     }
     user.click("Proceso");
@@ -765,6 +765,149 @@ fn a_part_is_moved_turned_and_scaled() {
     assert!(user.sees("Choose a model"));
     user.click("Redo");
     assert!(user.sees("40.00 × 20.00"));
+}
+
+#[test]
+fn a_ring_turns_a_part() {
+    let mut user = User::new();
+    user.open(&[("plate.stl", PLATE)]);
+    user.click("Top");
+    // Seen from above, there is only the ring of Z, around the middle. Its radius on the screen is not
+    // known here, so the pointer looks for it from the outside, because the part has the same cursor.
+    let center = middle(&user);
+    let cursor = |user: &User| user.harness.output().platform_output.cursor_icon;
+    let radius = (60..480).rev().find(|radius| {
+        user.harness.hover_at(center + vec2(*radius as f32, 0.0));
+        user.harness.run();
+        cursor(&user) == eframe::egui::CursorIcon::Grab
+    });
+    let radius = radius.expect("there is a ring") as f32 - 4.0;
+    let at = |degrees: f32| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        center + vec2(cos, -sin) * radius
+    };
+    user.harness.drag_at(at(0.0));
+    user.harness.run();
+    for degrees in [20.0, 50.0, 88.0] {
+        user.harness.hover_at(at(degrees));
+        user.harness.run();
+    }
+    // The document only changes at the end.
+    assert!(user.sees("40.00 × 20.00 × 10.00 mm"));
+    user.harness.drop_at(at(88.0));
+    user.harness.run();
+    assert!(user.sees("20.00 × 40.00 × 10.00 mm"));
+    user.click("Turn Z back");
+    assert!(user.sees("40.00 × 20.00 × 10.00 mm"));
+    user.click("Undo");
+    user.click("Original orientation");
+    assert!(user.sees("40.00 × 20.00 × 10.00 mm"));
+}
+
+#[test]
+fn an_error_of_milling_says_what_to_do_and_can_be_copied() {
+    let mut user = User::new();
+    user.open(&[("plate.stl", PLATE)]);
+    user.click("Turn Y");
+    user.click("Machine");
+    user.click("Milling");
+    user.click("Path");
+    user.click("Calculate the path");
+    let job = user.asked.borrow().jobs.last().unwrap().clone();
+    let error = slice(&job, &()).unwrap_err();
+    user.hear(Message::Job(job.run, JobEvent::Failed(error.to_string())));
+    assert!(user.sees("it sticks 35.0 mm out of its holder"));
+    assert!(user.sees("it needs at least 40.2 mm"));
+    user.harness.get_by_label("Copy").click();
+    user.harness.step();
+    let commands = &user.harness.output().platform_output.commands;
+    let is_copied = commands.iter().any(|command| {
+        matches!(command, eframe::egui::OutputCommand::CopyText(text) if text.contains("40.2 mm"))
+    });
+    assert!(is_copied, "{commands:?}");
+}
+
+/// What a browser keeps for the next visit.
+#[derive(Default)]
+struct Kept(std::collections::BTreeMap<String, String>);
+
+impl eframe::Storage for Kept {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.to_owned(), value);
+    }
+    fn remove_string(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+    fn flush(&mut self) {}
+}
+
+impl User {
+    /// Leaves the page, and comes back.
+    fn comes_back(&mut self, kept: &mut Kept) {
+        let app = self.harness.state_mut().as_mut().unwrap();
+        eframe::App::save(app, kept);
+        let mut context = eframe::CreationContext::_new_kittest(self.harness.ctx.clone());
+        context.storage = Some(kept);
+        let (slot, notes) = (Rc::clone(&self.outbox), Rc::clone(&self.asked));
+        let app = SlicerinApp::with_context(&context, |outbox| {
+            *slot.borrow_mut() = Some(outbox);
+            Box::new(Notes(notes))
+        });
+        *self.harness.state_mut() = Some(app);
+        self.harness.run();
+    }
+}
+
+#[test]
+fn the_machine_and_the_access_to_the_chat_are_kept() {
+    use eframe::egui::accesskit::Role;
+    let (mut user, mut kept) = (User::new(), Kept::default());
+    user.click("Machine");
+    user.click("Milling");
+    user.comes_back(&mut kept);
+    user.click("Machine");
+    assert!(user.sees("Max spindle"));
+
+    chat_with_server(&mut user, "http://cellar:1111", "sk-server", "Hello");
+    user.comes_back(&mut kept);
+    user.click("Chat");
+    assert!(user.sees("Message to cellar"));
+
+    // After it, the user goes to Claude, and both stay known.
+    user.click("Disconnect");
+    user.enter(Role::PasswordInput, "API key", "sk-claude");
+    user.comes_back(&mut kept);
+    user.click("Chat");
+    assert!(user.sees("Message to Claude"));
+    let all = format!("{:?}", kept.0);
+    assert!(
+        all.contains("sk-claude") && all.contains("sk-server"),
+        "{all}"
+    );
+
+    // Who disconnected is not connected again, but has everything in the fields.
+    user.click("Disconnect");
+    user.comes_back(&mut kept);
+    user.click("Chat");
+    assert!(user.sees("API key") && !user.sees("Message to"));
+    user.click("Connect");
+    assert!(user.sees("Message to Claude"));
+
+    // Nothing is kept against the will of the user, also later.
+    user.click("Disconnect");
+    user.click("Remember it on this device");
+    user.click("Remember the server on this device");
+    user.comes_back(&mut kept);
+    let all = format!("{:?}", kept.0);
+    assert!(!all.contains("sk-"), "{all}");
+    user.click("Chat");
+    user.enter(Role::PasswordInput, "API key", "sk-claude");
+    user.comes_back(&mut kept);
+    let all = format!("{:?}", kept.0);
+    assert!(!all.contains("sk-"), "{all}");
 }
 
 #[test]
@@ -983,7 +1126,7 @@ fn a_phone_reaches_everything() {
         user.open(&[("step.stl", STEP)]);
         let scene = user.harness.get_by_label("Scene of the machine").rect();
         assert!(scene.width() > 300.0 && scene.height() > 120.0, "{scene}");
-        for page in ["Printer", "Filament", "Process", "Model"] {
+        for page in ["Machine", "Filament", "Process", "Model"] {
             // The title of a card may have the same name.
             let role = eframe::egui::accesskit::Role::Button;
             let tab = user.harness.get_by_role_and_label(role, page);
@@ -1853,7 +1996,7 @@ fn the_camera_takes_good_photos_by_itself() {
         assert!(user.sees("The photo was not kept."));
         assert!(user.sees("1 photos. From 20 to 40"));
         // The news takes a part of the screen, but everything is still there.
-        let tab = user.harness.get_by_label("Printer").rect();
+        let tab = user.harness.get_by_label("Machine").rect();
         for label in ["Take the photo", "Close the camera"] {
             assert_reachable(&user, label);
             let button = user.harness.get_by_label(label).rect();
@@ -1936,7 +2079,7 @@ fn every_page_can_be_read_and_used_without_seeing_it() {
     });
     user.open(&[("step.stl", STEP)]);
     // The first page is open already.
-    for page in ["Model", "Process", "Printer", "Filament"] {
+    for page in ["Model", "Process", "Machine", "Filament"] {
         if page != "Model" {
             user.click(page);
         }
@@ -1995,7 +2138,7 @@ fn every_page_can_be_read_and_used_without_seeing_it() {
     };
     act("Process", None);
     act("Layer height", Some(Entry::Number(0.3)));
-    act("Printer", None);
+    act("Machine", None);
     act("Process", None);
     // A choice opens its list below it.
     act("Seam", None);
@@ -2316,7 +2459,7 @@ fn the_stop_buttons_are_visible_on_every_page() {
         user.harness.get_by_label("Print now").scroll_to_me();
         user.harness.run();
         user.click("Print now");
-        for page in ["Printer", "Filament", "Process", "Model", "Slice"] {
+        for page in ["Machine", "Filament", "Process", "Model", "Slice"] {
             user.click(page);
             for label in ["Pause print", "Cancel print", "Emergency stop"] {
                 assert_reachable(&user, label);

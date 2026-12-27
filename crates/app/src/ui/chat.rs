@@ -6,6 +6,8 @@ use eframe::egui::{
     TextStyle, Ui,
 };
 
+use serde::{Deserialize, Serialize};
+
 use super::card;
 use crate::chat::{Chat, Entry, ToolState};
 use crate::claude::{Access, Server};
@@ -39,19 +41,103 @@ pub enum ChatRequest {
     Clear,
 }
 
+/// Who answers in the chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Service {
+    /// Claude, with a key.
+    Claude,
+    /// A server of the user.
+    Server,
+}
+
+/// What the next visit does with the access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Choice {
+    /// The one that it connects by itself, if the user did not disconnect.
+    pub service: Option<Service>,
+    /// Whether the key of Claude is kept.
+    pub keeps_key: bool,
+    /// Whether the server and its key are kept.
+    pub keeps_server: bool,
+}
+
+impl Default for Choice {
+    fn default() -> Self {
+        Self {
+            service: None,
+            keeps_key: true,
+            keeps_server: true,
+        }
+    }
+}
+
 /// What the user is writing.
-#[derive(Default)]
 pub struct ChatPage {
     key: String,
     text: String,
     address: String,
     server_key: String,
-    /// Whether the access is kept for the next visit.
-    pub is_remembered: bool,
+    is_remembered: bool,
     is_server_remembered: bool,
 }
 
+impl Default for ChatPage {
+    fn default() -> Self {
+        let choice = Choice::default();
+        Self {
+            key: String::new(),
+            text: String::new(),
+            address: String::new(),
+            server_key: String::new(),
+            is_remembered: choice.keeps_key,
+            is_server_remembered: choice.keeps_server,
+        }
+    }
+}
+
 impl ChatPage {
+    /// What the next visit does, if the chat has this access now.
+    pub fn choice(&self, access: Option<&Access>) -> Choice {
+        Choice {
+            service: match access {
+                Some(Access::Key(_)) => Some(Service::Claude),
+                Some(Access::Server(_)) => Some(Service::Server),
+                Some(Access::SignIn) | None => None,
+            },
+            keeps_key: self.is_remembered,
+            keeps_server: self.is_server_remembered,
+        }
+    }
+
+    /// The key of Claude and the server, as far as they are kept. They stay in the fields, so that the
+    /// user can go from one to the other without writing them again.
+    pub fn kept(&self) -> (Option<&str>, Option<Server>) {
+        let key = Some(self.key.trim()).filter(|key| self.is_remembered && !key.is_empty());
+        let server = Server::new(&self.address, &self.server_key);
+        (key, server.filter(|_| self.is_server_remembered))
+    }
+
+    /// Fills the fields with what was kept. Returns the access to connect.
+    pub fn recall(
+        &mut self,
+        choice: Choice,
+        key: Option<String>,
+        server: Option<Server>,
+    ) -> Option<Access> {
+        self.is_remembered = choice.keeps_key;
+        self.is_server_remembered = choice.keeps_server;
+        self.key = key.clone().unwrap_or_default();
+        if let Some(server) = &server {
+            [self.address, self.server_key] = server.parts().map(str::to_owned);
+        }
+        match choice.service? {
+            Service::Claude => key.map(Access::Key),
+            Service::Server => server.map(Access::Server),
+        }
+    }
+
     /// Draws the chat. `has_sign_in` tells whether it may work without a key.
     pub fn show(&mut self, ui: &mut Ui, chat: &Chat, has_sign_in: bool) -> Option<ChatRequest> {
         if chat.access().is_none() {
@@ -68,7 +154,7 @@ impl ChatPage {
             ui.with_layout(layout, |ui| {
                 let forget = ui.button(tr("Disconnect"));
                 if forget
-                    .on_hover_text(tr("Forgets the access and this conversation"))
+                    .on_hover_text(tr("Ends this conversation, to connect in another way"))
                     .clicked()
                 {
                     request = Some(ChatRequest::Disconnect);
@@ -141,7 +227,9 @@ impl ChatPage {
             let connect = ui.add_enabled(!key.is_empty(), theme::primary(&tr("Connect")));
             if !key.is_empty() && (connect.clicked() || is_entered) {
                 access = Some(Access::Key(key.to_owned()));
-                self.key.clear();
+                if !self.is_remembered {
+                    self.key.clear();
+                }
             }
             if has_sign_in {
                 let sign_in = ui
@@ -192,8 +280,9 @@ impl ChatPage {
                 && let Some(server) = server
             {
                 access = Some(Access::Server(server));
-                self.server_key.clear();
-                self.is_remembered = self.is_server_remembered;
+                if !self.is_server_remembered {
+                    self.server_key.clear();
+                }
             }
             ui.add(muted(
                 "What you write, and what the model looks at in the document, is sent to this \

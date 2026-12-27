@@ -120,7 +120,7 @@ mod tests {
 
     #[test]
     fn a_sphere_is_a_radius_from_its_center() {
-        let solid = Solid::from_triangles(&sphere(10.0, 24), &Tolerance::default())
+        let solid = Solid::from_triangles(&sphere(10.0, 4), &Tolerance::default())
             .unwrap()
             .solid;
         let surface = NearSurface::new(&solid);

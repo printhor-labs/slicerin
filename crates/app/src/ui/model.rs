@@ -215,36 +215,57 @@ impl ModelPage {
     }
 
     fn turn(&mut self, ui: &mut Ui, studio: &mut Studio, part: &Part, view: &mut View) {
+        let text =
+            "Drag a ring around the part, or use these buttons. The part turns about its middle.";
+        muted(ui, text);
+        let before = part.summary.placement;
+        let old = before.rotation().unwrap_or(Rotation3::IDENTITY);
+        let is_turned = before.rotation != Placement::default().rotation;
+        let mut wanted = None;
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(RichText::new(tr("Turn by")).color(theme::MUTED));
             let angle = DragValue::new(&mut self.angle)
-                .range(-360.0..=360.0)
+                .range(0.0..=360.0)
                 .max_decimals(2)
                 .suffix("°");
             theme::number(ui, 58.0, 1.0, angle).labelled_by(label.id);
-            for (name, axis, color) in [
-                ("X", Vec3::X, theme::AXES[0]),
-                ("Y", Vec3::Y, theme::AXES[1]),
-                ("Z", Vec3::Z, theme::AXES[2]),
-            ] {
-                let button = Button::new(RichText::new(name).color(color));
-                let text = format!("Turn about the axis {name}");
-                let button = ui.add(button).on_hover_text(tr(&text));
-                // The letter alone would say little to who cannot see the rest.
-                button.widget_info(|| {
-                    let text = format!("Turn {name}");
-                    egui::WidgetInfo::labeled(egui::Role::Button, true, tr(&text))
-                });
-                if button.clicked()
-                    && let Some(turn) = Rotation3::from_axis_angle(axis, self.angle * PI / 180.0)
-                {
-                    let mut placement = part.summary.placement;
-                    let before = placement.rotation().unwrap_or(Rotation3::IDENTITY);
-                    placement.rotation = (turn * before).quaternion();
-                    studio.place(placement);
-                }
+            let original = Button::new(tr("Original orientation"));
+            if ui.add_enabled(is_turned, original).clicked() {
+                wanted = Some(Rotation3::IDENTITY);
             }
         });
+        for (name, axis, color) in [
+            ("X", Vec3::X, theme::AXES[0]),
+            ("Y", Vec3::Y, theme::AXES[1]),
+            ("Z", Vec3::Z, theme::AXES[2]),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).color(color).strong());
+                for (sign, label, spoken) in [
+                    (-1.0, "-", format!("Turn {name} back")),
+                    (1.0, "+", format!("Turn {name}")),
+                ] {
+                    let text = format!("{label}{}°", tidy(self.angle));
+                    let button = Button::new(text).min_size(egui::vec2(72.0, 0.0));
+                    let help = tr(&format!("Turn about the axis {name}"));
+                    let button = ui.add(button).on_hover_text(help);
+                    // The angle alone would say little to who cannot see the rest.
+                    button.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, tr(&spoken))
+                    });
+                    if button.clicked() {
+                        let angle = sign * self.angle * PI / 180.0;
+                        wanted = Rotation3::from_axis_angle(axis, angle).map(|turn| turn * old);
+                    }
+                }
+            });
+        }
+        if let Some(rotation) = wanted {
+            studio.place(Placement {
+                rotation: rotation.quaternion(),
+                ..before
+            });
+        }
         let name = tr("Lay on a face");
         if ui
             .add(theme::choice(&name, view.is_choosing_face))

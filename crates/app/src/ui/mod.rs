@@ -30,7 +30,7 @@ pub enum Page {
     /// Open and place the part.
     #[default]
     Model,
-    /// The printer.
+    /// The kind of machine and its settings.
     Machine,
     /// The filament.
     Material,
@@ -54,9 +54,7 @@ impl Page {
     pub fn title(self, profile: Profile) -> &'static str {
         match (self, profile) {
             (Self::Model, _) => "Model",
-            (Self::Machine, Profile::Printer) => "Printer",
-            (Self::Machine, Profile::Laser) => "Laser",
-            (Self::Machine, Profile::Mill) => "Machine",
+            (Self::Machine, _) => "Machine",
             (Self::Material, Profile::Printer) => "Filament",
             (Self::Material, Profile::Laser) => "Sheet",
             (Self::Material, Profile::Mill) => "Tools",

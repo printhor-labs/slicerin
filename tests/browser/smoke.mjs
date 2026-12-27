@@ -376,7 +376,7 @@ async function main(browser, server) {
     await until(() => run(`document.querySelectorAll("#interface main h3").length > 0`), "the page has elements");
     check((await run(`document.getElementById("text").innerText`)).includes("plate.stl is 40.0 mm wide"),
       "the accessible version says what the scene shows");
-    for (const page of ["Printer", "Filament", "Process", "Model"]) {
+    for (const page of ["Machine", "Filament", "Process", "Model"]) {
       await useNamed(page);
       await until(() => run(`document.title === "${page} – Slicerin"`), `the page ${page}`);
       check(await run(`document.activeElement.textContent === "${page}"`), `the focus stays on "${page}"`);
@@ -562,8 +562,8 @@ async function main(browser, server) {
 
   // The other machines, with the same parts. Each one has its own pages.
   for (const [profile, choice, before, page, fact] of [
-    ["laser", "Laser cutting", "Printer", "Sheet", "Length of the cuts"],
-    ["mill", "Milling", "Laser", "Tools", "Removed material"],
+    ["laser", "Laser cutting", "Machine", "Sheet", "Length of the cuts"],
+    ["mill", "Milling", "Machine", "Tools", "Removed material"],
   ]) {
     await pressNamed(before);
     await pressNamed(choice);
@@ -748,8 +748,7 @@ async function main(browser, server) {
   check(!created.is_error && JSON.parse(created.content[0].text).measurements.size_mm[0] === 30,
     "Claude makes a part in the chat");
   check(drawn.content[0].source.media_type === "image/png", "Claude sees a picture of it");
-  const kept = await run(`JSON.stringify(Object.entries(localStorage))`);
-  check(!kept.includes("sk-test"), "the key is not kept unless the user wants it");
+  check((await run(`localStorage.getItem("slicerin.claude.key")`)) === "sk-test", "the key is kept in this browser");
 
   await showText(true);
   await useNamed("Language: English");

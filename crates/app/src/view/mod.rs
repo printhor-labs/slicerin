@@ -2,12 +2,15 @@
 
 mod camera;
 mod render;
+mod turn;
 
 use std::sync::Arc;
 
 use eframe::egui::{self, CursorIcon, PointerButton, Rect, Response, Sense, Ui, pos2, vec2};
 use eframe::egui_wgpu::RenderState;
-use slicerin_engine::{Bounds3, InfiniteLine, Intersection, Point3, Severity, Vec3, WorkSpace};
+use slicerin_engine::{
+    Bounds3, InfiniteLine, Intersection, Point3, Rotation3, Severity, Vec3, WorkSpace,
+};
 
 use crate::job::Sliced;
 use crate::language::tr;
@@ -15,7 +18,8 @@ use crate::studio::{Part, Studio, on_bed};
 use crate::theme;
 use camera::Camera;
 pub use render::BeadOptions;
-use render::{AXES, Content, Renderer, Seen, Shape, axis_length, has_model};
+use render::{Content, Renderer, Seen, Shape, has_model};
+use turn::{Rings, Turning, stand};
 
 /// The scene and how the user looks at it.
 pub struct View {
@@ -25,6 +29,12 @@ pub struct View {
     renderer: Option<Renderer>,
     /// The selected part follows the pointer.
     drag: Option<Drag>,
+    /// The selected part turns with the pointer.
+    turning: Option<Turning>,
+    /// The ring below the pointer.
+    pointed_ring: Option<usize>,
+    /// Whether the selected part has rings that turn it.
+    pub has_rings: bool,
     /// The next click chooses the face that goes to the bed.
     pub is_choosing_face: bool,
 }
@@ -90,6 +100,9 @@ impl View {
             machine: None,
             renderer: state.map(Renderer::new),
             drag: None,
+            turning: None,
+            pointed_ring: None,
+            has_rings: false,
             is_choosing_face: false,
         }
     }
@@ -167,13 +180,21 @@ impl View {
                 // A line of the grid is one pixel wide, but on a fine screen arrows need more.
                 unit: f64::from((1.0 / scale).max(0.5))
                     * Camera::point_size(f64::from(rect.height())),
+                point: Camera::point_size(f64::from(rect.height())),
             };
             let picture = renderer.draw(size, &seen, &machine, &content);
             let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             let white = egui::Color32::WHITE;
             ui.painter().image(picture, rect, whole, white);
         }
-        self.name_axes(ui, rect, &machine);
+        if let Some(camera) = &self.camera {
+            let painter = ui.painter().with_clip_rect(rect);
+            if let Some(turning) = &self.turning {
+                turning.draw(&painter, camera, rect);
+            } else if let Some(rings) = self.rings(studio, !is_drawn, rect) {
+                rings.draw(&painter, camera, rect, self.pointed_ring);
+            }
+        }
         let marks = layers.map_or(&[][..], |layers| layers.marks);
         let pointed = self.show_marks(ui, &response, marks);
         if let (
@@ -200,28 +221,6 @@ impl View {
             ui.painter().rect_stroke(rect, 0.0, stroke, inside);
         }
         (response, pointed)
-    }
-
-    /// Writes the names of the axes next to the tips of their arrows.
-    fn name_axes(&self, ui: &Ui, rect: Rect, machine: &WorkSpace) {
-        let Some(camera) = &self.camera else { return };
-        let painter = ui.painter().with_clip_rect(rect);
-        let names = ["X", "Y", "Z"].into_iter().zip(theme::AXES);
-        for (axis, (name, color)) in AXES.into_iter().zip(names) {
-            // The tip, and another point to know the direction on the screen.
-            let on_screen = |share: f64| {
-                let place = Point3::ORIGIN + axis * (share * axis_length(machine));
-                let [x, y] = camera.project(place, aspect(rect))?;
-                Some(rect.center() + vec2(x as f32, -y as f32) * rect.size() / 2.0)
-            };
-            if let Some((tip, before)) = on_screen(1.0).zip(on_screen(0.9)) {
-                let at = tip + (tip - before).normalized() * 14.0;
-                // Something dark behind it, to stand out from the grid and from a part.
-                painter.circle_filled(at, 10.0, theme::BACKGROUND.gamma_multiply(0.75));
-                let font = egui::FontId::proportional(16.0);
-                painter.text(at, egui::Align2::CENTER_CENTER, name, font, color);
-            }
-        }
     }
 
     /// Draws the marks over the scene, also those behind the part. Returns the one below the
@@ -290,9 +289,13 @@ impl View {
         let selected = studio.part().map(|part| part.summary.object);
         let shapes = studio.parts().iter().map(|part| {
             let is_selected = Some(part.summary.object) == selected;
+            let place = self.place(part, is_selected, machine);
+            let turning = self.turning.as_ref();
+            let turning = turning.filter(|turning| turning.object == part.summary.object);
             Shape {
                 triangles: Arc::clone(&part.triangles),
-                place: self.place(part, is_selected, machine),
+                place: turning.map_or(place, |turning| place + turning.shift),
+                rotation: turning.map_or(Rotation3::IDENTITY, Turning::rotation),
                 color: match (part.measurements.is_inside_machine, is_selected) {
                     (false, _) => theme::ERROR,
                     (true, true) => theme::ACCENT,
@@ -310,6 +313,19 @@ impl View {
         on_bed(machine, offset)
     }
 
+    /// The rings of the selected part, if it can be turned now.
+    fn rings(&self, studio: &Studio, can_edit: bool, rect: Rect) -> Option<Rings> {
+        let can_turn = self.has_rings && can_edit && !self.is_choosing_face && self.drag.is_none();
+        let part = studio.part().filter(|_| can_turn)?;
+        let [width, depth, height] = part.measurements.size_mm;
+        let machine = studio.settings().work_space();
+        let up = Vec3::new(0.0, 0.0, height / 2.0);
+        let center = self.place(part, true, &machine) + up;
+        let size = Vec3::new(width, depth, height);
+        let camera = self.camera.as_ref()?;
+        Some(Rings::new(center, size, camera, f64::from(rect.height())))
+    }
+
     fn interact(&mut self, ui: &Ui, response: &Response, studio: &mut Studio, can_edit: bool) {
         let rect = response.rect;
         let Some(mut camera) = self.camera else {
@@ -324,6 +340,12 @@ impl View {
         };
         self.is_choosing_face &= can_edit && studio.part().is_some();
         let machine = studio.settings().work_space();
+        let rings = self.rings(studio, can_edit, rect);
+        let ring_at = |at| {
+            let rings = rings?;
+            Some((rings, rings.pointed(at, &camera, rect)?))
+        };
+        self.pointed_ring = hovered.and_then(ring_at).map(|(_, axis)| axis);
         // The nearest part below the pointer.
         let hit = |studio: &Studio, at| {
             let ray = ray(at);
@@ -350,17 +372,27 @@ impl View {
         } else if can_edit {
             if response.drag_started_by(PointerButton::Primary) {
                 let origin = ui.input(|input| input.pointer.press_origin());
-                let found = origin.or(pointer).and_then(|at| hit(studio, at));
+                let origin = origin.or(pointer);
+                let ring = origin.and_then(|at| ring_at(at).zip(Some(ray(at))));
+                let object = studio.part().map(|part| part.summary.object);
+                let turning = ring
+                    .zip(object)
+                    .and_then(|(((rings, axis), ray), object)| rings.take(axis, object, ray));
+                let is_part = turning.is_none();
+                let found = origin.filter(|_| is_part).and_then(|at| hit(studio, at));
                 if let Some((object, _)) = found {
                     studio.select(object);
                 }
                 let grip = found.map(|(_, hit)| hit.point);
                 let start = studio.part().map(|part| part.summary.placement.offset_mm);
+                self.turning = turning;
                 self.drag = grip.zip(start).map(|(grip, start)| Drag {
                     grip,
                     start,
                     offset: start,
                 });
+            } else if self.pointed_ring.is_some() {
+                ui.set_cursor_icon(CursorIcon::Grab);
             } else if let Some((object, _)) = hovered.and_then(|at| hit(studio, at)) {
                 ui.set_cursor_icon(CursorIcon::Grab);
                 if response.clicked() {
@@ -393,10 +425,35 @@ impl View {
             studio.place(placement);
         }
 
+        if let (Some(turning), Some(at)) = (&mut self.turning, pointer) {
+            ui.set_cursor_icon(CursorIcon::Grabbing);
+            let mut parts = studio.parts().iter();
+            if turning.follow(ray(at))
+                && let Some(part) = parts.find(|part| part.summary.object == turning.object)
+            {
+                turning.shift = stand(&part.triangles, turning.rotation());
+            }
+        }
+        if response.drag_stopped()
+            && let Some(turning) = self.turning.take()
+            && turning.degrees != 0.0
+            && let Some(part) = studio.part()
+            && part.summary.object == turning.object
+        {
+            let mut placement = part.summary.placement;
+            let before = placement.rotation().unwrap_or(Rotation3::IDENTITY);
+            placement.rotation = (turning.rotation() * before).quaternion();
+            studio.place(placement);
+        }
+        if !response.is_pointer_button_down_on() {
+            self.turning = None;
+        }
+
         // Two fingers move and zoom the scene, and never turn it or take a part.
         let touch = ui.input(|input| input.multi_touch());
         if let Some(touch) = touch.filter(|touch| rect.contains(touch.center_pos)) {
             self.drag = None;
+            self.turning = None;
             let (right, down) = (touch.translation_delta.x, touch.translation_delta.y);
             camera.pan(f64::from(right), f64::from(down), f64::from(rect.height()));
             camera.zoom(f64::from(touch.zoom_delta));
@@ -406,7 +463,7 @@ impl View {
 
         let moved = response.drag_delta();
         let (right, down) = (f64::from(moved.x), f64::from(moved.y));
-        if moved != vec2(0.0, 0.0) && self.drag.is_none() {
+        if moved != vec2(0.0, 0.0) && self.drag.is_none() && self.turning.is_none() {
             let shift = ui.input(|input| input.modifiers.shift);
             if response.dragged_by(PointerButton::Primary) && !shift {
                 camera.orbit(right, down);
@@ -430,6 +487,7 @@ fn models(studio: &Studio) -> Vec<Shape> {
     let models = studio.sliced_models().iter().map(|model| Shape {
         triangles: Arc::clone(&model.triangles),
         place: model.place,
+        rotation: Rotation3::IDENTITY,
         color: theme::MUTED,
     });
     models.collect()

@@ -26,6 +26,8 @@ pub struct Shape {
     pub triangles: Arc<Vec<[Point3; 3]>>,
     /// Where its own origin is.
     pub place: Point3,
+    /// How it is turned about its own origin.
+    pub rotation: Rotation3,
     /// Its colour.
     pub color: Color32,
 }
@@ -57,13 +59,19 @@ pub struct Seen {
     pub light: Vec3,
     /// What a line one unit wide on the screen measures at a distance of one, in mm.
     pub unit: f64,
+    /// The same for a line of one point.
+    pub point: f64,
 }
 
+/// The place, the colour and the rotation of a part, for the graphics card.
+type Instance = [f32; 11];
+
 impl Shape {
-    /// The place and the colour, for the graphics card.
-    fn numbers(&self) -> [f32; 7] {
+    fn numbers(&self) -> Instance {
         let (place, [r, g, b, a]) = (self.place, rgba(self.color));
-        [place.x as f32, place.y as f32, place.z as f32, r, g, b, a]
+        let [x, y, z] = [place.x, place.y, place.z].map(|value| value as f32);
+        let [scalar, i, j, k] = self.rotation.quaternion().map(|value| value as f32);
+        [x, y, z, r, g, b, a, i, j, k, scalar]
     }
 }
 
@@ -132,8 +140,8 @@ pub struct Renderer {
     /// The arrows of all axes, and how many corners they have.
     axes: Option<(wgpu::Buffer, u32)>,
     triangles: Vec<Loaded<Vec<[Point3; 3]>>>,
-    /// The place and the colour of each part, and the numbers that they were made from.
-    places: Option<(Vec<[f32; 7]>, wgpu::Buffer)>,
+    /// The place, the colour and the rotation of each part, and the numbers that they were made from.
+    places: Option<(Vec<Instance>, wgpu::Buffer)>,
     preview: Option<Loaded<crate::job::Sliced>>,
     /// What the current picture shows.
     drawn: Option<(Uniforms, [u32; 2])>,
@@ -189,7 +197,9 @@ impl Renderer {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 step: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
-                shared: &wgpu::vertex_attr_array![2 => Float32x3, 3 => Float32x4],
+                shared: &wgpu::vertex_attr_array![
+                    2 => Float32x3, 3 => Float32x4, 4 => Float32x4
+                ],
             }),
             arrows: pipeline(&Kind {
                 nearer: 0.0,
@@ -209,7 +219,9 @@ impl Renderer {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 step: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
-                shared: &wgpu::vertex_attr_array![2 => Float32x3, 3 => Float32x4],
+                shared: &wgpu::vertex_attr_array![
+                    2 => Float32x3, 3 => Float32x4, 4 => Float32x4
+                ],
             }),
             beads: pipeline(&Kind {
                 nearer: 0.0,
@@ -337,7 +349,7 @@ impl Renderer {
         };
         for (index, (shape, loaded)) in shapes.iter().zip(&self.triangles).enumerate() {
             // The first instance is always zero, because WebGL has no other one.
-            let first = (index * size_of::<[f32; 7]>()) as u64;
+            let first = (index * size_of::<Instance>()) as u64;
             pass.set_vertex_buffer(0, loaded.buffer.slice(..));
             pass.set_vertex_buffer(1, places.slice(first..));
             pass.draw(0..shape.triangles.len() as u32 * 3, 0..1);
@@ -355,7 +367,14 @@ impl Renderer {
             let length = axis_length(machine);
             let arrows = AXES.into_iter().zip(theme::AXES);
             let arrows: Vec<f32> = arrows
-                .flat_map(|(axis, color)| arrow(axis, length, color))
+                .zip(LETTERS)
+                .flat_map(|((axis, color), letter)| {
+                    [
+                        arrow(axis, length, color),
+                        name(axis, length, color, letter),
+                    ]
+                    .concat()
+                })
                 .collect();
             let count = (arrows.len() / ARROW_NUMBERS) as u32;
             self.axes = Some((self.buffer("axes", cast_slice(&arrows)), count));
@@ -563,7 +582,7 @@ fn uniforms(seen: &Seen, content: &Content) -> Uniforms {
         speeds: theme::SPEEDS.map(rgba),
         options: [0.0; 4],
         top: [0; 4],
-        end: [1.0, seen.unit as f32, 0.0, 0.0],
+        end: [1.0, seen.unit as f32, 0.0, seen.point as f32],
         eye: [eye.x as f32, eye.y as f32, eye.z as f32, 0.0],
     };
     match content {
@@ -697,6 +716,72 @@ fn arrow(axis: Vec3, length: f64, color: Color32) -> Vec<f32> {
     numbers
 }
 
+/// The names of the axes, as strokes from one point to another: to the right and up from the middle, in
+/// points of the screen.
+const LETTERS: [&[[[f64; 2]; 2]]; 3] = [
+    &[[[-4.0, -5.5], [4.0, 5.5]], [[-4.0, 5.5], [4.0, -5.5]]],
+    &[
+        [[-4.0, 5.5], [0.0, 0.0]],
+        [[4.0, 5.5], [0.0, 0.0]],
+        [[0.0, 0.8], [0.0, -5.5]],
+    ],
+    &[
+        [[-4.0, 4.5], [4.0, 4.5]],
+        [[3.3, 4.5], [-3.3, -4.5]],
+        [[-4.0, -4.5], [4.0, -4.5]],
+    ],
+];
+
+/// The name of an axis after the tip of its arrow, on something dark. It is a part of the scene, so what
+/// is in front of it hides it, but it always looks at the camera.
+///
+/// Its corners have the form of those of an [`arrow`]. In the place of a direction there are how far each
+/// one is to the right, up and along the axis, in points of the screen, and in the place of the normal
+/// how much nearer to the camera it is.
+///
+/// # References
+///
+/// - [Billboarding](https://en.wikipedia.org/wiki/2.5D#Billboarding)
+fn name(axis: Vec3, length: f64, color: Color32, strokes: &[[[f64; 2]; 2]]) -> Vec<f32> {
+    const SIDES: u32 = 24;
+    const RADIUS: f64 = 10.0;
+    /// From the tip to the middle of the name.
+    const AFTER: f64 = 14.0;
+    /// Half the width of a stroke.
+    const HALF: f64 = 1.0;
+    /// Before the lines of the bed, and the letter before what is dark.
+    const NEARER: [f64; 2] = [RADIUS, RADIUS + 0.5];
+    let mut numbers = Vec::new();
+    let mut corner = |[right, up]: [f64; 2], nearer: f64, color: Color32| {
+        let at = axis * length;
+        let values = [at.x, at.y, at.z, right, up, AFTER, nearer, 0.0, 0.0];
+        numbers.extend(values.map(|value| value as f32));
+        numbers.extend(rgba(color));
+    };
+    let edge = |side: u32| {
+        let angle = std::f64::consts::TAU * f64::from(side % SIDES) / f64::from(SIDES);
+        let turn = Rotation3::from_axis_angle(Vec3::Z, angle).unwrap_or(Rotation3::IDENTITY);
+        let out = turn * Vec3::X * RADIUS;
+        [out.x, out.y]
+    };
+    for side in 0..SIDES {
+        for place in [[0.0, 0.0], edge(side), edge(side + 1)] {
+            corner(place, NEARER[0], theme::BACKGROUND);
+        }
+    }
+    for [from, to] in strokes {
+        let along = Vec3::new(to[0] - from[0], to[1] - from[1], 0.0).normalized();
+        let side = Vec3::Z.cross(along.unwrap_or(Vec3::X)) * HALF;
+        let beside = |[x, y]: [f64; 2], sign: f64| [x + sign * side.x, y + sign * side.y];
+        let [a, b] = [beside(*from, 1.0), beside(*from, -1.0)];
+        let [c, d] = [beside(*to, 1.0), beside(*to, -1.0)];
+        for place in [a, b, c, c, b, d] {
+            corner(place, NEARER[1], color);
+        }
+    }
+    numbers
+}
+
 /// The lines of the bed and of the space above it: position and colour of each end.
 fn bed([width, depth, height]: [f64; 3]) -> Vec<f32> {
     let mut lines = Vec::new();
@@ -761,6 +846,7 @@ mod tests {
             eye: Point3::ORIGIN,
             light: Vec3::Z,
             unit: 1.0,
+            point: 1.0,
         };
         let look = |layer: usize, shows_model: bool| {
             let options = BeadOptions {
@@ -786,6 +872,20 @@ mod tests {
         // Nothing lies below the first layer, also before it begins.
         assert!(!look(0, true).0);
         assert!(look(0, true).1 == look(0, false).1);
+    }
+
+    #[test]
+    fn a_name_stays_on_its_dark_ground() {
+        for (axis, letter) in AXES.into_iter().zip(LETTERS) {
+            let numbers = name(axis, 100.0, Color32::WHITE, letter);
+            assert_eq!(numbers.len() % (3 * ARROW_NUMBERS), 0);
+            for corner in numbers.chunks(ARROW_NUMBERS) {
+                let (right, up) = (corner[3], corner[4]);
+                assert!((right * right + up * up).sqrt() < 10.001);
+                // The shader tells it from an arrow by the normal, which is not one here.
+                assert!(corner[6] > 2.0);
+            }
+        }
     }
 
     #[test]

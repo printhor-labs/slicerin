@@ -4,6 +4,10 @@ use super::cutter::{Cutter, height_on};
 use crate::geometry::Solid;
 use crate::primitives::{Bounds2, Point2, Point3, Vec3};
 
+/// The shortest way in the plane that has a direction, in mm. It is far below the distance between two
+/// lines.
+const SHORTEST: f64 = 1e-6;
+
 /// The most lines of a field.
 const MOST_LINES: f64 = 16e6;
 
@@ -119,9 +123,10 @@ impl HeightField {
     ) {
         let (start, end) = (Point2::new(from.x, from.y), Point2::new(to.x, to.y));
         let radius = cutter.radius();
-        let along = (end - start).normalized();
         let length = start.distance(end);
-        let slope = if length > 0.0 {
+        // A shorter way is vertical: rounding would decide its slope.
+        let along = (end - start).normalized().filter(|_| length > SHORTEST);
+        let slope = if length > SHORTEST {
             (to.z - from.z) / length
         } else {
             0.0
@@ -232,6 +237,22 @@ mod tests {
         let side = Vec3::new(0.0, 1.0, 0.0);
         let bite = block.deepest(flat, from + side, to + side, 0.0).unwrap();
         assert!((bite.depth - 2.0).abs() < 1e-6);
+    }
+
+    /// Rounding makes a movement along Z a very steep one, whose slope has no meaning.
+    #[test]
+    fn an_almost_vertical_way_goes_no_deeper_than_its_ends() {
+        let wide = Cutter::new(20.0, 0.0).unwrap();
+        let mut block = block();
+        let (from, to) = (
+            Point3::new(20.5, 17.0, -10.2),
+            Point3::new(20.499_999_999_999_97, 17.0, -8.5),
+        );
+        let bite = block.deepest(wide, from, to, 0.0).unwrap();
+        assert!((bite.depth - 10.2).abs() < 1e-6, "{}", bite.depth);
+        block.remove(wide, from, to);
+        let lowest = block.heights().iter().copied().fold(0.0, f32::min);
+        assert!((lowest + 10.2).abs() < 1e-5, "{lowest}");
     }
 
     proptest! {

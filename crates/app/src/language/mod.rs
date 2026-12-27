@@ -175,8 +175,14 @@ impl Pattern {
         let mut parts = Vec::with_capacity(others.len());
         for piece in middle {
             let (part, after) = rest.split_once(piece)?;
+            if part.contains('\n') {
+                return None; // It would go from one text into the next.
+            }
             parts.push(part);
             rest = after;
+        }
+        if rest.contains('\n') && !last.is_empty() {
+            return None;
         }
         parts.push(rest);
         Some(parts)
