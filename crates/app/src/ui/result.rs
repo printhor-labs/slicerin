@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Color32, ProgressBar, RichText, Slider, Ui};
 use slicerin_engine::{
-    CONTACT, Diagnostic, DiagnosticCode, DiagnosticGroup, DiagnosticPlace, Evidence, Occurrence,
-    Point3, Preview, Profile, Role, Severity, Tools,
+    CONTACT, Controller, Diagnostic, DiagnosticCode, DiagnosticGroup, DiagnosticPlace, Evidence,
+    Occurrence, Point3, Preview, Profile, Role, RotaryPlace, Severity, Tools,
 };
 
 use super::printer::PrinterPage;
@@ -181,24 +181,21 @@ impl ResultPage {
                 movement(ui, &self.walk, sliced, is_cold);
             });
         }
-        let firmware = studio.settings().machine.firmware;
+        self.printer.use_settings(studio.settings());
         let is_printing = self.printer.is_working();
-        // Only printers understand what is sent.
-        let is_printer = studio.settings().profile == Profile::Printer;
-        let is_near =
-            self.printer.is_connected() || is_printer && is_current && self.printer.is_possible;
+        let can_print = is_current && self.printer.fits(studio.settings());
+        let is_near = self.printer.is_connected() || is_current && self.printer.is_possible;
         if is_printing {
-            card(ui, "Print by USB", |ui| {
-                request = self.printer.show(ui, firmware, is_current && is_printer);
+            card(ui, self.printer.title(), |ui| {
+                request = self.printer.show(ui, can_print);
             });
         }
         card(ui, "G-code", |ui| {
             request = request.or(actions(ui, studio, is_current));
         });
         if !is_printing && is_near {
-            card(ui, "Print by USB", |ui| {
-                let can_print = is_current && is_printer;
-                request = request.or(self.printer.show(ui, firmware, can_print));
+            card(ui, self.printer.title(), |ui| {
+                request = request.or(self.printer.show(ui, can_print));
             });
         }
         let Some(sliced) = studio.result().map(Arc::clone) else {
@@ -214,10 +211,10 @@ impl ResultPage {
                 self.model_choice(ui, &sliced);
             }
         });
-        if is_printer && is_current && !is_near {
+        if is_current && !is_near {
             // It only says why this is not possible here.
-            card(ui, "Print by USB", |ui| {
-                self.printer.show(ui, firmware, is_current);
+            card(ui, self.printer.title(), |ui| {
+                self.printer.show(ui, is_current);
             });
         }
         request
@@ -502,6 +499,14 @@ impl ResultPage {
         match sliced.summary.plan.profile {
             Profile::Printer => {}
             Profile::Laser => return, // The path lies on the sheet, and nothing is below.
+            Profile::Mill if sliced.preview.is_turned() => {
+                let choice = ui.checkbox(&mut self.shows_remains, tr("Simulated result"));
+                choice.on_hover_text(tr(
+                    "What the cutters leave of the material, up to the place where you are. The part stands \
+                     still, and the tool goes around it.",
+                ));
+                return;
+            }
             Profile::Mill => {
                 let choice = ui.checkbox(&mut self.shows_remains, tr("Simulated result"));
                 choice.on_hover_text(tr(
@@ -541,7 +546,7 @@ impl ResultPage {
         } else if self.is_live {
             options.nozzle = Some(self.walk.moment(&sliced.preview));
         }
-        if sliced.preview.milled.is_some() {
+        if sliced.preview.milled.is_some() || sliced.preview.is_turned() {
             options.shows_model = self.shows_remains;
         } else if options.shows_model {
             // The parts take the place of the layers below.
@@ -571,7 +576,8 @@ impl ResultPage {
         ui.horizontal_wrapped(|ui| {
             if self.printer.is_printing_this(sliced) {
                 let button = ui.add(theme::choice(&tr("Show path in realtime"), self.is_live));
-                let help = "Follows the printer. The place between two answers of the printer is estimated.";
+                let help =
+                    "Follows the machine. The place between two of its answers is estimated.";
                 if button.on_hover_text(tr(help)).clicked() {
                     self.is_live = !self.is_live;
                 }
@@ -1038,7 +1044,10 @@ fn tools(profile: Profile, now: Tools, before: Tools) -> Vec<(&'static str, Stri
                 speed => format!("{speed:.0} rpm"),
             };
             let is_new = now.spindle_rpm != before.spindle_rpm;
-            return vec![
+            let angles = ["A", "B", "C"].into_iter().zip(now.angles);
+            let angles = angles.filter_map(|(axis, angle)| Some(format!("{axis} {:.1}°", angle?)));
+            let angles: Vec<String> = angles.collect();
+            let mut rows = vec![
                 (
                     "Tool",
                     format!("T{}", now.tool),
@@ -1048,6 +1057,11 @@ fn tools(profile: Profile, now: Tools, before: Tools) -> Vec<(&'static str, Stri
                 ("Spindle", spindle, now.spindle_rpm > 0.0, is_new),
                 switch("Coolant", now.has_coolant, before.has_coolant),
             ];
+            if !angles.is_empty() {
+                let is_new = now.angles != before.angles;
+                rows.push(("Rotary axes", angles.join(" "), true, is_new));
+            }
+            return rows;
         }
     }
     let celsius = |value: f64| match value {
@@ -1127,6 +1141,9 @@ fn actions(ui: &mut Ui, studio: &Studio, is_current: bool) -> Option<Request> {
             }
             discard(ui, &mut request);
         });
+        let sliced_is_turned = studio
+            .result()
+            .is_some_and(|sliced| sliced.preview.is_turned());
         let text = match studio.settings().profile {
             Profile::Printer => {
                 "Check the size of the bed, the temperatures and the retraction before you \
@@ -1136,12 +1153,34 @@ fn actions(ui: &mut Ui, studio: &Studio, is_current: bool) -> Option<Request> {
                 "Open it in the program of your laser. Set the origin at the front left of the bed and \
                  the focus on the sheet, wear the right glasses and stay near the machine."
             }
+            Profile::Mill
+                if sliced_is_turned
+                    && studio.settings().mill.rotary.place != RotaryPlace::Table =>
+            {
+                "Open it in the program of your machine. Set the origin on the table with the head upright, X \
+                 and Y at the axis of the table or below the middle of the material, and all rotary axes to \
+                 zero. The G-code is only right for the pivot and the lengths of the tools in the settings. Try \
+                 it in the air first."
+            }
+            Profile::Mill if sliced_is_turned => {
+                "Open it in the program of your machine. Set the origin of X, Y and Z where the rotary \
+                 axes meet, and not on the material, and all rotary axes to zero. Keep the clamps out of \
+                 the way and stay near the machine."
+            }
             Profile::Mill => {
                 "Open it in the program of your machine. Set the origin where the settings say and Z = 0 \
                  on top of the material, keep the clamps out of the way and stay near the machine."
             }
         };
         ui.label(RichText::new(tr(text)).small().color(theme::MUTED));
+        let mill = &studio.settings().mill;
+        if sliced_is_turned && mill.machine.controller == Controller::Printhor {
+            warning(
+                ui,
+                "Only use it with a firmware that has these rotary axes. Another one ignores them, and the tool \
+                 hits the part.",
+            );
+        }
     } else {
         if studio.result().is_some() {
             let text = match studio.settings().profile {
@@ -1214,8 +1253,10 @@ fn totals(ui: &mut Ui, sliced: &Sliced) {
                 found.left_height_mm
             );
             fact(ui, "Material left over", tr(&left));
-            let hidden = format!("{:.2} cm³", found.unreachable_mm3 / 1000.0);
-            fact(ui, "Out of reach from above", hidden);
+            if let Some(hidden) = found.unreachable_mm3 {
+                let hidden = format!("{:.2} cm³", hidden / 1000.0);
+                fact(ui, "Out of reach from above", hidden);
+            }
             let deepest = format!("{:.2} mm", found.deepest_cut_mm);
             fact(ui, "Deepest cut into the part", deepest);
         }

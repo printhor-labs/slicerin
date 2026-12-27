@@ -10,15 +10,16 @@ mod photos;
 mod pictures;
 mod planning;
 mod printability;
+mod tools;
 
 pub use advice::{
     Alternative, CompareAlternatives, Comparison, Estimate, Needs, NewPlacement, Orientation,
     SuggestOrientations, Suggestions,
 };
 pub use documents::{
-    AdjustSettings, ArrangeObjects, ChangeSettings, CreateDocument, Done, GetSettings, LayObject,
-    ListObjects, ObjectList, ObjectSummary, OpenJob, PlaceObject, RedoChange, RemoveObject,
-    RenameObject, SaveJob, SettingsResponse, TurnObject, UndoChange,
+    AdjustSettings, ArrangeBy, ArrangeObjects, ChangeSettings, CreateDocument, Done, GetSettings,
+    LayObject, ListObjects, ObjectList, ObjectSummary, OpenJob, PlaceObject, RedoChange,
+    RemoveObject, RenameObject, SaveJob, SettingsResponse, TurnObject, UndoChange,
 };
 pub(crate) use exchange::read_model;
 pub use exchange::{
@@ -46,6 +47,9 @@ pub use planning::{
     DiagnosticGroup, DiagnosticPlace, Occurrence, PlanId, PlanObjects, PlanSummary, PreparedPlan,
 };
 pub use printability::{CheckObject, Printability, PrintabilityIssue, PrintabilityName};
+pub use tools::{
+    ForgetTool, KeepTool, KeptTool, ListTools, NamedTool, ToolLibrary, ToolList, ToolPlace, UseTool,
+};
 
 use schemars::{JsonSchema, Schema, schema_for};
 use serde::Serialize;
@@ -152,6 +156,10 @@ const OPERATIONS: &[Entry] = &[
     entry::<GetSettings>(),
     entry::<ChangeSettings>(),
     entry::<AdjustSettings>(),
+    entry::<ListTools>(),
+    entry::<KeepTool>(),
+    entry::<UseTool>(),
+    entry::<ForgetTool>(),
     entry::<ImportModel>(),
     entry::<ExportModel>(),
     entry::<MakePhotoSheet>(),
@@ -186,8 +194,12 @@ You can make parts, change them and prepare their print.
 The setting `profile` chooses the machine: `printer`, `laser` (settings in `laser`) or `mill` (settings in \
 `mill`). Change it with `adjust_settings`, for example {\"changes\": {\"profile\": \"laser\"}}. A laser cuts flat \
 parts out of a sheet, best from an SVG or DXF drawing. A mill removes material from above only, and the \
-part must be reachable from there. Power, speeds and depths depend on the material and the machine: \
-never present the defaults as safe, and tell the user to try them on waste.
+part must be reachable from there. If the machine has rotary axes (axes, in the section rotary of `mill`), it also turns the part and mills \
+the sides that need it, found by itself; ask the user which axes there are, and whether they are in the table or in a head that tilts (place, in the same section): \
+a head also needs the measured height of its pivot (pivot_mm). For round or carved parts with overhangs, the finish \
+leaning (finish, in the section process of `mill`) goes around the part while the axes turn; it needs a ball end and takes longer to plan. Power, speeds and depths depend on the material and the machine: \
+never present the defaults as safe, and tell the user to try them on waste. The user may keep milling tools with \
+their speeds: look at `list_tools` before you ask for sizes, and put one into the settings with `use_tool`.
 To make a part, describe it to yourself with its main dimensions first, and ask the user about those \
 that are missing and matter. Then use `create_object` with a recipe: named parameters for the \
 dimensions that may change, and one step for each feature, with a name that the user would \

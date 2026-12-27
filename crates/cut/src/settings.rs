@@ -2,7 +2,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use slicerin_cam::settings::{InvalidSetting, check};
+use slicerin_cam::settings::{Controller, InvalidSetting, check};
 use slicerin_kernel::{Bounds3, MotionLimits, Point3, Vec3};
 use slicerin_motion::{Head, Machine};
 
@@ -35,6 +35,8 @@ pub struct LaserMachine {
     pub max_speed_z_mm_s: f64,
     /// Largest acceleration, in mm/s².
     pub max_acceleration_mm_s2: f64,
+    /// The program that runs in the machine.
+    pub controller: Controller,
     /// The number that means full power for the controller: the setting `$30` of GRBL.
     pub full_power: f64,
     /// Whether the controller understands arcs (G2 and G3).
@@ -109,6 +111,7 @@ impl Default for LaserMachine {
             max_speed_xy_mm_s: 150.0,
             max_speed_z_mm_s: 5.0,
             max_acceleration_mm_s2: 1000.0,
+            controller: Controller::Grbl,
             full_power: 1000.0,
             arcs: true,
         }

@@ -116,3 +116,41 @@ fn a_cancelled_request_gets_no_answer() {
     assert!(child.wait().unwrap().success());
     fs::remove_dir_all(folder).unwrap();
 }
+
+/// Starts the program, uses one tool and returns the answer.
+fn use_once(folder: &PathBuf, name: &str, arguments: &Value) -> Value {
+    let mut child = Command::new(PROGRAM)
+        .arg("--folder")
+        .arg(folder)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut answers = BufReader::new(child.stdout.take().unwrap()).lines();
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } } });
+    let call = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": name, "arguments": arguments } });
+    writeln!(input, "{hello}\n{call}").unwrap();
+    answers.next().unwrap().unwrap();
+    let answer = serde_json::from_str(&answers.next().unwrap().unwrap()).unwrap();
+    drop(input);
+    child.wait().unwrap();
+    answer
+}
+
+#[test]
+fn tools_are_still_there_after_a_restart() {
+    let folder = folder("tools");
+    let keep = json!({ "name": "6 mm", "place": "cutter" });
+    let kept = use_once(&folder, "keep_tool", &keep);
+    assert_eq!(kept["result"]["isError"], false, "{kept}");
+    assert!(folder.join("slicerin-tools.json").exists());
+    let list = use_once(&folder, "list_tools", &json!({}));
+    assert_eq!(
+        list["result"]["structuredContent"]["tools"][0]["name"],
+        "6 mm"
+    );
+    fs::remove_dir_all(folder).unwrap();
+}

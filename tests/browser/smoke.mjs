@@ -345,6 +345,16 @@ async function main(browser, server) {
     await run(`${named(name)}.dispatchEvent(new Event("change"))`);
     await sleep(200);
   };
+  const writeLayer = (layer) => writeField("Layer", layer);
+  const writeField = async (name, value) => {
+    await run(`(() => {
+      const field = ${named(name)};
+      field.focus();
+      field.value = "${value}";
+      field.dispatchEvent(new Event("change"));
+    })()`);
+    await sleep(200);
+  };
   const pressNamed = async (name) => {
     await showText(true);
     await useNamed(name);
@@ -520,13 +530,7 @@ async function main(browser, server) {
   await showText(true);
   await until(() => run(`Boolean(${named("Layer")})`), "there is a field for the layer");
   // The field has a number already, so it is replaced.
-  await run(`(() => {
-    const field = ${named("Layer")};
-    field.focus();
-    field.value = "12";
-    field.dispatchEvent(new Event("change"));
-  })()`);
-  await sleep(200);
+  await writeLayer("12");
   await showText(false);
   await pressNamed("Real model below");
   await pressNamed("Path");
@@ -718,6 +722,76 @@ async function main(browser, server) {
   const sliced = await use("slice_objects");
   check(sliced.result.report.duration_s === times[0], "an assistant slices, and gets the same time");
   await picture("assistant");
+
+  // A mill that turns the part: the angles also go from the workers to the page.
+  const rotary = { profile: "mill", mill: {
+    machine: { max_height_mm: 200 }, rotary: { axes: "ac" },
+    cutter: { diameter_mm: 6, length_mm: 60, cutting_length_mm: 40 } } };
+  const crossed = { steps: [
+    { name: "block", do: { add: { shape: { box: { size_mm: [40, 30, 24] } } } } },
+    { name: "hole", do: { remove: { shape: { cylinder: { radius_mm: 5, height_mm: 80 } },
+      turn: [{ axis: [1, 0, 0], angle_rad: "pi / 2" }], at_mm: [0, 40, 12] } } } ] };
+  await use("remove_object", { object });
+  await use("adjust_settings", { changes: rotary });
+  await use("create_object", { name: "crossed", recipe: crossed });
+  await run("document.getElementById('app').focus()");
+  await press("Enter", "Enter", 13);
+  await says("The G-code is ready");
+  await press("s", "KeyS", 83);
+  const turned = (await downloaded("crossed.gcode")).toString();
+  check(turned.includes("\nG0 A0 C0\n") && turned.includes("\nG0 A90 C180\n"), "a part is turned to mill its side");
+  await showText(true);
+  const advice = () => run(`document.getElementById("text").innerText`);
+  await until(async () => (await advice()).includes("where the rotary axes meet, and not on the material"), "the advice for rotary axes");
+  check(!(await advice()).includes("Z = 0 on top"), "the page says where the origin is if the part is turned");
+  // The page has the same name as the button, which comes later. The path starts at the first side.
+  await run(`[...document.querySelectorAll("#interface button")].filter((one) => one.textContent === "Path").at(-1).click()`);
+  await sleep(200);
+  await writeLayer("2");
+  await until(() => run(`/A 90\\.0° C 180\\.0°/.test(document.getElementById("text").innerText)`), "the path shows the angles");
+  await examine("the path of a part that is turned");
+  await showText(false);
+  await picture("turned");
+
+  // The same machine goes around a part with an overhang while the table turns.
+  await showText(false);
+  const leaning = { profile: "mill", mill: {
+    machine: { max_height_mm: 200 }, rotary: { axes: "ac" },
+    cutter: { diameter_mm: 6, length_mm: 60, cutting_length_mm: 30 },
+    finisher: { diameter_mm: 3, corner_radius_mm: 1.5, length_mm: 60, cutting_length_mm: 30 },
+    process: { finish: "leaning", scallop_mm: 0.1 } } };
+  const spool = { steps: [{ name: "body", do: { add: { shape: { revolution: { outline: { polygon: {
+    points_mm: [[0, 0], [10, 0], [10, 4], [7, 7], [10, 10], [10, 12], [0, 12]] } } } } } } }] };
+  const [old] = (await use("list_objects", {})).result.objects;
+  await use("remove_object", { object: old.object ?? old.id });
+  await use("adjust_settings", { changes: leaning });
+  await use("create_object", { name: "spool", recipe: spool });
+  await run("document.getElementById('app').focus()");
+  const began = Date.now();
+  await press("Enter", "Enter", 13);
+  await says("The G-code is ready");
+  const followed = Date.now();
+  await run("window.pauses_seen.longest = 0");
+  console.log(`   five axes: ${((Date.now() - began) / 1000).toFixed(1)} s`);
+  await press("s", "KeyS", 83);
+  const leaned = (await downloaded("spool.gcode")).toString();
+  check(/\nG93 [^]*\nG1 X\S+ Y\S+ (Z\S+ )?(A\S+ )?C\S+ F[^]*\nG94 /.test(leaned), "all five axes move together");
+  await run(`[...document.querySelectorAll("#interface button")].filter((one) => one.textContent === "Path").at(-1)?.click()`);
+  await sleep(300);
+  await showText(true);
+  await examine("the path of a tool that leans");
+  // The last side is what is cut while the axes turn. The scene follows the material without holding up the page.
+  const [leaningSide] = (await run(`document.getElementById("text").innerText`)).match(/(?<=of )\d+(?!\S)/) ?? ["4"];
+  await writeLayer(leaningSide);
+  await writeField("Time", "120");
+  await showText(false);
+  await settled();
+  const { longest: pause } = await run("window.pauses_seen");
+  console.log(`   the material of five axes: there after ${((Date.now() - followed) / 1000).toFixed(1)} s, the longest pause ${pause.toFixed(0)} ms`);
+  check(pause < 250, "the page answers while the scene follows the material");
+  await picture("leaning");
+  for (let i = 0; i < 3; i += 1) await use("undo_change", {});
+  for (let i = 0; i < 3; i += 1) await use("undo_change", {});
 
   await send("Fetch.enable", { patterns: [{ urlPattern: "https://api.anthropic.com/*" }] });
   const recipe = { parameters: { width: 30 }, steps: [

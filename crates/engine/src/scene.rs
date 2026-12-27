@@ -11,6 +11,7 @@ use crate::document::Placed;
 use crate::error::OperationError;
 use crate::milled::Milled;
 use crate::operations::{Occurrence, PlanId, PlanSummary, Report};
+use crate::removal::Turned;
 use crate::session::Session;
 use crate::settings::WorkSpace;
 use crate::view::{Change, Movement, Preview};
@@ -51,7 +52,7 @@ pub struct ScenePlan {
 }
 
 /// The first number of the data. Another one means another version of the program.
-const VERSION: u32 = 1;
+const VERSION: u32 = 3;
 
 /// The data as it is written.
 #[derive(Serialize, Deserialize)]
@@ -79,6 +80,7 @@ struct WrittenPlan {
     changes: Vec<Change>,
     instants: Vec<Instant>,
     milled: Option<(Vec<f64>, Vec<f32>)>,
+    turned: Option<(Vec<f64>, Vec<f32>)>,
 }
 
 impl Session {
@@ -183,6 +185,7 @@ impl ScenePlan {
             changes: preview.changes.clone(),
             instants: preview.clock.instants.clone(),
             milled: preview.milled.as_ref().map(Milled::to_lists),
+            turned: preview.turned.as_ref().map(Turned::to_lists),
         }
     }
 }
@@ -204,6 +207,10 @@ impl WrittenPlan {
                 },
                 milled: match self.milled {
                     Some((numbers, lines)) => Some(Milled::from_lists(&numbers, &lines)?),
+                    None => None,
+                },
+                turned: match self.turned {
+                    Some((numbers, axes)) => Some(Turned::from_lists(&numbers, &axes)?),
                     None => None,
                 },
             },

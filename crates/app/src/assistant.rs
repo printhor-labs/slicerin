@@ -6,8 +6,8 @@
 
 use serde_json::{Value, json};
 use slicerin_engine::{
-    DrawLayer, DrawObjects, Effect, GetRecipe, GetSettings, InspectObject, ListObjects, Operation,
-    catalogue,
+    DrawLayer, DrawObjects, Effect, GetRecipe, GetSettings, InspectObject, ListObjects, ListTools,
+    Operation, catalogue,
 };
 
 /// The tool that does what the button for slicing does.
@@ -102,12 +102,14 @@ pub fn chat_tools() -> Vec<Tool> {
     tools
 }
 
-/// Tools that only look up what is known, whatever the size of the models is.
-const QUICK: [&str; 4] = [
+/// Tools that only look up what is known, whatever the size of the models is. The workers have no library of
+/// tools.
+const QUICK: [&str; 5] = [
     GetRecipe::NAME,
     GetSettings::NAME,
     InspectObject::NAME,
     ListObjects::NAME,
+    ListTools::NAME,
 ];
 
 /// Whether a tool may take so long, at least for large models, that the interface cannot wait for

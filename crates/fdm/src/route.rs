@@ -245,7 +245,8 @@ impl<'a> Route<'a> {
                 Step::Travel(travel) => rest -= travel.curve.length(LENGTH_ACCURACY) / travel.speed,
                 Step::Work(work) => beads.push((work.speed, work.curve.length(LENGTH_ACCURACY))),
                 Step::Event(Event::Retract | Event::Prime) => rest -= retraction,
-                Step::Event(_) => {}
+                // A printer never moves like this.
+                Step::Lean(_) | Step::Event(_) => {}
             }
         }
         beads.sort_by(|a, b| b.0.total_cmp(&a.0));

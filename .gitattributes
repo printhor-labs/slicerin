@@ -1,0 +1,5 @@
+# The statistics of languages on GitHub only count the code: Rust and JavaScript.
+* -linguist-detectable
+*.rs linguist-detectable
+*.js linguist-detectable
+*.mjs linguist-detectable

@@ -4,6 +4,8 @@
 (() => {
 // Many boards start again when the port opens, and are not listening until then.
 const STARTING = 2500;
+// How often the program may ask the machine where it is.
+const TICK = 250;
 let port = null;
 let reader = null;
 // Ends when nobody reads the port any more. Only then it can be closed.
@@ -11,6 +13,7 @@ let reading = Promise.resolve();
 let writing = Promise.resolve();
 // Tells whether something that comes late still belongs to this connection.
 let turn = 0;
+let clock = 0;
 
 async function release(old, oldReader, before, read) {
   // The last bytes, such as those that turn off the heaters, go first.
@@ -22,13 +25,15 @@ async function release(old, oldReader, before, read) {
 
 function close() {
   turn += 1;
+  clearInterval(clock);
   const closed = release(port, reader, writing, reading);
   port = reader = null;
   reading = Promise.resolve();
   writing = closed;
 }
 
-// Calls `heard` with the bytes of the printer, and once without any when it had the time to start.
+// Calls `heard` with the bytes of the printer, once with `null` when it had the time to start, and from
+// then on regularly with `true`, because time passes.
 // Calls `ended` with the reason if the connection cannot begin or ends by itself.
 async function open(baudRate, heard, ended) {
   close();
@@ -49,7 +54,11 @@ async function open(baudRate, heard, ended) {
     return;
   }
   port = chosen;
-  setTimeout(() => { if (mine === turn) heard(null); }, STARTING);
+  setTimeout(() => {
+    if (mine !== turn) return;
+    heard(null);
+    clock = setInterval(() => heard(true), TICK);
+  }, STARTING);
   reading = read(chosen, mine, heard);
   await reading;
   if (mine !== turn) return;

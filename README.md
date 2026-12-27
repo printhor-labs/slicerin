@@ -2,7 +2,9 @@
 ![CI](https://github.com/printhor-labs/slicerin/actions/workflows/ci.yml/badge.svg)
 [![Coverage Status](https://coveralls.io/repos/github/printhor-labs/slicerin/badge.svg?branch=main)](https://coveralls.io/github/printhor-labs/slicerin?branch=main)
 [![Slicerin](https://img.shields.io/badge/Slicerin-open-blue.svg)](https://printhor-labs.github.io/slicerin/)
-![Status: beta](https://img.shields.io/badge/Status-beta-f5b84b.svg)
+![FDM: beta](https://img.shields.io/badge/FDM-beta-f5b84b.svg)
+![Laser: alpha](https://img.shields.io/badge/Laser-alpha-e05d44.svg)
+![CNC: alpha](https://img.shields.io/badge/CNC-alpha-e05d44.svg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 <p align="center">
@@ -14,7 +16,7 @@
 <h5><p align="center"><i>If you are using this product or like the project, please <a href="https://github.com/printhor-labs/slicerin/stargazers">★</a> this repository to show your support! 🤩</i></p></h5>
 
 > [!WARNING]
-> **Slicerin is a beta.** It can still fail while it runs, and no part has been printed, cut or milled with it yet. Save your work often,
+> **Slicerin is a beta for 3D printing (FDM), and an alpha for lasers and CNC milling.** It can still fail while it runs, and no part has been printed, cut or milled with it yet. Save your work often,
 > look at the layers and check the G-code before you print, and never leave the machine alone. It comes without any
 > warranty.
 
@@ -29,7 +31,15 @@ Please consider supporting printhor-lab with a donation
   <img src="https://liberapay.com/assets/widgets/donate.svg" alt="Liberapay">
 </a>
 
-**Status: early development.** The web app and the command line turn STL and 3MF files, and point clouds of scanners, into G-code for printers with Marlin, Klipper or Printhor, and these files or SVG and DXF drawings into G-code for lasers and milling machines with GRBL. See
+## Status
+
+| Machine | Status |
+|---|---|
+| FDM (3D printing) | Beta |
+| Laser | Alpha |
+| CNC (milling) | Alpha |
+
+The web app and the command line turn STL and 3MF files, and point clouds of scanners, into G-code for printers with Marlin, Klipper or Printhor, and these files or SVG and DXF drawings into G-code for lasers and milling machines with GRBL. See
 [ROADMAP.md](ROADMAP.md) for the plan, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and
 [docs/decisions](docs/decisions) for the reasons behind it.
 
@@ -170,8 +180,9 @@ settings of that machine, and those of the others are kept. The last page calcul
 - A **laser** follows the lines of an SVG or DXF drawing, or the outline of a flat part. Closed lines are cut, open lines are drawn on the surface, and
   areas with a colour inside are cut or, with `filled` = `engrave`, filled with lines.
 - A **milling machine** removes everything around the part, level by level, and a second cutter can finish slopes. Z = 0 is the top of the
-  material, and `origin` says where X and Y begin. The whole program is simulated first: it is not written if a tool would hit
-  the part or the material. The scene shows the material and the tool at each moment, and in colours how the result differs from
+  material, and `origin` says where X and Y begin. With `clearing` = `adaptive` the load of the cutter
+  stays even. The page "Tools" keeps your cutters with their speeds for other projects. The whole program is simulated first: it is
+  not written if a tool would hit the part or the material. The scene shows the material and the tool at each moment, and in colours how the result differs from
   the part.
 
 The command line does the same with the setting `profile`:
@@ -181,8 +192,59 @@ echo '{ "profile": "laser" }' > laser.json
 slicerin slice sign.svg --settings laser.json -o sign.gcode
 ```
 
-The G-code is for GRBL. It is downloaded and sent with another program. **No real machine has run it yet**, and the values at first are only
-a start for soft material: use those for your material and your cutter, and try the program with the beam off or in the air.
+The G-code is for GRBL or Printhor (setting `controller`). Download it, or send it by USB with the card **Work by USB**, which also moves
+the machine by hand, sets the origin and waits when a tool must be changed. **No real machine has run it yet**, and the values at first are
+only a start for soft material: use those for your material and your cutter, and try the program with the beam off or in the air.
+
+If the machine has rotary axes, the part is also milled from its sides. Choose them in the settings:
+
+```sh
+cat > mill.json <<'JSON'
+{ "profile": "mill", "mill": {
+  "rotary": { "axes": "ac" }, "machine": { "max_height_mm": 200 },
+  "cutter": { "diameter_mm": 6, "length_mm": 60, "cutting_length_mm": 40 } } }
+JSON
+slicerin slice part.stl --settings mill.json -o part.gcode
+```
+
+`a` is a chuck about X, and `ac` and `bc` are tables that turn and tilt. Slicerin finds the sides that are needed and turns the part between them. The
+origin of the G-code is where the axes meet. The cutter must be long enough to go around the part
+from above; otherwise the program is refused, and the message says how long. The part stays on a foot of material, `foot_mm`, which you cut off at the end. This needs a
+controller with rotary axes, such as grblHAL or FluidNC; the original GRBL does not have them, and Printhor not yet.
+
+For round or carved parts, also with overhangs, all axes can move while the tool cuts. Set the finish to `leaning` and use a finisher with a ball end:
+
+```json
+{ "profile": "mill", "mill": {
+  "rotary": { "axes": "ac", "first_speed_deg_s": 30, "table_speed_deg_s": 60, "max_turns": 1 },
+  "machine": { "max_height_mm": 200 },
+  "cutter": { "diameter_mm": 6, "length_mm": 60, "cutting_length_mm": 30 },
+  "finisher": { "diameter_mm": 6, "corner_radius_mm": 3, "length_mm": 60, "cutting_length_mm": 30 },
+  "process": { "finish": "leaning", "scallop_mm": 0.05 } } }
+```
+
+The sides are milled first. Then the ball goes around the part and leans away from the wall, and passes farther away come first where too much is
+left. Tool and holder are checked against the part, the foot and the table between all positions. In this part of the G-code each movement has its time
+(`G93`). `max_turns` is how far the table may turn before it has to come back. Between the part and the foot stays a neck as high
+as the radius of the ball, so that the lower edge is finished too. Surfaces that are almost level or look down get parallel lines. The calculation takes from some seconds to minutes. The scene shows how the tool moves around the part and what is left of the material.
+
+If the head tilts the spindle, say so with `place`: `head_and_table` (it tilts by A or B, and the table turns by C) or `head` (it does both). Measure how far its axis is
+above the lower end of the holder, `pivot_mm`:
+
+```json
+{ "profile": "mill", "mill": {
+  "rotary": { "axes": "bc", "place": "head_and_table", "pivot_mm": 150 },
+  "machine": { "controller": "printhor", "bed_width_mm": 900, "bed_depth_mm": 900, "max_height_mm": 600 } } }
+```
+
+With `ram_diameter_mm` and `ram_height_mm`, the part of the head above the pivot, which does not tilt, is checked too.
+
+The origin of the G-code is then on the table, at its axis, for the tip of the tool with the head upright. Slicerin calculates where the linear axes have to be, so the
+controller must not compensate the pivot itself (no RTCP, `G43.4`). The lengths of the tools in the settings must be the real ones. The firmware Printhor
+does not have rotary axes yet and ignores them: by USB such a program is refused until the firmware announces them, and a file must not be run.
+
+Set `head_diameter_mm` and `head_height_mm` of the machine, so that the wide part of the spindle above the holder is checked too.
+Try it in the air first.
 
 ### Prime line
 
@@ -235,7 +297,9 @@ tried it yet. Please report what does not work.
 
 ### Printhor
 
-Choose the firmware **Printhor** for [Printhor](https://github.com/printhor-labs/printhor) 0.2.0 or later. It gets the commands of Marlin, and curves as `G5` where a program has them.
+Choose the firmware **Printhor** for [Printhor](https://github.com/printhor-labs/printhor) 0.2.0 or later. It gets the commands of Marlin.
+With **Bezier curves** (`machine.bezier_curves`), next to **Arcs** in the settings of the printer, chains of short movements become cubic
+curves, `G5`. The firmware needs its feature `with-beziers`. This has not been tried on a printer yet.
 
 ### Publish the web app
 

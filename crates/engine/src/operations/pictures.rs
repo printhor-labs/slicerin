@@ -219,7 +219,8 @@ impl Operation for DrawLayer {
         let is_here = |work: &&Work| (work.curve.end().z - top).abs() <= tolerance.grid;
         let works = plan.program.steps.iter().filter_map(|step| match step {
             Step::Work(work) => Some(work),
-            Step::Travel(_) | Step::Event(_) => None,
+            // Lines around a part that turns have no layer to draw them in.
+            Step::Travel(_) | Step::Lean(_) | Step::Event(_) => None,
         });
         let mut lines = Vec::new();
         let mut roles: Vec<Role> = Vec::new();

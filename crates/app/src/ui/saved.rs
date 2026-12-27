@@ -227,7 +227,7 @@ impl SavedPage {
 }
 
 /// Tells who cannot see the row to which settings a button belongs.
-fn named(button: egui::Response, action: &str, name: &str) -> egui::Response {
+pub(super) fn named(button: egui::Response, action: &str, name: &str) -> egui::Response {
     button.widget_info(|| {
         let text = format!("{} {name}", tr(action));
         egui::WidgetInfo::labeled(egui::Role::Button, true, text)

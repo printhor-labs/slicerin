@@ -16,9 +16,10 @@ Generation, interpretation and transmission of G-code for 3D printers, laser cut
 - `parse` reads the commands for printers that `write` produces and returns curves, volumes and events, in order to
   check a result independently.
 - `rehearse` derives a program without heat or filament, for a dry run.
-- `Stream` implements the dialogue with a printer over a serial line: numbered lines with a checksum, repetition of
-  damaged lines, pause, cancellation and alarms. It performs no input or output itself. The caller transports the
-  bytes, which makes it independent of the operating system and usable in a browser.
+- `Stream` implements the dialogue with a machine over a serial line, with the protocol of Marlin, Printhor or GRBL:
+  numbered lines with a checksum and their repetition, pause, cancellation, alarms, status and the origin of the work.
+  It performs no input or output itself. The caller transports the bytes, which makes it independent of the operating
+  system and usable in a browser.
 
 ## Installation
 
@@ -62,8 +63,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dialect: Dialect::Marlin,
         filament_diameter: 1.75,
         arcs: true,
+        splines: false,
         retraction: Retraction { length: 1.0, speed: 30.0 },
         full_power: 1000.0,
+        full_speed: 10_000.0,
         has_tool_changer: false,
         origin: Vec3::ZERO,
     };

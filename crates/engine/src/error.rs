@@ -142,6 +142,23 @@ pub enum OperationError {
         /// Most characters.
         limit: usize,
     },
+    /// The library does not have this tool.
+    #[error("there is no tool “{name}” in the library; {}", match &existing[..] {
+        [] => "it is empty".to_owned(),
+        names => format!("it has “{}”", names.join("”, “")),
+    })]
+    NoSuchTool {
+        /// The name.
+        name: String,
+        /// The names that exist.
+        existing: Vec<String>,
+    },
+    /// The library has a tool with this name.
+    #[error("there is a tool “{name}” already; use another name, or remove that one first")]
+    ToolExists {
+        /// The name.
+        name: String,
+    },
     /// The file could not be written.
     #[error("the file cannot be written: {0}")]
     Export(String),
@@ -171,6 +188,22 @@ pub enum OperationError {
     /// Some settings, or parts of a placement, are not valid.
     #[error("{}", lines(.0))]
     Settings(Vec<InvalidSetting>),
+    /// The objects do not fit next to each other on the bed.
+    #[error(
+        "the objects do not all fit on the bed of {width} x {depth} mm; use a smaller gap, or remove some of them"
+    )]
+    NoRoomToArrange {
+        /// Along X, in mm.
+        width: f64,
+        /// Along Y, in mm.
+        depth: f64,
+    },
+    /// An object is many times larger than the bed.
+    #[error("object {object} is far too large for the bed; make it smaller with `place_object`")]
+    TooLargeToArrange {
+        /// The object.
+        object: ObjectId,
+    },
     /// The file cannot be used.
     #[error(transparent)]
     Import(#[from] ImportError),

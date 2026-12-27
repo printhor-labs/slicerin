@@ -15,6 +15,7 @@
 //! - M. Held (1991), *On the Computational Geometry of Pocket Machining*,
 //!   [doi:10.1007/3-540-54103-9](https://doi.org/10.1007/3-540-54103-9)
 
+mod adaptive;
 mod finish;
 mod holes;
 mod plan;
@@ -24,6 +25,6 @@ mod way;
 
 pub use plan::{MillError, MillInput, MillPart, MillPlan, plan};
 pub use settings::{
-    CutterSettings, DrillSettings, FinishPattern, FinisherSettings, MillMachine, MillProcess,
-    MillSettings, StockSettings, WorkOrigin,
+    ClearingPattern, CutterSettings, DrillSettings, FinishPattern, FinisherSettings, MillMachine,
+    MillProcess, MillSettings, RotaryAxes, RotaryPlace, RotarySettings, StockSettings, WorkOrigin,
 };

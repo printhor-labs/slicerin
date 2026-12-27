@@ -7,14 +7,25 @@
 //! Lengths are in millimetres, times in seconds and temperatures in degrees Celsius.
 
 mod clock;
+mod leaning;
+mod material;
 mod program;
+mod ram;
 mod route;
 mod verify;
 
 pub use clock::{Clock, Instant, Timeline};
-pub use program::{Engagement, Event, Heater, Profile, Program, Role, Step, Tool, Travel, Work};
+pub use leaning::Leaning;
+pub use material::Material;
+pub use program::{
+    Counted, Engagement, Event, Heater, Lean, Profile, Program, Role, Step, Tilt, Tool, Travel,
+    Turn, Work,
+};
+pub use ram::{Ram, RamRoom};
 pub use route::Route;
-pub use verify::{Blank, CONTACT, Deposited, Head, Machine, Problem, Statistics, Verified, verify};
+pub use verify::{
+    Blank, CONTACT, Deposited, Head, Machine, Nose, Problem, Statistics, Verified, verify,
+};
 
 /// The examples of the README are tests too.
 #[cfg(doctest)]

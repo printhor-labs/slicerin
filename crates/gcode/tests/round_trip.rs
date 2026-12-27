@@ -41,11 +41,13 @@ fn settings(arcs: bool) -> Settings {
         dialect: Dialect::Marlin,
         filament_diameter: DIAMETER,
         arcs,
+        splines: false,
         retraction: Retraction {
             length: 1.0,
             speed: 30.0,
         },
         full_power: 1000.0,
+        full_speed: 10_000.0,
         has_tool_changer: false,
         origin: Vec3::ZERO,
     }
@@ -267,10 +269,11 @@ fn printhor_gets_splines() {
     };
     let tolerance = Tolerance::default();
     let verified = verify(&program, &machine(), &tolerance).unwrap();
-    let written = |dialect, arcs| {
+    let written = |dialect, splines| {
         let settings = Settings {
             dialect,
-            ..settings(arcs)
+            splines,
+            ..settings(true)
         };
         write(&verified, &settings, &tolerance).unwrap()
     };

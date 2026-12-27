@@ -2,9 +2,9 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use slicerin_cam::settings::{InvalidSetting, check};
-use slicerin_kernel::{Cutter, MotionLimits, Vec3};
-use slicerin_motion::Tool;
+use slicerin_cam::settings::{Controller, InvalidSetting, check};
+use slicerin_kernel::{Cutter, HeadAxes, MotionLimits, Point3, RotaryAxis, RotaryTable, Vec3};
+use slicerin_motion::{Counted, Nose, Ram, Tilt, Tool, Turn};
 
 /// Everything that milling depends on, apart from the part.
 ///
@@ -24,10 +24,92 @@ pub struct MillSettings {
     pub drill: DrillSettings,
     /// How to mill.
     pub process: MillProcess,
+    /// The axes that turn the material, to mill several sides.
+    pub rotary: RotarySettings,
+}
+
+/// The rotary axes of a machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RotaryAxes {
+    /// None. The part is only milled from above.
+    #[default]
+    None,
+    /// A chuck that turns about X. It holds the material at its left end, and reaches the sides that are
+    /// around X.
+    A,
+    /// A table that turns about Z (C), on a cradle that tilts about X (A).
+    Ac,
+    /// A table that turns about Z (C), on a cradle that tilts about Y (B).
+    Bc,
+}
+
+/// Which part of the machine has the rotary axes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RotaryPlace {
+    /// All of them are under the material. The spindle always points down.
+    #[default]
+    Table,
+    /// The head tilts the spindle with the first axis (A or B), and the material stands on a table that turns (C).
+    HeadAndTable,
+    /// The head tilts the spindle and turns it (C). The material does not move.
+    Head,
+}
+
+/// How the material is turned to mill it from several sides. The program finds the sides by itself. The
+/// axes stand still while the tool cuts, except with the finish `leaning`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RotarySettings {
+    /// The rotary axes of the machine. With any, the G-code has its origin where they meet, and the
+    /// middle of the material must be there too: on the axis of the chuck, or above the middle of the
+    /// table.
+    pub axes: RotaryAxes,
+    /// Which part of the machine has these axes. A head needs two axes, `ac` or `bc`. With a head, the origin of the
+    /// G-code is on the surface of the table, at the axis on which it turns or, if it does not turn, below the middle of
+    /// the material. It counts for the tip of the tool while the head is upright.
+    pub place: RotaryPlace,
+    /// How far the axis that tilts the head is above the lower end of the holder of the tool, in mm. Measure it: an
+    /// error here moves the tip as soon as the head tilts. It only matters for a head.
+    pub pivot_mm: f64,
+    /// Diameter of the part of the head above the pivot, which carries the rest and does not tilt, in mm. With it, the
+    /// program is refused if that part would hit the material or the table. Zero if you do not know it; then it is not
+    /// checked. It only matters for a head.
+    pub ram_diameter_mm: f64,
+    /// How far the lower end of that part is above the pivot, in mm. Negative if it is below.
+    pub ram_height_mm: f64,
+    /// The most sides that are milled, with the one that is up at first.
+    pub max_sides: u32,
+    /// Largest angle to which the cradle or the head tilts, in degrees. A cradle only tilts to one side, a head to both.
+    pub max_tilt_deg: f64,
+    /// How far the surface of the table is above the axis of the cradle, in mm. Negative if it is below. It does not
+    /// matter for a head.
+    pub table_height_mm: f64,
+    /// Diameter of the table or of the chuck, in mm. No tool may touch it. A head that tilts comes close to the table,
+    /// so a table that does not turn must count with all of its width.
+    pub holder_diameter_mm: f64,
+    /// How much material there is between the part and the table or the chuck, in mm. It stays, and holds
+    /// the part; cut it off at the end.
+    pub foot_mm: f64,
+    /// How many full turns the table, the chuck or the axis C of the head can make from its start in each direction. After these it
+    /// has to turn back. It only matters if the axes turn while the tool cuts.
+    pub max_turns: u32,
+    /// Highest speed of the first axis, the cradle, the chuck or the tilt of the head, in degrees each second.
+    pub first_speed_deg_s: f64,
+    /// Highest speed of the axis C, in degrees each second.
+    pub table_speed_deg_s: f64,
+    /// Highest acceleration of the rotary axes, in degrees each second squared.
+    pub acceleration_deg_s2: f64,
+    /// Whether the first axis turns the other way. Without it, a positive angle turns the material, or the head if it
+    /// has this axis, counter-clockwise when the axis points at you.
+    pub reverse_first: bool,
+    /// Whether the axis C turns the other way.
+    pub reverse_table: bool,
 }
 
 /// Where the coordinates of the G-code begin. The user sets the origin of the machine there. Z = 0 is
-/// always the top of the material.
+/// the top of the material. With rotary axes this does not count: the origin is where they meet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkOrigin {
@@ -56,10 +138,17 @@ pub struct MillMachine {
     pub max_speed_z_mm_s: f64,
     /// Largest acceleration, in mm/s².
     pub max_acceleration_mm_s2: f64,
+    /// The program that runs in the machine.
+    pub controller: Controller,
     /// Highest speed of the spindle, in turns per minute.
     pub max_spindle_rpm: f64,
     /// How long the machine waits until the spindle has its speed, in seconds.
     pub spindle_start_s: f64,
+    /// Diameter of the wide part of the spindle above the holder, with all that moves with it, in mm. With it, the
+    /// program is refused if that part would hit something. Zero if you do not know it; then it is not checked.
+    pub head_diameter_mm: f64,
+    /// How far that part is above the lower end of the holder, in mm.
+    pub head_height_mm: f64,
     /// Whether the machine changes its tools by itself (M6). Otherwise it stops and waits.
     pub tool_changer: bool,
     /// Whether to turn the coolant or the air on (M8).
@@ -158,6 +247,18 @@ pub struct DrillSettings {
     pub peck_mm: f64,
 }
 
+/// How the material inside an area is removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearingPattern {
+    /// Lines at a constant distance. The first one and the corners load the whole cutter.
+    #[default]
+    Rings,
+    /// The cutter always turns so that no more of it is in the material than on a straight line with this
+    /// step over. This allows deeper passes. Slots about as wide as the cutter still load all of it.
+    Adaptive,
+}
+
 /// How the final surface is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +272,10 @@ pub enum FinishPattern {
     Parallel,
     /// Both.
     Both,
+    /// Lines around the part, also below overhangs, while the rotary axes turn all the time and the tool
+    /// leans away from the wall. It needs rotary axes and a finisher with a ball end. Next to the foot, a strip
+    /// as high as the radius of the ball keeps the allowance.
+    Leaning,
 }
 
 /// How to mill.
@@ -194,12 +299,27 @@ pub struct MillProcess {
     pub tab_width_mm: f64,
     /// Height of each bridge, in mm.
     pub tab_height_mm: f64,
+    /// How the material inside an area is removed.
+    pub clearing: ClearingPattern,
     /// How the final surface is made.
     pub finish: FinishPattern,
     /// How much material the first cutter leaves on the walls for the finish, in mm.
     pub allowance_mm: f64,
     /// Height of the ridges between two lines of the finish, in mm.
     pub scallop_mm: f64,
+    /// Smallest angle between the tool and the surface normal for the finish `leaning`, in degrees. The tip
+    /// of a ball does not turn fast enough to cut.
+    pub lead_angle_deg: f64,
+}
+
+impl MillMachine {
+    /// The spindle above the holder, if its size is known.
+    pub(crate) fn nose(&self) -> Option<Nose> {
+        (self.head_diameter_mm > 0.0).then(|| Nose {
+            radius: self.head_diameter_mm / 2.0,
+            height: self.head_height_mm,
+        })
+    }
 }
 
 impl Default for MillMachine {
@@ -212,13 +332,140 @@ impl Default for MillMachine {
             max_speed_xy_mm_s: 50.0,
             max_speed_z_mm_s: 15.0,
             max_acceleration_mm_s2: 200.0,
+            controller: Controller::Grbl,
             max_spindle_rpm: 24_000.0,
             spindle_start_s: 3.0,
+            head_diameter_mm: 0.0,
+            head_height_mm: 30.0,
             tool_changer: false,
             coolant: false,
             arcs: true,
             origin: WorkOrigin::StockCorner,
         }
+    }
+}
+
+impl Default for RotarySettings {
+    fn default() -> Self {
+        Self {
+            axes: RotaryAxes::None,
+            place: RotaryPlace::Table,
+            pivot_mm: 150.0,
+            ram_diameter_mm: 0.0,
+            ram_height_mm: 0.0,
+            max_sides: 6,
+            max_tilt_deg: 110.0,
+            table_height_mm: 0.0,
+            holder_diameter_mm: 80.0,
+            foot_mm: 15.0,
+            max_turns: 1,
+            first_speed_deg_s: 30.0,
+            table_speed_deg_s: 60.0,
+            acceleration_deg_s2: 300.0,
+            reverse_first: false,
+            reverse_table: false,
+        }
+    }
+}
+
+impl RotarySettings {
+    /// Which axes a head has, or `None` if they are all under the material.
+    pub(crate) fn head(&self) -> Option<HeadAxes> {
+        match self.place {
+            RotaryPlace::Table => None,
+            RotaryPlace::HeadAndTable => Some(HeadAxes::First),
+            RotaryPlace::Head => Some(HeadAxes::All),
+        }
+    }
+
+    /// The part of the head that does not tilt, if there is one and its size is known.
+    pub(crate) fn ram(&self) -> Option<Ram> {
+        (self.head().is_some() && self.ram_diameter_mm > 0.0).then(|| Ram {
+            radius: self.ram_diameter_mm / 2.0,
+            height: self.ram_height_mm,
+        })
+    }
+
+    /// How the controller counts the angles, for A, B and C. An axis in the head turns the other way, because the plan
+    /// turns the material below a tool that stands still.
+    pub(crate) fn counted(&self) -> [Option<Counted>; 3] {
+        let of = |angle, is_reversed| Some(Counted { angle, is_reversed });
+        let is_in_head = [self.head().is_some(), self.head() == Some(HeadAxes::All)];
+        let first = of(0, self.reverse_first != is_in_head[0]);
+        let second = of(1, self.reverse_table != is_in_head[1]);
+        match self.axes {
+            RotaryAxes::None => [None; 3],
+            RotaryAxes::A => [first, None, None],
+            RotaryAxes::Ac => [first, None, second],
+            RotaryAxes::Bc => [None, first, second],
+        }
+    }
+
+    /// The axes with their limits, or `None` without any.
+    pub(crate) fn table(&self) -> Option<RotaryTable> {
+        self.table_with(f64::from(self.max_turns))
+    }
+
+    /// The same axes, but the table or the chuck goes on without an end.
+    pub(crate) fn endless_table(&self) -> Option<RotaryTable> {
+        self.table_with(1e4)
+    }
+
+    fn table_with(&self, turns: f64) -> Option<RotaryTable> {
+        let turning = [-360.0 * turns, 360.0 * turns].map(f64::to_radians);
+        let most = self.max_tilt_deg.to_radians();
+        let tilting = [if self.head().is_some() { -most } else { 0.0 }, most];
+        let double = |tilt: Vec3| {
+            let axes = [
+                RotaryAxis::new(tilt, tilting)?,
+                RotaryAxis::new(Vec3::Z, turning)?,
+            ];
+            Some(RotaryTable::Double(axes))
+        };
+        match self.axes {
+            RotaryAxes::None => None,
+            RotaryAxes::A => RotaryAxis::new(Vec3::X, turning).map(RotaryTable::Single),
+            RotaryAxes::Ac => double(Vec3::X),
+            RotaryAxes::Bc => double(Vec3::Y),
+        }
+    }
+
+    /// The position of the axes that turns a direction up. The angles are rounded to what the G-code
+    /// has, and the position is that of the rounded ones.
+    pub(crate) fn turn_for(
+        &self,
+        table: &RotaryTable,
+        direction: Vec3,
+        center: Point3,
+    ) -> Option<Turn> {
+        let degrees = table.angles_for(direction).first()?.map(|angle| {
+            // Without a negative zero.
+            (angle.to_degrees() * 1000.0).round() / 1000.0 + 0.0
+        });
+        if self.axes == RotaryAxes::None {
+            return None;
+        }
+        let angles = degrees.map(f64::to_radians);
+        let written = |counted: Counted| {
+            let angle = degrees[counted.angle];
+            if counted.is_reversed {
+                0.0 - angle
+            } else {
+                angle
+            }
+        };
+        Some(Turn {
+            angles: self.counted().map(|counted| counted.map(written)),
+            tilt: self.head().map(|axes| Tilt {
+                table: *table,
+                angles,
+                axes,
+                to_holder: self.pivot_mm,
+                ram: self.ram(),
+            }),
+            rotation: table.rotation(angles),
+            center,
+        })
     }
 }
 
@@ -293,9 +540,11 @@ impl Default for MillProcess {
             tabs: 4,
             tab_width_mm: 5.0,
             tab_height_mm: 1.5,
+            clearing: ClearingPattern::Rings,
             finish: FinishPattern::None,
             allowance_mm: 0.3,
             scallop_mm: 0.02,
+            lead_angle_deg: 15.0,
         }
     }
 }
@@ -361,6 +610,7 @@ impl MillSettings {
         const LARGE: f64 = 10_000.0;
         let (machine, stock, process) = (&self.machine, &self.stock, &self.process);
         let (cutter, finisher, drill) = (&self.cutter, &self.finisher, &self.drill);
+        let rotary = &self.rotary;
         let fastest = machine.max_spindle_rpm.clamp(1.0, 1e6);
         let half = |diameter: f64| (diameter / 2.0).max(0.0);
         #[rustfmt::skip]
@@ -373,6 +623,8 @@ impl MillSettings {
             ("mill.machine.max_acceleration_mm_s2", machine.max_acceleration_mm_s2, 1.0, 1e6),
             ("mill.machine.max_spindle_rpm", machine.max_spindle_rpm, 1.0, 1e6),
             ("mill.machine.spindle_start_s", machine.spindle_start_s, 0.0, 600.0),
+            ("mill.machine.head_diameter_mm", machine.head_diameter_mm, 0.0, 1000.0),
+            ("mill.machine.head_height_mm", machine.head_height_mm, 0.0, 1000.0),
             ("mill.stock.side_margin_mm", stock.side_margin_mm, 0.0, LARGE),
             ("mill.stock.top_margin_mm", stock.top_margin_mm, 0.0, 1000.0),
             ("mill.cutter.diameter_mm", cutter.diameter_mm, 0.2, 100.0),
@@ -408,6 +660,19 @@ impl MillSettings {
             ("mill.process.tab_height_mm", process.tab_height_mm, 0.1, 100.0),
             ("mill.process.allowance_mm", process.allowance_mm, 0.0, 10.0),
             ("mill.process.scallop_mm", process.scallop_mm, 0.001, 1.0),
+            ("mill.rotary.pivot_mm", rotary.pivot_mm, 0.0, 2000.0),
+            ("mill.rotary.ram_diameter_mm", rotary.ram_diameter_mm, 0.0, 2000.0),
+            ("mill.rotary.ram_height_mm", rotary.ram_height_mm, -1000.0, 1000.0),
+            ("mill.rotary.max_sides", f64::from(rotary.max_sides), 1.0, 40.0),
+            ("mill.rotary.max_tilt_deg", rotary.max_tilt_deg, 0.0, 180.0),
+            ("mill.rotary.table_height_mm", rotary.table_height_mm, -1000.0, 1000.0),
+            ("mill.rotary.holder_diameter_mm", rotary.holder_diameter_mm, 1.0, 2000.0),
+            ("mill.rotary.foot_mm", rotary.foot_mm, 1.0, 500.0),
+            ("mill.rotary.max_turns", f64::from(rotary.max_turns), 1.0, 1000.0),
+            ("mill.rotary.first_speed_deg_s", rotary.first_speed_deg_s, 0.1, LARGE),
+            ("mill.rotary.table_speed_deg_s", rotary.table_speed_deg_s, 0.1, LARGE),
+            ("mill.rotary.acceleration_deg_s2", rotary.acceleration_deg_s2, 1.0, 1e6),
+            ("mill.process.lead_angle_deg", process.lead_angle_deg, 0.0, 45.0),
         ];
         check(checks)
     }

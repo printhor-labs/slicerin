@@ -446,21 +446,26 @@ impl Host for Browser {
     fn connect_printer(&mut self, printer: Printer, baud_rate: u32) {
         self.printer = Some(printer.clone());
         let (outbox, listener) = (self.outbox.clone(), printer.clone());
-        // Nothing means that the printer had the time to start.
+        // Nothing means that the printer had the time to start, and `true` that time passes.
         let heard = Closure::<dyn FnMut(JsValue)>::new(move |bytes: JsValue| {
             listener.with(|stream| match bytes.dyn_ref::<Uint8Array>() {
                 Some(bytes) => stream.receive(&bytes.to_vec()),
+                None if bytes.is_truthy() => stream.tick(),
                 None => stream.greet(),
             });
             feed(&listener);
             outbox.wake();
         });
         let outbox = self.outbox.clone();
+        let is_grbl = printer.is_grbl();
         let ended = Closure::<dyn FnMut(JsValue)>::new(move |reason: JsValue| {
             let reason = reason.as_string().unwrap_or_default();
             tracing::warn!(reason, "the connection to the printer ended");
             let text = match reason.as_str() {
                 "NotFoundError" => "No printer was chosen.",
+                "lost" if is_grbl => {
+                    "The connection to the machine was lost. It may still move, and its tool may still be on: check it now."
+                }
                 "lost" => {
                     "The connection to the printer was lost. Its heaters may still be on: check it now."
                 }

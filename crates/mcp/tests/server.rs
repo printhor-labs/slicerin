@@ -550,3 +550,17 @@ fn an_older_client_says_in_the_handshake_that_it_shows_pages() {
         assert_eq!(tools.contains("read_view"), expected);
     }
 }
+
+#[test]
+fn a_tool_is_only_forgotten_if_the_user_agrees() {
+    let mut client = Client::new();
+    client.use_tool("keep_tool", json!({ "name": "6 mm", "place": "cutter" }));
+    let error = client.refusal("forget_tool", json!({ "name": "6 mm" }));
+    assert!(error.contains("cannot ask"), "{error}");
+    let list = client.use_tool("list_tools", json!({}));
+    assert_eq!(list["tools"][0]["tool"]["cutter"]["number"], 1);
+    client.capabilities = json!({ "elicitation": {} });
+    let asked = client.call("forget_tool", json!({ "name": "6 mm" }));
+    let question = asked["inputRequests"]["approval"]["params"]["message"].as_str();
+    assert!(question.unwrap().contains("Remove a tool"));
+}

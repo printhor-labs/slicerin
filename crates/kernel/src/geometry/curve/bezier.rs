@@ -2,7 +2,7 @@
 
 use super::algorithms::{self, ControlPolygon, Piece, Subdivide};
 use super::{Curve, Nurbs, PlanarCurve, Sample, VectorOf};
-use crate::primitives::{Bounds2, Point, Point2, Vec2};
+use crate::primitives::{Bounds2, Point, Point2, Vec2, Vector};
 use serde::{Deserialize, Serialize};
 
 /// A cubic Bézier curve: it starts at the first control point, ends at the last,
@@ -57,6 +57,37 @@ impl<P: Point> Bezier<P> {
     pub fn to_nurbs(&self) -> Nurbs<P> {
         let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
         Nurbs::unchecked(3, knots, self.points.to_vec(), vec![1.0; 4])
+    }
+
+    /// A bound of how many times faster the fastest place is than the slowest one, when the parameter
+    /// advances evenly. It is infinite if the curve may stop or turn back.
+    ///
+    /// With the sides `d₀`, `d₁` and `d₂` of the control polygon, the derivative is
+    /// `3 [(1-t)² d₀ + 2(1-t) t d₁ + t² d₂]`. The square of its length is a polynomial of degree 4, with
+    /// the Bernstein coefficients `d₀²`, `d₀·d₁`, `(d₀·d₂ + 2 d₁²) / 3`, `d₁·d₂` and `d₂²`, times 9. A
+    /// polynomial stays between the smallest and the largest of its coefficients.
+    ///
+    /// # References
+    ///
+    /// - [Bézier curve: derivative](https://en.wikipedia.org/wiki/B%C3%A9zier_curve#Cubic_B%C3%A9zier_curves)
+    /// - [Bernstein polynomial](https://en.wikipedia.org/wiki/Bernstein_polynomial)
+    pub fn speed_ratio(&self) -> f64 {
+        let [a, b, c, d] = self.points;
+        let [first, middle, last] = [b - a, c - b, d - c];
+        let squares = [
+            first.dot(first),
+            first.dot(middle),
+            (first.dot(last) + 2.0 * middle.dot(middle)) / 3.0,
+            middle.dot(last),
+            last.dot(last),
+        ];
+        let largest = squares.into_iter().fold(0.0, f64::max);
+        let smallest = squares.into_iter().fold(f64::INFINITY, f64::min);
+        if smallest > 0.0 {
+            (largest / smallest).sqrt()
+        } else {
+            f64::INFINITY
+        }
     }
 
     /// The curves before and after `t`, which are found while evaluating the point
@@ -245,6 +276,19 @@ mod tests {
     }
 
     #[test]
+    fn the_speed_of_a_quarter_turn_is_almost_even() {
+        let handle = 4.0 / 3.0 * (2.0_f64.sqrt() - 1.0);
+        let quarter = [(1.0, 0.0), (1.0, handle), (handle, 1.0), (0.0, 1.0)];
+        let quarter = Bezier::new(quarter.map(|(x, y)| Point2::new(x, y)));
+        assert!((1.0..1.12).contains(&quarter.speed_ratio()));
+        let line = [0.0, 1.0, 2.0, 3.0].map(|x| Point2::new(x, x));
+        assert_close!(Bezier::new(line).speed_ratio(), 1.0, 1e-12);
+        let cusp = [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0), (1.0, 0.0)];
+        let cusp = Bezier::new(cusp.map(|(x, y)| Point2::new(x, y)));
+        assert_eq!(cusp.speed_ratio(), f64::INFINITY);
+    }
+
+    #[test]
     fn length_is_accurate_through_a_cusp() {
         let points = [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0), (1.0, 0.0)];
         let curve = Bezier::new(points.map(|(x, y)| Point2::new(x, y)));
@@ -258,6 +302,17 @@ mod tests {
     }
 
     proptest! {
+        /// No place is faster or slower than the bound says.
+        #[test]
+        fn the_speed_ratio_is_bounded(points in proptest::array::uniform4(point2())) {
+            let curve = Bezier::new(points);
+            let speeds = (0..=50).map(|i| curve.derivative(f64::from(i) / 50.0).norm());
+            let speeds: Vec<_> = speeds.collect();
+            let largest = speeds.iter().copied().fold(0.0, f64::max);
+            let smallest = speeds.iter().copied().fold(f64::INFINITY, f64::min);
+            prop_assert!(largest <= smallest * curve.speed_ratio() * (1.0 + 1e-9));
+        }
+
         #[test]
         fn raising_the_degree_keeps_the_points(
             p in point2(), q in point2(), r in point2(), t in 0.0..1.0,

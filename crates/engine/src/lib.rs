@@ -30,6 +30,7 @@ mod milled;
 mod operations;
 mod placement;
 mod recipe;
+mod removal;
 mod scene;
 mod session;
 mod settings;
@@ -41,21 +42,22 @@ pub use document::{Form, ObjectId};
 pub use error::{CallError, OperationError, RecipeError};
 pub use job::{JobFile, JobObject};
 pub use operations::{
-    AdjustSettings, Alternative, ArrangeObjects, Axis, Bytes, ChangeSettings, CheckObject,
-    CheckPhotos, CheckedPhoto, Combination, CombineObjects, CompareAlternatives, Comparison,
-    CopyObject, CreateDocument, CreateObject, DefectGroup, DefectName, Deposit, Description,
-    DiagnosticGroup, DiagnosticPlace, Done, DrawLayer, DrawObjects, EdgeList, EdgeSummary,
-    EditObject, Effect, Estimate, ExactFace, ExportModel, ExportedModel, FaceList, FaceName,
-    FaceSummary, GUIDE, Gcode, GetRecipe, GetSettings, ImportModel, InspectObject, LayObject,
-    LegendEntry, ListEdges, ListFaces, ListObjects, MadeObject, MakePhotoSheet, Measurements,
-    ModelFormat, NamedFile, Needs, NewPlacement, ObjectList, ObjectSummary, Occurrence, OpenJob,
-    Operation, Orientation, PHOTO_ADVICE, PhotoCheck, PhotoGap, PhotoHint, PhotoLook, PhotoPlace,
-    PhotoSheet, PhotoStep, PhotoVerdict, Picture, PlaceObject, PlanId, PlanObjects, PlanSummary,
-    PreparedPlan, Printability, PrintabilityIssue, PrintabilityName, RecipeResponse, RedoChange,
-    RemoveObject, RenameObject, RepairSummary, Report, SaveJob, SectionObject, SectionSummary,
-    SettingsResponse, Side, SmallPicture, SplitObject, StepChange, StepSummary,
-    SuggestOrientations, Suggestions, TurnObject, UndoChange, VerifyPlan, WriteGcode, catalogue,
-    check_looks, is_drawing, is_photo, is_scan, look_at_frame, look_at_photo,
+    AdjustSettings, Alternative, ArrangeBy, ArrangeObjects, Axis, Bytes, ChangeSettings,
+    CheckObject, CheckPhotos, CheckedPhoto, Combination, CombineObjects, CompareAlternatives,
+    Comparison, CopyObject, CreateDocument, CreateObject, DefectGroup, DefectName, Deposit,
+    Description, DiagnosticGroup, DiagnosticPlace, Done, DrawLayer, DrawObjects, EdgeList,
+    EdgeSummary, EditObject, Effect, Estimate, ExactFace, ExportModel, ExportedModel, FaceList,
+    FaceName, FaceSummary, ForgetTool, GUIDE, Gcode, GetRecipe, GetSettings, ImportModel,
+    InspectObject, KeepTool, KeptTool, LayObject, LegendEntry, ListEdges, ListFaces, ListObjects,
+    ListTools, MadeObject, MakePhotoSheet, Measurements, ModelFormat, NamedFile, NamedTool, Needs,
+    NewPlacement, ObjectList, ObjectSummary, Occurrence, OpenJob, Operation, Orientation,
+    PHOTO_ADVICE, PhotoCheck, PhotoGap, PhotoHint, PhotoLook, PhotoPlace, PhotoSheet, PhotoStep,
+    PhotoVerdict, Picture, PlaceObject, PlanId, PlanObjects, PlanSummary, PreparedPlan,
+    Printability, PrintabilityIssue, PrintabilityName, RecipeResponse, RedoChange, RemoveObject,
+    RenameObject, RepairSummary, Report, SaveJob, SectionObject, SectionSummary, SettingsResponse,
+    Side, SmallPicture, SplitObject, StepChange, StepSummary, SuggestOrientations, Suggestions,
+    ToolLibrary, ToolList, ToolPlace, TurnObject, UndoChange, UseTool, VerifyPlan, WriteGcode,
+    catalogue, check_looks, is_drawing, is_photo, is_scan, look_at_frame, look_at_photo,
 };
 pub use placement::Placement;
 pub use recipe::{
@@ -70,22 +72,23 @@ pub use settings::{Profile, Settings, WorkSpace};
 pub use slicerin_cam::monitor::{
     Diagnostic, DiagnosticCode, Evidence, FloatingPiece, Monitor, Severity, Stage,
 };
-pub use slicerin_cam::settings::InvalidSetting;
+pub use slicerin_cam::settings::{Controller, InvalidSetting};
 pub use slicerin_cut::{CutProcess, CutSettings, Filled, LaserMachine, SheetSettings};
 pub use slicerin_fdm::{
     Firmware, InfillPattern, MachineSettings, MaterialSettings, PrimeLine, ProcessSettings, Seam,
 };
 // A host carries the bytes between it and the printer.
-pub use slicerin_gcode::{Outcome, RehearsalError, Stream, StreamState};
+pub use slicerin_gcode::{Outcome, Protocol, RehearsalError, Stream, StreamState};
 // Hosts that draw or let the user point at something need some geometry.
-pub use milled::{Difference, Milled, Removal};
+pub use milled::{Difference, Milled};
+pub use removal::{Remains, Removal, Turned};
 pub use slicerin_kernel::{
-    Affine3, Bounds3, Cutter, HeightField, InfiniteLine, Intersection, Plane, Point2, Point3,
-    Rotation3, Vec3,
+    Affine3, Bounds3, Cutter, HeightField, InfiniteLine, Intersection, MaterialField, Plane,
+    Point2, Point3, Rotation3, Vec3,
 };
 pub use slicerin_mill::{
-    CutterSettings, DrillSettings, FinishPattern, FinisherSettings, MillMachine, MillProcess,
-    MillSettings, StockSettings, WorkOrigin,
+    ClearingPattern, CutterSettings, DrillSettings, FinishPattern, FinisherSettings, MillMachine,
+    MillProcess, MillSettings, RotaryAxes, RotaryPlace, RotarySettings, StockSettings, WorkOrigin,
 };
 pub use slicerin_motion::{CONTACT, Clock, Instant, Role, Tool};
 pub use stages::{StageFile, stage_files};

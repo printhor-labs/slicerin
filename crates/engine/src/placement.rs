@@ -93,6 +93,26 @@ impl Placement {
         solid.transformed(transform, tolerance).map(Some)
     }
 
+    /// The same place after some quarter turns around the vertical. Without any, nothing changes, not even
+    /// by rounding.
+    pub(crate) fn turned(&self, quarters: u8) -> Self {
+        let Some(rotation) = self.rotation().filter(|_| quarters > 0) else {
+            return *self;
+        };
+        let quarter = std::f64::consts::FRAC_1_SQRT_2;
+        let turn = match quarters % 4 {
+            0 => return *self,
+            1 => [quarter, 0.0, 0.0, quarter],
+            2 => [0.0, 0.0, 0.0, 1.0],
+            _ => [quarter, 0.0, 0.0, -quarter],
+        };
+        let turn = Rotation3::from_quaternion(turn).unwrap_or(Rotation3::IDENTITY);
+        Self {
+            rotation: (turn * rotation).quaternion(),
+            ..*self
+        }
+    }
+
     /// The box that a solid, already scaled and turned, takes on the bed, seen from the middle
     /// of the bed.
     pub(crate) fn footprint(&self, solid: &Solid) -> Bounds2 {

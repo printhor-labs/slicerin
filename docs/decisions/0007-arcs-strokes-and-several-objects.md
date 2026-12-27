@@ -23,7 +23,8 @@ Date: 2026-12-23.
 7. **The 3MF reader is small and strict about sizes.** It reads meshes, groups, transforms, units and the production
    extension, which Bambu Studio and others use. It ignores colours, materials and settings of other programs. The archive
    and the XML come from the crates `zip` and `quick-xml`, in pure Rust.
-8. **There is no native spline output.** The machine gets lines and arcs only.
+8. **There is no native spline output.** The machine gets lines and arcs only. *Replaced by
+   [0021](0021-bezier-curves-for-printhor.md) for Printhor.*
 
 ## Reasons
 

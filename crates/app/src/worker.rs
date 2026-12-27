@@ -28,7 +28,7 @@ use slicerin_app::{
     Job, JobEvent, JobRunner, Message, Outbox, RunId, SharedJob, Shares, Sliced, Task,
     work as do_task,
 };
-use slicerin_engine::{Change, Clock, Instant, Milled, Monitor, Movement, Preview, Tools};
+use slicerin_engine::{Change, Clock, Instant, Milled, Monitor, Movement, Preview, Tools, Turned};
 
 /// The script that loads the program inside a worker.
 const SCRIPT: &str = "worker.js";
@@ -430,23 +430,28 @@ fn read_job(message: &Array) -> Option<Job> {
 /// Where the diagnostics are in the message with a result, after what [`read_result`] reads first.
 const OCCURRENCES: u32 = 9;
 
-/// Where the material and the tools are, if it is milled: two lists.
-const MILLED: [u32; 2] = [10, 11];
+/// Where the material and the tools are, if it is milled: two lists. The third number tells whether the machine
+/// turns the part.
+const MILLED: [u32; 3] = [10, 11, 12];
 
 fn read_result(message: &Array) -> Option<Sliced> {
     let gcode: Uint8Array = message.get(3).dyn_into().ok()?;
     let pieces: Float32Array = message.get(4).dyn_into().ok()?;
     let layers: Uint32Array = message.get(5).dyn_into().ok()?;
-    let [numbers, lines] = MILLED.map(|index| message.get(index));
+    let [numbers, lines, is_turned] = MILLED.map(|index| message.get(index));
     // Without milling they are not there.
-    let milled = if let (Ok(numbers), Ok(lines)) = (
+    let (mut milled, mut turned) = (None, None);
+    if let (Ok(numbers), Ok(lines)) = (
         numbers.dyn_into::<Float64Array>(),
         lines.dyn_into::<Float32Array>(),
     ) {
-        Some(Milled::from_lists(&numbers.to_vec(), &lines.to_vec())?)
-    } else {
-        None
-    };
+        let (numbers, lines) = (numbers.to_vec(), lines.to_vec());
+        if is_turned.is_truthy() {
+            turned = Some(Turned::from_lists(&numbers, &lines)?);
+        } else {
+            milled = Some(Milled::from_lists(&numbers, &lines)?);
+        }
+    }
     let [movements, changes, instants] = [6, 7, 8].map(|index| message.get(index));
     let movements = read_records(movements, |[pieces, start, end, distance, before, last]| {
         Movement {
@@ -469,6 +474,9 @@ fn read_result(message: &Array) -> Option<Sliced> {
             rpm,
             tool,
             coolant,
+            a,
+            b,
+            c,
         ] = record;
         let tools = Tools {
             fan,
@@ -479,6 +487,8 @@ fn read_result(message: &Array) -> Option<Sliced> {
             spindle_rpm: rpm,
             tool: tool as u32,
             has_coolant: coolant != 0.0,
+            // An axis that the machine does not have is not a number.
+            angles: [a, b, c].map(|angle| (!angle.is_nan()).then_some(angle)),
         };
         Change {
             movements: count as u32,
@@ -503,6 +513,7 @@ fn read_result(message: &Array) -> Option<Sliced> {
                 instants: instants?,
             },
             milled,
+            turned,
         },
         gcode: gcode.to_vec(),
     })
@@ -654,6 +665,9 @@ fn send_result(
                     tools.spindle_rpm,
                     f64::from(tools.tool),
                     flag(tools.has_coolant),
+                    tools.angles[0].unwrap_or(f64::NAN),
+                    tools.angles[1].unwrap_or(f64::NAN),
+                    tools.angles[2].unwrap_or(f64::NAN),
                 ]
             },
         ),
@@ -665,14 +679,17 @@ fn send_result(
         message.push(&list);
     }
     message.push(&occurrences.into());
-    if let Some(milled) = &preview.milled {
-        let (numbers, lines) = milled.to_lists();
+    let milled = preview.milled.as_ref().map(Milled::to_lists);
+    let turned = preview.turned.as_ref().map(Turned::to_lists);
+    let is_turned = turned.is_some();
+    if let Some((numbers, lines)) = milled.or(turned) {
         let numbers = Float64Array::from(&numbers[..]);
         let lines = Float32Array::from(&lines[..]);
         buffers.push(&numbers.buffer());
         buffers.push(&lines.buffer());
         message.push(&numbers);
         message.push(&lines);
+        message.push(&is_turned.into());
     }
     scope.post_message_with_transfer(&message, &buffers)
 }

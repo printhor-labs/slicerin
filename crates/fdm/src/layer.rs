@@ -112,9 +112,22 @@ impl<'a> LayerPlanner<'a> {
             is_loop: false,
         });
         let islands = islands.into_iter().map(|island| island.plan(bead));
+        let mut islands: Vec<_> = islands.collect();
+        let mut supports: Vec<_> = supports.collect();
+        if self.settings.machine.has_beziers() {
+            let tasks = islands.iter_mut().flat_map(|island| &mut island.tasks);
+            let tasks = tasks.flatten().chain(&mut supports).chain(&mut skirt);
+            // The widths of the others belong to their joints.
+            for task in tasks.filter(|task| task.widths.is_empty()) {
+                let fitted = task
+                    .path
+                    .with_beziers(self.settings.process.arc_tolerance_mm);
+                task.path = fitted.path;
+            }
+        }
         Ok(LayerPlan {
-            islands: islands.collect(),
-            supports: supports.collect(),
+            islands,
+            supports,
             skirt,
             diagnostics: self.diagnostics.take(),
         })

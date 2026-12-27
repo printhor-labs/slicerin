@@ -115,6 +115,38 @@ fn a_plate_with_arcs_matches_its_golden_file() {
     check("plate.gcode", include_str!("golden/plate.gcode"), &gcode);
 }
 
+/// Bézier curves are an option next to arcs, and only for Printhor.
+#[test]
+fn bezier_curves_replace_short_movements() {
+    let written = |firmware: Firmware, bezier_curves: bool| {
+        sliced(CUBE, |settings| {
+            coarse(settings);
+            settings.machine.firmware = firmware;
+            settings.machine.arcs = true;
+            settings.machine.bezier_curves = bezier_curves;
+            settings.process.infill_pattern = InfillPattern::Gyroid;
+        })
+    };
+    let count = |gcode: &Gcode, command: &str| {
+        let lines = gcode.text.lines();
+        lines.filter(|line| line.starts_with(command)).count()
+    };
+    let volume = |gcode: &Gcode| moves(gcode).iter().map(|m| m.volume).sum::<f64>();
+    let (without, with) = (
+        written(Firmware::Printhor, false),
+        written(Firmware::Printhor, true),
+    );
+    assert_eq!(count(&without, "G5 "), 0);
+    let splines = count(&with, "G5 ");
+    let (before, after) = (count(&without, "G"), count(&with, "G"));
+    assert!(splines > 1000, "{splines}");
+    assert!(after < before * 2 / 3, "{after} instead of {before}");
+    let change = volume(&with) / volume(&without) - 1.0;
+    assert!(change.abs() < 2e-3, "{change}");
+    let marlin = |bezier_curves| written(Firmware::Marlin, bezier_curves).text;
+    assert_eq!(marlin(true), marlin(false));
+}
+
 #[test]
 fn a_bridge_matches_its_golden_file() {
     let gcode = sliced(GATE, |settings| {

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use slicerin_engine::Stream;
+use slicerin_engine::{Protocol, Stream};
 
 /// A [`Stream`] that the interface shows and the host connects with a printer.
 #[derive(Debug, Clone)]
@@ -11,6 +11,11 @@ pub struct Printer(Arc<Mutex<Stream>>);
 impl Printer {
     pub(crate) fn new(stream: Stream) -> Self {
         Self(Arc::new(Mutex::new(stream)))
+    }
+
+    /// Whether it is a machine without heaters, such as a laser or a mill.
+    pub fn is_grbl(&self) -> bool {
+        self.with(|stream| stream.protocol() == Protocol::Grbl)
     }
 
     /// Uses the stream. Nobody else can do so meanwhile.

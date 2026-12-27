@@ -1,6 +1,7 @@
 # 0018: Printing by USB
 
-Status: accepted and implemented. Tested with a simulated printer, also in Chrome; not yet with a real one.
+Status: accepted and implemented. Tested with a simulated printer, also in Chrome, and with the simulator of Printhor; not yet with a real
+machine. Extended on 2026-12-27 with lasers, mills, GRBL and Printhor.
 Date: 2026-12-26.
 
 ## Decision
@@ -36,6 +37,28 @@ Date: 2026-12-26.
     the page says so.
 
 `gcode::write` still needs a `Verified` program. A dry run only takes things away from its text.
+
+## Three protocols
+
+`Protocol` says how a machine speaks. All of them share the states of `Stream`, so the page has one card.
+
+| Protocol | Lines | Pause of a tool | Cancel | Position |
+|---|---|---|---|---|
+| `Marlin` | Number and checksum, one at a time | `M400` | `M410` and the heaters off | Estimated |
+| `Printhor` | The same; several movements at a time if the firmware offers it (Go-Back-N) | `!` if offered | `M410` | Status and line, if offered |
+| `Grbl` | Plain, one at a time | `!` | `!`, wait for `Hold:0`, then `Ctrl-X` | Status |
+
+- **Printhor announces what it can do** (`Cap:` lines of `M115`), and [the specification](../printhor-protocol.md) says what Slicerin does with it.
+  Unknown abilities are never assumed, so firmware of any age works.
+- **GRBL is stopped before it is reset.** A reset while moving loses the position (`ALARM:3`). If the hold does not end within 3 seconds, the reset
+  comes anyway. The emergency stop resets at once.
+- **One line at a time for GRBL too.** Counting characters is faster, but without checksums and with lines on their way after an error, the
+  machine would go on with the rest of a wrong program.
+- **The host handles `M0`.** GRBL does not move by hand in such a pause, and the user must set Z again for the new tool. So the machine only
+  gets the command to finish its movements, and the page waits.
+- **The user sets the origin** on the page, with movements by hand. Nothing starts while the machine moves.
+- **A dry run** of a laser keeps its beam off. A mill has none, because a cutter that stands still breaks in the material.
+- `Host` calls `Stream::tick` four times a second. `Stream` itself has no clock.
 
 ## Alternatives
 

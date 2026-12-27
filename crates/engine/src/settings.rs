@@ -2,9 +2,10 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use slicerin_cam::settings::InvalidSetting;
+use slicerin_cam::settings::{Controller, InvalidSetting};
 use slicerin_cut::CutSettings;
-use slicerin_fdm::{FdmSettings, MachineSettings, MaterialSettings, ProcessSettings};
+use slicerin_fdm::{FdmSettings, Firmware, MachineSettings, MaterialSettings, ProcessSettings};
+use slicerin_gcode::Protocol;
 use slicerin_mill::MillSettings;
 
 /// The kind of machine that the document is prepared for. The settings of the others are kept.
@@ -64,6 +65,26 @@ impl Settings {
             material: self.material,
             process: self.process,
         }
+    }
+
+    /// How to speak with the machine of the current profile by USB. `None` if it cannot be reached
+    /// that way.
+    pub fn protocol(&self) -> Option<Protocol> {
+        let controller = match self.profile {
+            Profile::Printer => {
+                return match self.machine.firmware {
+                    Firmware::Marlin => Some(Protocol::Marlin),
+                    Firmware::Klipper => None,
+                    Firmware::Printhor => Some(Protocol::Printhor),
+                };
+            }
+            Profile::Laser => self.laser.machine.controller,
+            Profile::Mill => self.mill.machine.controller,
+        };
+        Some(match controller {
+            Controller::Grbl => Protocol::Grbl,
+            Controller::Printhor => Protocol::Printhor,
+        })
     }
 
     /// The room of the machine of the current profile.

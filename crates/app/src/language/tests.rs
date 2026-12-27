@@ -25,6 +25,7 @@ const APP: &[&str] = &[
     include_str!("../ui/saved.rs"),
     include_str!("../ui/settings.rs"),
     include_str!("../ui/shapes.rs"),
+    include_str!("../ui/tools.rs"),
 ];
 
 /// The files with errors that may reach the user.
@@ -51,6 +52,10 @@ const BELOW: &[&str] = &[
     include_str!("../../../motion/src/verify.rs"),
     include_str!("../../../kernel/src/geometry/solid.rs"),
     include_str!("../../../gcode/src/rehearse.rs"),
+    include_str!("../../../gcode/src/stream.rs"),
+    include_str!("../../../gcode/src/stream/grbl.rs"),
+    include_str!("../../../gcode/src/stream/printhor.rs"),
+    include_str!("../../../gcode/src/stream/report.rs"),
 ];
 
 /// Where the warnings of a plan are written.
@@ -68,6 +73,7 @@ const SAME: &[&str] = &[
     "JPEG",
     "JPG",
     "JSON",
+    "Grbl",
     "Klipper",
     "Marlin",
     "PLY",

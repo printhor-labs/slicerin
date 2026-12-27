@@ -1,9 +1,16 @@
-//! Talking to a printer: programs, line by line, and what the user wants in between. Bytes go in and
+//! Talking to a machine: programs, line by line, and what the user wants in between. Bytes go in and
 //! out; who carries them is decided elsewhere, so nothing here waits.
+
+mod grbl;
+mod printhor;
+mod report;
+mod window;
 
 use std::collections::VecDeque;
 
 use crate::rehearse::{self, RehearsalError};
+use report::{Numbers, Report};
+use window::Window;
 
 /// How many times in a row the same line is sent before giving up.
 const MOST_ATTEMPTS: u32 = 10;
@@ -18,6 +25,19 @@ const STOP: [&str; 5] = ["M108", "M410", "M104 S0", "M140 S0", "M107"];
 /// How far the nozzle goes up during a pause, in mm. It never goes above the highest place of the
 /// program, which the machine can reach.
 const LIFT: f64 = 5.0;
+
+/// What a machine understands besides G-code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Protocol {
+    /// Numbered lines with a checksum, one after the other. Many printers have it.
+    #[default]
+    Marlin,
+    /// The same lines, and what the firmware offers beyond them: several lines on their way, a pause
+    /// in the middle of a movement and the line that is under way. It works without all of that too.
+    Printhor,
+    /// GRBL 1.1 and those that follow it. Its lines have neither numbers nor checksums.
+    Grbl,
+}
 
 /// What a [`Stream`] does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +145,31 @@ pub struct Stream {
     attempts: u32,
     /// Whether the printer wants the last line again.
     is_repeated: bool,
+    protocol: Protocol,
+    /// The lines on their way, if there can be several.
+    window: Window,
+    /// How many lines the machine offers to have on their way.
+    offered: usize,
+    /// Whether the machine takes `?`, `!` and `~` at any time.
+    is_live: bool,
+    /// The commands that the firmware says it was built without.
+    lacks: Vec<&'static str>,
+    /// The letters of the rotary axes that the firmware says it has.
+    rotary: String,
+    /// Whether the machine was asked for its name and abilities.
+    is_known: bool,
+    /// Whether the program uses a beam or a cutter, and no filament.
+    is_cutting: bool,
+    /// Whether the machine holds a movement (`!`), which ends with `~`.
+    is_frozen: bool,
+    /// Whether GRBL was told to start again.
+    is_reset: bool,
+    /// How often time has passed since the machine was told to stop.
+    patience: u32,
+    report: Report,
+    numbers: Numbers,
+    /// Why the program itself wants a pause.
+    note: Option<String>,
     /// How many answers are missing.
     awaited: usize,
     /// The beginning of a line of the printer.
@@ -153,6 +198,20 @@ impl Default for Stream {
             line: String::new(),
             attempts: 0,
             is_repeated: false,
+            protocol: Protocol::Marlin,
+            window: Window::default(),
+            offered: 1,
+            is_live: false,
+            lacks: Vec::new(),
+            rotary: String::new(),
+            is_known: false,
+            is_cutting: false,
+            is_frozen: false,
+            is_reset: false,
+            patience: 0,
+            report: Report::default(),
+            numbers: Numbers::default(),
+            note: None,
             awaited: 0,
             partial: Vec::new(),
             heard: VecDeque::new(),
@@ -162,28 +221,83 @@ impl Default for Stream {
 }
 
 impl Stream {
+    /// A connection with a machine that speaks like this. The default is [`Protocol::Marlin`].
+    pub fn new(protocol: Protocol) -> Self {
+        Self {
+            protocol,
+            is_live: protocol == Protocol::Grbl,
+            ..Self::default()
+        }
+    }
+
+    /// How the machine speaks.
+    pub fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    /// Whether the machine is there, stands still and has nothing to do.
+    pub fn is_free(&self) -> bool {
+        self.state == StreamState::Idle && self.awaited == 0 && !self.report.is_busy()
+    }
+
+    /// Whether the machine may move, also when no program is under way.
+    pub fn is_moving(&self) -> bool {
+        self.is_working() || self.report.is_busy()
+    }
+
+    /// Where the tool is, in the coordinates of the work, if the machine tells it.
+    pub fn position(&self) -> Option<[f64; 3]> {
+        self.report.position()
+    }
+
+    /// The line of the G-code that the machine follows now, counted from one, if it tells it.
+    pub fn reached(&mut self) -> Option<u32> {
+        self.numbers.find(self.report.line?)
+    }
+
+    /// Why the program has paused by itself, such as the tool that it needs next.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
     /// Starts the G-code of [`write()`](crate::write()) if the printer has nothing to do, and
-    /// returns whether it did. A dry run leaves out what [`rehearse()`](crate::rehearse()) does.
+    /// returns whether it did. If the firmware says that it lacks a command of the program, nothing is
+    /// sent, and [`outcome`](Self::outcome) has the reason. A dry run leaves out what [`rehearse()`](crate::rehearse()) does.
     pub fn print(
         &mut self,
         gcode: &str,
         is_dry: bool,
         is_stepping: bool,
     ) -> Result<bool, RehearsalError> {
-        if self.state != StreamState::Idle {
+        if !self.is_free() {
             return Ok(false);
         }
         self.commands = if is_dry {
             rehearse::commands(gcode)?
         } else {
-            let code = |line: &str| line.split(';').next().unwrap_or_default().trim().to_owned();
+            // What the user has to do in a pause is only in its comment.
+            let code = |line: &str| match line.trim() {
+                pause if is_break(pause) => pause.to_owned(),
+                line => line.split(';').next().unwrap_or_default().trim().to_owned(),
+            };
             let commands = (1..).zip(gcode.lines().map(code));
             commands.filter(|(_, code)| !code.is_empty()).collect()
         };
+        if let Some(reason) = self.missing_ability() {
+            // Better now than with a hot nozzle.
+            self.outcome = Some(Outcome::Failed(reason.to_owned()));
+            return Ok(false);
+        }
         let heights = self.commands.iter().filter_map(|(_, code)| height(code));
         self.highest = heights.fold(0.0, f64::max);
+        let is_cutting =
+            |(_, code): &(u32, String)| code.starts_with("M3") || code.starts_with("M4 ");
+        self.is_cutting = self.protocol == Protocol::Grbl || self.commands.iter().any(is_cutting);
         self.sent = 0;
         self.outcome = None;
+        self.note = None;
+        self.is_frozen = false;
+        self.numbers.clear();
         (self.is_dry, self.is_stepping) = (is_dry, is_stepping);
         (self.is_allowed, self.is_held, self.is_settled) = (false, false, true);
         self.parked = None;
@@ -192,13 +306,16 @@ impl Stream {
         Ok(true)
     }
 
-    /// Finds the ends of the axes (`G28`), if the printer has nothing to do. The machine moves in all
+    /// Finds the ends of the axes (`G28` or `$H`), if the printer has nothing to do. The machine moves in all
     /// directions, so nothing may be on the bed.
     pub fn home(&mut self) {
-        if self.state == StreamState::Idle {
+        if self.is_free() {
             self.outcome = None;
             self.state = StreamState::Homing;
-            self.write_line("G28");
+            self.write_line(match self.protocol {
+                Protocol::Grbl => "$H",
+                _ => "G28",
+            });
         }
     }
 
@@ -255,7 +372,9 @@ impl Stream {
     /// The line of the G-code that the printer got `before` commands before the last one, counted
     /// from one.
     pub fn line(&self, before: usize) -> u32 {
-        let index = self.sent.checked_sub(before + 1);
+        let index = self
+            .sent
+            .checked_sub(before + 1 + self.window.len().saturating_sub(1));
         let command = index.and_then(|index| self.commands.get(index));
         command.map_or(0, |(line, _)| *line)
     }
@@ -284,9 +403,45 @@ impl Stream {
     /// Starts the conversation. Many boards start again when the port opens, so it should be open
     /// for some seconds.
     pub fn greet(&mut self) {
-        if self.state == StreamState::Greeting {
-            self.number = 0;
-            self.write_line("M110 N0");
+        if self.state != StreamState::Greeting {
+            return;
+        }
+        if self.protocol == Protocol::Grbl {
+            return self.write_line("$I");
+        }
+        self.introduce();
+    }
+
+    /// The first numbered line. What the machine offers is not known any more.
+    fn introduce(&mut self) {
+        self.number = 0;
+        self.window = Window::default();
+        self.offered = 1;
+        self.is_live = false;
+        self.lacks.clear();
+        self.rotary.clear();
+        self.is_known = false;
+        self.report = Report::default();
+        self.write_line("M110 N0");
+    }
+
+    /// Time passes: to be called about four times a second. A machine that can do so then tells where
+    /// it is, and answers that were lost are noticed.
+    pub fn tick(&mut self) {
+        if self.is_closed() || self.state == StreamState::Greeting {
+            return;
+        }
+        if self.is_live {
+            self.output.push(b'?');
+        }
+        if self.protocol == Protocol::Grbl {
+            self.wait_for_stop();
+        }
+        if self.state == StreamState::Sending
+            && self.next_is_free()
+            && let Some(line) = self.window.wait()
+        {
+            self.output.extend_from_slice(line.as_bytes());
         }
     }
 
@@ -308,8 +463,16 @@ impl Stream {
 
     /// Stops after what the printer has already accepted. The nozzle pulls the filament back and goes
     /// up a little, so that it does not melt the part. The heaters stay on.
+    ///
+    /// A beam or a cutter stops at once in the middle of its movement, if the machine can do that. A
+    /// cutter keeps turning.
     pub fn pause(&mut self) {
         if matches!(self.state, StreamState::Sending | StreamState::Waiting) {
+            if self.is_live && self.is_cutting {
+                self.is_frozen = true;
+                self.state = StreamState::Pausing;
+                return self.output.extend_from_slice(b"!?");
+            }
             self.is_held = true;
             self.state = StreamState::Pausing;
             if self.awaited == 0 {
@@ -322,6 +485,20 @@ impl Stream {
     pub fn resume(&mut self) {
         if !matches!(self.state, StreamState::Pausing | StreamState::Paused) {
             return;
+        }
+        if self.note.is_some() && (self.awaited > 0 || self.report.is_busy()) {
+            // It still moves by hand.
+            return;
+        }
+        if self.note.take().is_some()
+            && self.protocol != Protocol::Grbl
+            && let Some(speed) = &self.known.speed
+        {
+            // A movement by hand has changed it, and the program does not repeat it.
+            self.extra.push_back(format!("G1 F{speed}"));
+        }
+        if std::mem::take(&mut self.is_frozen) {
+            self.output.push(b'~');
         }
         self.is_held = false;
         self.state = StreamState::Sending;
@@ -355,12 +532,16 @@ impl Stream {
         }
     }
 
-    /// Emergency stop. The printer is in alarm afterwards.
+    /// Emergency stop. The printer is in alarm afterwards. GRBL starts again at once (`Ctrl-X`).
     ///
-    /// See <https://marlinfw.org/docs/gcode/M112.html>.
+    /// See <https://marlinfw.org/docs/gcode/M112.html> and
+    /// <https://github.com/gnea/grbl/wiki/Grbl-v1.1-Commands>.
     pub fn halt(&mut self) {
         if !self.is_closed() {
-            self.output = b"M112\n".to_vec();
+            self.output = match self.protocol {
+                Protocol::Grbl => vec![grbl::RESET],
+                _ => b"M112\n".to_vec(),
+            };
             self.alarm("Emergency stop.");
         }
     }
@@ -373,11 +554,14 @@ impl Stream {
     /// See <https://marlinfw.org/docs/gcode/M999.html>.
     pub fn clear_alarm(&mut self) {
         if matches!(self.state, StreamState::Alarm(_)) {
-            self.output.extend_from_slice(b"M999 S1\n");
             self.state = StreamState::Clearing;
             self.outcome = None;
-            self.number = 0;
-            self.write_line("M110 N0");
+            if self.protocol == Protocol::Grbl {
+                // It only leaves some alarms after a new start.
+                return self.reset();
+            }
+            self.output.extend_from_slice(b"M999 S1\n");
+            self.introduce();
             self.awaited = 2;
         }
     }
@@ -409,6 +593,22 @@ impl Stream {
     }
 
     fn hear(&mut self, line: &str) {
+        if self.report.read(line) {
+            return self.look();
+        }
+        if self.protocol == Protocol::Grbl {
+            return self.hear_grbl(line);
+        }
+        if matches!(self.state, StreamState::Greeting | StreamState::Clearing)
+            && self.learn_ability(line)
+        {
+            return;
+        }
+        let number = printhor::acknowledged(line).filter(|_| self.window.is_used());
+        if let Some(number) = number {
+            let answer = self.window.accept(number);
+            return self.follow(answer);
+        }
         let is_ok = line
             .strip_prefix("ok")
             .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()));
@@ -419,8 +619,18 @@ impl Stream {
             }
         }
         let lower = line.to_ascii_lowercase();
-        if is_ok {
-            self.accept();
+        if self.protocol == Protocol::Printhor && printhor::is_answer(line) {
+            if matches!(self.state, StreamState::Stopping(_)) || !self.is_working() {
+                return self.accept();
+            }
+            self.awaited = self.awaited.saturating_sub(1);
+            let text = report::explain(line).unwrap_or(line);
+            self.stop_for(Some(format!("The printer refused a command: {text}")));
+        } else if is_ok {
+            // With several lines on their way, only the numbers count.
+            if !self.window.is_used() || matches!(self.state, StreamState::Stopping(_)) {
+                self.accept();
+            }
         } else if is_alarm(&lower) {
             if !matches!(self.state, StreamState::Alarm(_)) {
                 self.alarm(&format!("The printer has halted: {line}"));
@@ -444,6 +654,9 @@ impl Stream {
             let text = "The printer started again, so the print cannot go on.";
             self.outcome = Some(Outcome::Failed(text.to_owned()));
         }
+        self.window.clear();
+        self.is_frozen = false;
+        self.note = None;
         let was_silent = self.state == StreamState::Greeting && self.awaited == 0;
         self.extra.clear();
         self.output.clear();
@@ -459,14 +672,27 @@ impl Stream {
         if self.awaited == 0 || matches!(self.state, StreamState::Stopping(_)) {
             return;
         }
+        if self.window.is_used() {
+            let answer = self.window.repeat(number);
+            return self.follow(answer);
+        }
         let is_greeting = matches!(self.state, StreamState::Greeting | StreamState::Clearing);
         if is_greeting || number == self.number {
             self.is_repeated = true;
         } else if number != self.number + 1 {
-            let text =
-                "The printer asks for a line that was sent long ago, so commands are missing.";
-            self.stop_for(Some(text.to_owned()));
+            self.miss();
         }
+    }
+
+    fn miss(&mut self) {
+        let text = "The printer asks for a line that was sent long ago, so commands are missing.";
+        self.stop_for(Some(text.to_owned()));
+    }
+
+    fn give_up(&mut self) {
+        let text =
+            "The printer does not understand what it gets. Check the cable and the baud rate.";
+        self.stop_for(Some(text.to_owned()));
     }
 
     fn accept(&mut self) {
@@ -488,11 +714,20 @@ impl Stream {
         if std::mem::take(&mut self.is_repeated) {
             self.attempts += 1;
             if self.attempts >= MOST_ATTEMPTS {
-                let text = "The printer does not understand what it gets. Check the cable and the baud rate.";
-                return self.stop_for(Some(text.to_owned()));
+                return self.give_up();
             }
             self.output.extend_from_slice(self.line.as_bytes());
             self.awaited = 1;
+            return;
+        }
+        self.go_on();
+    }
+
+    /// Everything that was sent has its answer.
+    fn go_on(&mut self) {
+        if matches!(self.state, StreamState::Greeting | StreamState::Clearing)
+            && self.asks_for_abilities()
+        {
             return;
         }
         match self.state {
@@ -505,34 +740,166 @@ impl Stream {
                 self.outcome = Some(Outcome::Homed);
                 self.state = StreamState::Idle;
             }
-            StreamState::Idle => {}
+            // Movements by hand.
+            StreamState::Idle => self.send_extra(),
+            StreamState::Paused if self.note.is_some() => self.send_extra(),
+            // Everything waits for `resume`.
+            StreamState::Pausing | StreamState::Paused if self.is_frozen => {}
             _ => self.proceed(),
+        }
+    }
+
+    fn send_extra(&mut self) {
+        if let Some(command) = self.extra.pop_front() {
+            self.write_line(&command);
+        }
+    }
+
+    /// Moves the machine by hand, by so many millimetres and with this speed in mm/s, if it stands
+    /// still and has nothing else to do, or waits for a tool.
+    pub fn jog(&mut self, by: [f64; 3], speed: f64) {
+        if !self.can_adjust() {
+            return;
+        }
+        let mut words = String::new();
+        for (letter, by) in ["X", "Y", "Z"].into_iter().zip(by) {
+            if by != 0.0 {
+                words.push_str(&format!(" {letter}{by:.3}"));
+            }
+        }
+        if words.is_empty() {
+            return;
+        }
+        let speed = (speed * 60.0).round().max(1.0);
+        if self.protocol == Protocol::Grbl {
+            self.write_line(&format!("$J=G91 G21{words} F{speed}"));
+        } else {
+            let commands = [
+                "G91".to_owned(),
+                format!("G0{words} F{speed}"),
+                "G90".to_owned(),
+            ];
+            self.extra.extend(commands);
+            self.send_extra();
+        }
+    }
+
+    /// Makes the place of the tool the origin of the work, for each axis that is true.
+    pub fn set_origin(&mut self, axes: [bool; 3]) {
+        let words: String = ["X", "Y", "Z"]
+            .into_iter()
+            .zip(axes)
+            .filter(|(_, is_chosen)| *is_chosen)
+            .map(|(letter, _)| format!(" {letter}0"))
+            .collect();
+        if words.is_empty() || !self.can_adjust() {
+            return;
+        }
+        let command = match self.protocol {
+            Protocol::Grbl => "G10 L20 P1",
+            _ => "G92",
+        };
+        self.write_line(&format!("{command}{words}"));
+    }
+
+    /// Whether [`jog`](Self::jog) and [`set_origin`](Self::set_origin) are possible now.
+    pub fn can_adjust(&self) -> bool {
+        let is_waiting = self.state == StreamState::Paused && self.note.is_some();
+        (self.state == StreamState::Idle || is_waiting)
+            && self.awaited == 0
+            && self.extra.is_empty()
+            && !self.report.is_busy()
+    }
+
+    /// What the status of the machine changes.
+    fn look(&mut self) {
+        if self.report.name() == "Alarm" && self.protocol == Protocol::Grbl {
+            return self.look_at_alarm();
+        }
+        let is_on_hold = matches!(self.report.name(), "Hold" | "Door");
+        match self.state {
+            StreamState::Stopping(_) => self.look_at_stop(),
+            StreamState::Sending | StreamState::Pausing if self.report.is_held_still() => {
+                self.is_frozen = true;
+                self.state = StreamState::Paused;
+            }
+            // Somebody pressed the button of the machine.
+            StreamState::Sending if is_on_hold => {
+                self.is_frozen = true;
+                self.state = StreamState::Pausing;
+            }
+            StreamState::Paused if self.is_frozen && !is_on_hold => {
+                self.is_frozen = false;
+                self.state = StreamState::Sending;
+                if self.awaited == 0 {
+                    self.proceed();
+                }
+            }
+            _ => {}
         }
     }
 
     /// Sends what comes next, if nothing has to wait. All lines before were accepted.
     fn proceed(&mut self) {
+        self.send_next();
+        self.fill();
+    }
+
+    /// Movements do not wait for each other, if the machine can take several lines.
+    fn fill(&mut self) {
+        while self.state == StreamState::Sending
+            && self.next_is_free()
+            && !self.window.is_full()
+            && self.next().is_some_and(is_movement)
+        {
+            self.send_next();
+        }
+    }
+
+    /// Whether only movements of the program are on their way, and others may follow them.
+    fn next_is_free(&self) -> bool {
+        self.window.is_used()
+            && !self.is_held
+            && !self.is_stepping
+            && self.extra.is_empty()
+            && !self.is_settled
+            && self.last().is_some_and(is_movement)
+    }
+
+    fn send_next(&mut self) {
         if let Some(command) = self.extra.pop_front() {
             self.is_settled = false;
             return self.write_line(&command);
         }
         let is_last = self.sent == self.commands.len();
-        if !self.is_settled && (self.is_stepping || self.is_held || is_last) {
+        let is_break = self.next().is_some_and(is_break);
+        if !self.is_settled && (self.is_stepping || self.is_held || is_last || is_break) {
             self.is_settled = true;
             if !self.is_held {
                 self.state = StreamState::Sending;
             }
-            return self.write_line("M400");
+            // The answer comes when all movements have ended.
+            return self.write_line(match self.protocol {
+                Protocol::Grbl => "G4 P0.01",
+                _ => "M400",
+            });
         }
         if self.is_held {
             if self.parked.is_none() {
                 self.park();
-                return self.proceed();
+                return self.send_next();
             }
             self.state = StreamState::Paused;
         } else if is_last {
             self.outcome = Some(Outcome::Done);
             self.state = StreamState::Idle;
+        } else if is_break {
+            // The machine itself would not move by hand in such a pause, so it does not get it.
+            let command = self.commands[self.sent].1.clone();
+            let note = command.split_once(';').map_or("", |(_, note)| note.trim());
+            self.sent += 1;
+            self.note = Some(note.to_owned());
+            self.state = StreamState::Paused;
         } else if self.is_stepping && !std::mem::take(&mut self.is_allowed) {
             self.state = StreamState::Waiting;
         } else {
@@ -542,12 +909,23 @@ impl Stream {
             let command = self.commands[self.sent].1.clone();
             self.sent += 1;
             self.known.learn(&command);
+            if self.is_live {
+                self.numbers
+                    .add(self.number + 1, self.commands[self.sent - 1].0);
+            }
             self.write_line(&command);
         }
     }
 
     /// Takes the nozzle away from the part.
     fn park(&mut self) {
+        if self.is_cutting {
+            self.parked = Some(Parked {
+                before: Known::default(),
+                is_raised: false,
+            });
+            return;
+        }
         let before = self.known.clone();
         if before.is_flowing {
             self.extra.push_back("G1 E-1 F1800".to_owned());
@@ -564,8 +942,14 @@ impl Stream {
     }
 
     fn write_line(&mut self, command: &str) {
+        if self.protocol == Protocol::Grbl {
+            self.output.extend_from_slice(command.as_bytes());
+            self.output.push(b'\n');
+            self.awaited = 1;
+            return;
+        }
         // The greeting has the number zero, and gives the printer the number to count from.
-        if !matches!(self.state, StreamState::Greeting | StreamState::Clearing) {
+        if !command.starts_with("M110") {
             self.number += 1;
         }
         let line = format!("N{} {command}", self.number);
@@ -574,6 +958,11 @@ impl Stream {
         self.attempts = 0;
         self.is_repeated = false;
         self.awaited = 1;
+        if self.window.is_used() {
+            let line = std::mem::take(&mut self.line);
+            self.window.push(self.number, line);
+            self.awaited = self.window.len();
+        }
     }
 
     /// Turns everything off, if the printer is at work.
@@ -581,12 +970,29 @@ impl Stream {
         if !self.is_working() || matches!(self.state, StreamState::Stopping(_)) {
             return;
         }
-        for command in STOP {
+        self.extra.clear();
+        self.note = None;
+        if self.protocol == Protocol::Grbl {
+            return self.stop_grbl(reason);
+        }
+        let is_cutting = self.is_cutting && self.protocol == Protocol::Printhor;
+        let commands = if is_cutting {
+            &printhor::STOP[..]
+        } else {
+            &STOP[..]
+        };
+        for command in commands {
             self.output.extend_from_slice(command.as_bytes());
             self.output.push(b'\n');
         }
-        self.extra.clear();
-        self.awaited += STOP.len();
+        // `M410` ends a hold too.
+        self.is_frozen = false;
+        if self.window.is_used() {
+            // Answers with a number do not count any more.
+            self.window.clear();
+            self.awaited = 0;
+        }
+        self.awaited += commands.len();
         self.state = StreamState::Stopping(reason);
     }
 
@@ -601,8 +1007,11 @@ impl Stream {
             self.outcome = Some(Outcome::Failed(reason.clone()));
         }
         self.extra.clear();
+        self.window.clear();
         self.awaited = 0;
         self.is_repeated = false;
+        self.is_frozen = false;
+        self.note = None;
         self.state = StreamState::Alarm(reason);
     }
 
@@ -629,6 +1038,18 @@ impl Known {
             _ => {}
         }
     }
+}
+
+/// Whether the program waits for the user here.
+fn is_break(code: &str) -> bool {
+    code.split([' ', ';']).next() == Some("M0")
+}
+
+/// Whether a command only adds a movement, so that others can follow it at once. All others may wait
+/// for something, and a machine may do what comes after them first.
+fn is_movement(code: &str) -> bool {
+    let command = code.split_whitespace().next().unwrap_or_default();
+    matches!(command, "G0" | "G1" | "G2" | "G3" | "G5")
 }
 
 /// Whether a line, in lower case, says that the printer has halted. Marlin and Printhor name `M999`

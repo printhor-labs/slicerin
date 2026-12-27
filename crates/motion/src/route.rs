@@ -2,7 +2,7 @@
 
 use slicerin_kernel::{Curve, Curve3, Line, Point3};
 
-use crate::{Engagement, Event, Program, Role, Step, Travel, Work};
+use crate::{Engagement, Event, Lean, Program, Role, Step, Travel, Work};
 
 /// Collects steps and remembers where the tool is, so that travels start there.
 #[derive(Debug, Clone, Default)]
@@ -12,6 +12,11 @@ pub struct Route {
 }
 
 impl Route {
+    /// What it has done so far.
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
     /// Where the tool is, if it has moved.
     pub fn position(&self) -> Option<Point3> {
         self.position
@@ -37,6 +42,12 @@ impl Route {
             engagement,
             role,
         }));
+    }
+
+    /// Moves all axes at once. The movement must start where the tool is.
+    pub fn lean(&mut self, lean: Lean) {
+        self.position = Some(lean.motion.position(1.0).tip);
+        self.steps.push(Step::Lean(lean));
     }
 
     /// Changes the state of the machine.

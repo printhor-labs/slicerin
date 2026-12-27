@@ -73,11 +73,15 @@ pub use geometry::{
     PointCloud, Region2, Repairs, Sample, Solid, SolidError, Surface, path_data, to_svg,
 };
 pub use kinematics::{
-    Certificate, KinematicsError, Leg, MotionLimits, Phase, SpeedPlan, plan_speed,
+    Certificate, HeadAxes, JointLeg, JointLimits, JointPhase, JointPlan, KinematicsError, Leg,
+    MotionLimits, Phase, RotaryAxis, RotaryTable, SpeedPlan, TableMotion, TablePosition,
+    TiltingHead, plan_joints, plan_speed,
 };
 pub use morphology::{
-    Approximated, Bite, CurveOffset, Cutter, CutterSurface, Deformation, EdgeKind, FaceSpot,
-    Finish, HeightField, Join, Lattice, LatticeKind, SharpLine, SolidFace, Sweep, Thread,
+    Approximated, Bite, Ceiling, Contact, CurveOffset, Cutter, CutterSurface, Deformation,
+    EdgeKind, FaceSpot, Finish, Footprint, HeightField, Join, Lattice, LatticeKind, MaterialField,
+    Obstacles, SeenFrom, SharpLine, Sheet, SolidFace, Sweep, Thread, ToolBody, ToolMotion,
+    ToolPose,
 };
 pub use numeric::{Exact, Interval, Orientation};
 pub use primitives::{

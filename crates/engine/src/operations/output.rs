@@ -5,6 +5,7 @@ use std::f64::consts::FRAC_PI_4;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Monitor;
+use slicerin_cam::settings::Controller;
 use slicerin_fdm::Firmware;
 use slicerin_gcode::{Dialect, Retraction, write_with_lines};
 use slicerin_kernel::Tolerance;
@@ -131,6 +132,13 @@ impl Operation for WriteGcode {
     }
 }
 
+fn controlled_by(controller: Controller) -> Dialect {
+    match controller {
+        Controller::Grbl => Dialect::Grbl,
+        Controller::Printhor => Dialect::Printhor,
+    }
+}
+
 /// The G-code, and the number of its lines up to the end of each step.
 fn gcode(
     plan: &Plan,
@@ -143,18 +151,20 @@ fn gcode(
         (Profile::Printer, Firmware::Marlin) => (Dialect::Marlin, machine.arcs),
         (Profile::Printer, Firmware::Klipper) => (Dialect::Klipper, machine.arcs),
         (Profile::Printer, Firmware::Printhor) => (Dialect::Printhor, machine.arcs),
-        (Profile::Laser, _) => (Dialect::Grbl, laser.arcs),
-        (Profile::Mill, _) => (Dialect::Grbl, mill.arcs),
+        (Profile::Laser, _) => (controlled_by(laser.controller), laser.arcs),
+        (Profile::Mill, _) => (controlled_by(mill.controller), mill.arcs),
     };
     let settings = slicerin_gcode::Settings {
         dialect,
         filament_diameter: material.filament_diameter_mm,
         arcs,
+        splines: plan.settings.profile == Profile::Printer && machine.has_beziers(),
         retraction: Retraction {
             length: machine.retraction_length_mm,
             speed: machine.retraction_speed_mm_s,
         },
         full_power: laser.full_power,
+        full_speed: mill.max_spindle_rpm,
         has_tool_changer: mill.tool_changer,
         origin: plan.origin,
     };

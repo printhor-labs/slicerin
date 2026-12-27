@@ -305,6 +305,7 @@ impl Alternative {
             history: History::new(session.document().clone()),
             plan: None,
             tolerance: session.tolerance,
+            tools: session.tools.clone(),
             ready_scans: session.ready_scans.clone(),
             ready_smooth: session.ready_smooth.clone(),
             is_deferring: session.is_deferring,

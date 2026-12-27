@@ -28,7 +28,7 @@ use std::sync::mpsc::Receiver;
 
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use eframe::egui_wgpu::RenderState;
-use slicerin_engine::{ObjectId, Profile, Settings, Vec3};
+use slicerin_engine::{ObjectId, Profile, Settings, ToolLibrary, Vec3};
 
 pub use assistant::{Answer, RequestId, Tool};
 pub use claude::{Access, Call, CallId, Caller, Heard, Server, listen};
@@ -48,6 +48,7 @@ use saved::SavedSettings;
 use studio::{Status, Studio};
 use ui::chat::{ChatPage, ChatRequest, Choice, Service};
 use ui::saved::{SavedPage, SavedRequest};
+use ui::tools::ToolCard;
 use ui::{
     Cameras, Editor, ModelPage, ModelRequest, Page, ResultPage, Room,
     result::{Focus, Request},
@@ -62,13 +63,42 @@ const SETTINGS_KEY: &str = "slicerin.settings";
 
 /// Where the settings with a name are kept.
 const SAVED_KEY: &str = "slicerin.settings.saved";
+/// The tools of the milling machine.
+const TOOLS_KEY: &str = "slicerin.tools";
 
 /// Where the chosen language is kept. `index.html` reads it too.
 const LANGUAGE_KEY: &str = "slicerin.language";
 
-/// What a user of this version should know.
-const CAUTION: &str = "Beta: this version can still fail while it runs. Save your work often, check \
-                       the G-code before you print and watch the machine.";
+/// How far this version is for one kind of machine. `README.md` says the same.
+struct Stage {
+    name: &'static str,
+    color: egui::Color32,
+    /// What a user should know.
+    caution: &'static str,
+}
+
+impl Stage {
+    const BETA: Self = Self {
+        name: "BETA",
+        color: theme::WARN,
+        caution: "Beta: this version can still fail while it runs. Save your work often, check \
+                  the G-code before you print and watch the machine.",
+    };
+    const ALPHA: Self = Self {
+        name: "ALPHA",
+        color: theme::ERROR,
+        caution: "Alpha: lasers and milling machines are new here, and much may still be wrong. Save \
+                  your work often, check the G-code, try it first without the beam or in the air, \
+                  and never leave the machine alone.",
+    };
+
+    fn of(profile: Profile) -> &'static Self {
+        match profile {
+            Profile::Printer => &Self::BETA,
+            Profile::Laser | Profile::Mill => &Self::ALPHA,
+        }
+    }
+}
 
 /// The version of the app.
 const VERSION: &str = concat!("Version ", env!("CARGO_PKG_VERSION"));
@@ -130,6 +160,7 @@ pub struct SlicerinApp {
     /// The settings with a name, and the window for them.
     saved: SavedSettings,
     saved_page: SavedPage,
+    tool_card: ToolCard,
     /// What the host has already stored.
     stored: Stored,
     /// The language, if the user chose one.
@@ -145,6 +176,7 @@ pub struct SlicerinApp {
 struct Stored {
     settings: Settings,
     saved: SavedSettings,
+    tools: ToolLibrary,
     choice: Choice,
     language: Option<Language>,
 }
@@ -203,6 +235,7 @@ impl SlicerinApp {
             news_height: 0.0,
             saved: SavedSettings::default(),
             saved_page: SavedPage::default(),
+            tool_card: ToolCard::default(),
             stored: Stored::default(),
             language: None,
             is_outdated: false,
@@ -230,6 +263,9 @@ impl SlicerinApp {
         let read = |key| context.storage.and_then(|storage| storage.get_string(key));
         let saved = read(SAVED_KEY).and_then(|text| serde_json::from_str(&text).ok());
         app.saved = saved.unwrap_or_default();
+        if let Some(tools) = read(TOOLS_KEY).and_then(|text| serde_json::from_str(&text).ok()) {
+            app.studio.recall_tools(tools);
+        }
         if let Some(language) = read(LANGUAGE_KEY).and_then(|tag| Language::from_tag(&tag)) {
             app.choose_language(language);
         }
@@ -377,8 +413,9 @@ impl SlicerinApp {
         let Some(sliced) = self.studio.result().filter(|_| is_current) else {
             return self.studio.complain("Slice the parts first.");
         };
-        if sliced.summary.plan.profile != Profile::Printer {
-            return self.studio.complain("Only prints can be sent by USB.");
+        if !self.result_page.printer.fits(self.studio.settings()) {
+            let text = "Another kind of machine is connected. Disconnect it first.";
+            return self.studio.complain(text);
         }
         match self.result_page.printer.print(sliced) {
             Ok(()) => self.host.wake_printer(),
@@ -785,6 +822,11 @@ impl SlicerinApp {
         }
     }
 
+    /// How far this version is for the machine that is chosen.
+    fn stage(&self) -> &'static Stage {
+        Stage::of(self.studio.settings().profile)
+    }
+
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             if let Some(icon) = &self.icon {
@@ -796,7 +838,8 @@ impl SlicerinApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(RichText::new(tr("Slicerin")).size(17.0).strong());
-                    theme::badge(ui, &tr("BETA")).on_hover_text(tr(CAUTION));
+                    let stage = self.stage();
+                    theme::badge(ui, &tr(stage.name), stage.color).on_hover_text(tr(stage.caution));
                 });
                 ui.label(RichText::new(tr(VERSION)).small().color(theme::MUTED));
             });
@@ -819,7 +862,8 @@ impl SlicerinApp {
                 self.steps(ui);
             } else {
                 ui.label(RichText::new(tr("Slicerin")).size(17.0).strong());
-                theme::badge(ui, &tr("BETA"));
+                let stage = self.stage();
+                theme::badge(ui, &tr(stage.name), stage.color);
             }
             let layout = egui::Layout::right_to_left(egui::Align::Center);
             ui.with_layout(layout, |ui| {
@@ -856,7 +900,9 @@ impl SlicerinApp {
         self.install_button(ui);
         ui.separator();
         ui.label(RichText::new(tr(VERSION)).small().color(theme::MUTED));
-        let caution = RichText::new(tr(CAUTION)).small().color(theme::MUTED);
+        let caution = RichText::new(tr(self.stage().caution))
+            .small()
+            .color(theme::MUTED);
         ui.add(egui::Label::new(caution).wrap());
     }
 
@@ -1007,7 +1053,9 @@ impl SlicerinApp {
         if room != Room::Wide {
             return; // The menu has the rest.
         }
-        let caution = RichText::new(tr(CAUTION)).small().color(theme::MUTED);
+        let caution = RichText::new(tr(self.stage().caution))
+            .small()
+            .color(theme::MUTED);
         ui.add(egui::Label::new(caution).wrap());
     }
 
@@ -1086,6 +1134,9 @@ impl SlicerinApp {
         }
         if self.editor.show(ui, self.page, &mut self.studio) {
             self.studio.commit_draft();
+        }
+        if self.page == Page::Material && self.studio.settings().profile == Profile::Mill {
+            self.tool_card.show(ui, &mut self.studio);
         }
     }
 
@@ -1217,12 +1268,14 @@ impl eframe::App for SlicerinApp {
         let choice = self.chat_page.choice(self.chat.access());
         let is_new = self.stored.settings != *self.studio.settings()
             || self.stored.saved != self.saved
+            || self.stored.tools != *self.studio.tools()
             || self.stored.choice != choice
             || self.stored.language != self.language;
         if is_new && let Some(storage) = frame.storage_mut() {
             self.stored = Stored {
                 settings: *self.studio.settings(),
                 saved: self.saved.clone(),
+                tools: self.studio.tools().clone(),
                 choice,
                 language: self.language,
             };
@@ -1237,6 +1290,9 @@ impl eframe::App for SlicerinApp {
         }
         if let Ok(text) = serde_json::to_string(&self.saved) {
             storage.set_string(SAVED_KEY, text);
+        }
+        if let Ok(text) = serde_json::to_string(self.studio.tools()) {
+            storage.set_string(TOOLS_KEY, text);
         }
         if let Some(language) = self.language {
             storage.set_string(LANGUAGE_KEY, language.code().to_owned());

@@ -1,6 +1,19 @@
 //! What the settings of all processes have in common.
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// The program that runs in a laser or a milling machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Controller {
+    /// Used by many small machines, also in newer versions such as grblHAL and FluidNC.
+    #[default]
+    Grbl,
+    /// Counts the power and the speed of the spindle from 0 to 255.
+    Printhor,
+}
 
 /// A setting with a value that cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Error)]

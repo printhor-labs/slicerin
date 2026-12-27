@@ -1,19 +1,25 @@
 //! From solids to a program.
 
+mod contour;
+mod indexed;
+mod leaning;
+
 use std::sync::Arc;
 
 use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Stage};
 use slicerin_cam::settings::InvalidSetting;
 use slicerin_kernel::{
     Arc2, Bounds2, Bounds3, Curve, Cutter, CutterSurface, FillRule, HeightField, Join, Location,
-    Outline, Path2, Point2, Point3, Region2, RegionError, Solid, Tolerance, Vec2, Vec3,
+    Outline, Part, Path2, Point2, Point3, Region2, RegionError, Solid, SolidError, Tolerance, Vec2,
+    Vec3,
 };
-use slicerin_motion::{Blank, Event, Head, Machine, Program, Role, Route};
+use slicerin_motion::{Blank, Event, Head, Machine, Program, Role, Route, Turn};
 use thiserror::Error;
 
+use crate::adaptive::{self, Task, Trip};
 use crate::finish;
 use crate::holes::{self, Hole};
-use crate::settings::{FinishPattern, MillSettings, WorkOrigin};
+use crate::settings::{ClearingPattern, FinishPattern, MillSettings, RotaryAxes, WorkOrigin};
 use crate::shadow::{Edge, Shadows, bands};
 use crate::way::{Bridges, Feeds, Way};
 
@@ -55,8 +61,11 @@ pub struct MillPart<'a> {
     pub origin: Point3,
 }
 
-/// A program, and what is needed to verify and show it. Z = 0 is the top of the material, and X and
+/// A program, and what is needed to verify and show it. Without rotary axes, Z = 0 is the top of the material, and X and
 /// Y begin at the front left of the bed.
+///
+/// If the machine has rotary axes, that is so while they are at zero. After a
+/// [`Turn`](slicerin_motion::Turn), the curves are still where the tool goes in the machine.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MillPlan {
     /// The program.
@@ -65,10 +74,11 @@ pub struct MillPlan {
     pub machine: Machine,
     /// The box of the material.
     pub stock: Bounds3,
-    /// Z where each level ends, from the highest one.
+    /// Z where each level ends, from the highest one. If the part is turned, this is the highest point of
+    /// the part for each side instead.
     pub levels: Vec<f64>,
-    /// Where the G-code has its origin.
-    pub origin: Point2,
+    /// Where the G-code has its origin. With rotary axes it is the point where they meet.
+    pub origin: Point3,
 }
 
 /// Why something cannot be milled.
@@ -77,6 +87,47 @@ pub enum MillError {
     /// Some settings are not valid.
     #[error("some settings are not valid: {}", join(.0))]
     Settings(Vec<InvalidSetting>),
+    /// The tool can only lean if the machine turns the work.
+    #[error(
+        "the finish `leaning` turns the material while the tool cuts, but the machine has no rotary axes. Choose \
+         them in the settings `mill.rotary`, or another finish"
+    )]
+    NoAxesToLean,
+    /// A head with one axis could only tilt, and not reach all around.
+    #[error(
+        "a head that tilts needs two rotary axes, but the machine has only one. Choose the axes `ac` or `bc` in the \
+         settings `mill.rotary`, or the place `table`"
+    )]
+    HeadNeedsTwoAxes,
+    /// The head has to go farther than the machine can.
+    #[error(
+        "with the pivot {pivot:.1} mm above the holder, the head has to go over {:.1} × {:.1} × {:.1} mm to tilt around \
+         the part, but the machine only has {:.1} × {:.1} × {:.1} mm. Use a smaller part, shorter tools, or fewer sides",
+        needed.x, needed.y, needed.z, available.x, available.y, available.z
+    )]
+    NoRoomForHead {
+        /// How far the pivot is above the holder, in mm.
+        pivot: f64,
+        /// How far each axis has to go, in mm.
+        needed: slicerin_kernel::Vec3,
+        /// How far each axis can go, in mm.
+        available: slicerin_kernel::Vec3,
+    },
+    /// Only a ball touches the surface in the same way however it leans.
+    #[error(
+        "the finish `leaning` needs a finisher with a ball end: with a diameter of {diameter:.2} mm, its corner \
+         radius must be {:.2} mm. Change the finisher, or choose another finish",
+        diameter / 2.0
+    )]
+    NoBall {
+        /// The diameter of the finisher, in mm.
+        diameter: f64,
+    },
+    /// There are too many samples of the material.
+    #[error(
+        "the material is too large to simulate a tool that leans. Use a smaller part or another finish"
+    )]
+    TooLargeToLean,
     /// There are no parts.
     #[error("there is nothing to mill")]
     Nothing,
@@ -114,6 +165,18 @@ pub enum MillError {
         /// The height of the machine, in mm.
         available: f64,
     },
+    /// The part cannot turn below the tool.
+    #[error(
+        "the tool has to move over {needed:.1} mm of height so that the material can turn below it, but \
+         the machine only has {available:.1} mm. Use a smaller part, less material around it, or a \
+         smaller table"
+    )]
+    NoRoomToTurn {
+        /// The height that is needed, in mm.
+        needed: f64,
+        /// The height of the machine, in mm.
+        available: f64,
+    },
     /// The passes are too thin for the height.
     #[error(
         "there would be more than {MOST_LEVELS} levels; use deeper passes, or larger scallops for the finish"
@@ -122,6 +185,9 @@ pub enum MillError {
     /// The geometry cannot be calculated.
     #[error(transparent)]
     Region(#[from] RegionError),
+    /// A turned part cannot be calculated.
+    #[error(transparent)]
+    Solid(#[from] SolidError),
     /// The monitor asked to stop.
     #[error("the job was cancelled")]
     Cancelled,
@@ -149,6 +215,23 @@ pub fn plan(
     monitor: &dyn Monitor,
 ) -> Result<MillPlan, MillError> {
     settings.validate().map_err(MillError::Settings)?;
+    if settings.process.finish == FinishPattern::Leaning {
+        let finisher = &settings.finisher;
+        if settings.rotary.axes == RotaryAxes::None {
+            return Err(MillError::NoAxesToLean);
+        }
+        if (finisher.corner_radius_mm - finisher.diameter_mm / 2.0).abs() > 1e-6 {
+            return Err(MillError::NoBall {
+                diameter: finisher.diameter_mm,
+            });
+        }
+    }
+    if settings.rotary.axes == RotaryAxes::A && settings.rotary.head().is_some() {
+        return Err(MillError::HeadNeedsTwoAxes);
+    }
+    if settings.rotary.axes != RotaryAxes::None {
+        return indexed::plan(input, settings, monitor);
+    }
     let job = Job::new(input, settings)?;
     let shadows = job.shadows()?;
     if monitor.is_cancelled() {
@@ -191,7 +274,7 @@ pub fn plan(
             depth: drill.peck_mm,
         };
         way.use_tool(feeds, start);
-        holes::drill(&mut way, &job.holes, drill, process.through_mm);
+        holes::drill(&mut way, &job.holes, drill, process.through_mm, 0.0);
     }
     monitor.progress(SHARES[2]);
     if process.finish != FinishPattern::None {
@@ -222,12 +305,12 @@ pub fn plan(
         machine: job.machine()?,
         stock: job.stock,
         origin: match settings.machine.origin {
-            WorkOrigin::StockCorner => Point2::new(job.stock.min().x, job.stock.min().y),
+            WorkOrigin::StockCorner => Point3::new(job.stock.min().x, job.stock.min().y, 0.0),
             WorkOrigin::StockCenter => {
                 let center = job.stock.center();
-                Point2::new(center.x, center.y)
+                Point3::new(center.x, center.y, 0.0)
             }
-            WorkOrigin::Bed => Point2::ORIGIN,
+            WorkOrigin::Bed => Point3::ORIGIN,
         },
         levels: job.levels,
     })
@@ -319,10 +402,11 @@ impl<'a> Job<'a> {
             &surface,
             &settings.drill,
             -thickness,
+            process.through_mm,
             input.tolerance,
         );
         let last = -thickness - process.through_mm;
-        let mut wanted = level_faces(&parts);
+        let mut wanted = level_faces(&parts, 0.0);
         wanted.retain(|height| *height < 0.0 && *height > -thickness);
         wanted.push(last);
         if process.tabs > 0 {
@@ -335,10 +419,10 @@ impl<'a> Job<'a> {
             FinishPattern::Waterline | FinishPattern::Both
         ) {
             let step = finish::spacing(settings.finisher.tool().cutter, process.scallop_mm);
-            waterlines = divided(&[last], step)?;
+            waterlines = divided(&[last], 0.0, step)?;
         }
         Ok(Self {
-            levels: divided(&wanted, settings.cutter.step_down_mm)?,
+            levels: divided(&wanted, 0.0, settings.cutter.step_down_mm)?,
             waterlines,
             settings,
             tolerance: input.tolerance,
@@ -440,50 +524,16 @@ impl<'a> Job<'a> {
             // Every pocket is finished before the next one.
             let mut pockets: Vec<_> = area.parts().iter().collect();
             while !pockets.is_empty() {
-                let from = way.place();
-                let distances = pockets.iter().map(|pocket| {
-                    let start = pocket.outer().starting_near(from).start();
-                    start.distance(from)
-                });
-                let nearest = distances.enumerate().min_by(|a, b| a.1.total_cmp(&b.1));
-                let pocket = pockets.swap_remove(nearest.map_or(0, |(index, _)| index));
-                let loops: Vec<Path2> = pocket.loops().cloned().collect();
-                let pocket = Region2::from_loops(&loops, FillRule::Positive, tolerance)?.region;
-                let mut rings = Vec::new();
-                loop {
-                    // From the original each time, so that errors do not add up.
-                    let inner = grown(&pocket, -step * (rings.len() + 1) as f64)?;
-                    if inner.is_empty() {
-                        break;
-                    }
-                    rings.push(inner);
-                }
-                let free = Outline::new(&grown(&pocket, 0.02)?, tolerance.fit);
+                let pocket = pockets.swap_remove(nearest(&pockets, way.place()));
+                let pocket = self.normalized(pocket)?;
                 // Where the pocket ends without a wall, its own edge is also a ring.
-                let is_wall = |path: &&Path2| {
+                let is_wall = |path: &Path2| {
                     let curves = path.curves().iter();
                     let mut points = curves.flat_map(|curve| [curve.start(), curve.point(0.5)]);
                     points.all(|point| walls.locate(point) == Location::Boundary)
                 };
-                let edges: Vec<Path2> = pocket
-                    .loops()
-                    .filter(|path| !is_wall(path))
-                    .cloned()
-                    .collect();
-                let rings = rings.iter().rev().map(|ring| ring.loops().collect());
-                for ring in rings.chain([edges.iter().collect::<Vec<_>>()]) {
-                    for path in ring {
-                        self.around(
-                            way,
-                            path,
-                            true,
-                            [above, height],
-                            Role::Rough,
-                            Some(&free),
-                            None,
-                        );
-                    }
-                }
+                let levels = [above, height];
+                let free = self.clear_pocket(way, &pocket, is_wall, Role::Rough, step, levels)?;
                 let border = Outline::new(&pocket, 2.0 * tolerance.fit);
                 let (own, others) = contours.into_iter().partition(|path| {
                     let mut starts = path.curves().iter().map(slicerin_kernel::Curve::start);
@@ -523,6 +573,57 @@ impl<'a> Job<'a> {
         Ok(())
     }
 
+    /// A part of a region as a region of its own.
+    fn normalized(&self, part: &Part) -> Result<Region2, MillError> {
+        let loops: Vec<Path2> = part.loops().cloned().collect();
+        Ok(Region2::from_loops(&loops, FillRule::Positive, self.tolerance)?.region)
+    }
+
+    /// Removes the material in a pocket between two heights. At its edges, except where they are walls
+    /// for the caller, the cutter goes along them. Returns where the cutter can move freely.
+    fn clear_pocket(
+        &self,
+        way: &mut Way,
+        pocket: &Region2,
+        is_wall: impl Fn(&Path2) -> bool,
+        edge_role: Role,
+        step: f64,
+        levels: [f64; 2],
+    ) -> Result<Outline, MillError> {
+        let tolerance = self.tolerance;
+        let grown = |distance: f64| {
+            let grown = pocket.offset(distance, Join::Round, tolerance);
+            grown.map(|grown| grown.region)
+        };
+        let mut rings = Vec::new();
+        loop {
+            // From the original each time, so that errors do not add up.
+            let inner = grown(-step * (rings.len() + 1) as f64)?;
+            if inner.is_empty() {
+                break;
+            }
+            rings.push(inner);
+        }
+        let free = Outline::new(&grown(0.02)?, tolerance.fit);
+        let edges: Vec<&Path2> = pocket.loops().filter(|path| !is_wall(path)).collect();
+        let is_cleared = self.settings.process.clearing == ClearingPattern::Adaptive
+            && self.clear(way, pocket, &rings, step, levels)?;
+        // Edges that are not walls are cleared with the rest.
+        let keeps_edges = !is_cleared || edge_role != Role::Rough;
+        if is_cleared {
+            rings.clear();
+        }
+        for ring in rings.iter().rev() {
+            for path in ring.loops() {
+                self.around(way, path, true, levels, Role::Rough, Some(&free), None);
+            }
+        }
+        for path in edges.into_iter().filter(|_| keeps_edges) {
+            self.around(way, path, true, levels, edge_role, Some(&free), None);
+        }
+        Ok(free)
+    }
+
     /// Goes around a closed line with the part at the side that the settings ask for.
     ///
     /// The spindle turns clockwise. If the material is at the right of the cutter, its edge moves
@@ -547,6 +648,51 @@ impl<'a> Job<'a> {
         } else {
             way.around(&path.reversed(), levels, role, free, bridges);
         }
+    }
+
+    /// Clears a pocket with a limited contact. Returns whether nothing is left for rings.
+    fn clear(
+        &self,
+        way: &mut Way,
+        pocket: &Region2,
+        rings: &[Region2],
+        step: f64,
+        [above, height]: [f64; 2],
+    ) -> Result<bool, MillError> {
+        let radius = way.feeds.tool.cutter.radius();
+        let (min, max) = (self.stock.min(), self.stock.max());
+        let corners = [min, max].map(|corner| Point2::new(corner.x, corner.y));
+        let clearing = adaptive::clear(&Task {
+            pocket,
+            rings,
+            step,
+            radius,
+            stock: Bounds2::from_point(corners[0]).union(Bounds2::from_point(corners[1])),
+            // The contact on a straight line.
+            contact: libm::acos((1.0 - step / radius).clamp(-1.0, 1.0)),
+            is_right: self.settings.process.climb,
+            tolerance: self.tolerance,
+        })?;
+        for trip in &clearing.trips {
+            match trip {
+                Trip::Enter(circle) => {
+                    // The material that is left is outside of the circle, on its right.
+                    self.around(way, circle, true, [above, height], Role::Rough, None, None);
+                }
+                Trip::Pass { path, is_linked } => {
+                    let start = path.start();
+                    let start = Point3::new(start.x, start.y, height);
+                    if *is_linked {
+                        way.cut_to(start, way.feeds.feed, Role::Rough);
+                    } else {
+                        way.arrive(path.start(), above);
+                        way.cut_to(start, way.feeds.plunge, Role::Entry);
+                    }
+                    way.along(path, [height; 2], way.feeds.feed, Role::Rough);
+                }
+            }
+        }
+        Ok(!clearing.is_partial)
     }
 
     /// Where the drill makes the holes, so that the cutter stays out.
@@ -703,12 +849,18 @@ impl<'a> Job<'a> {
             motion: settings.limits(),
             head: Head::Spindle {
                 max_speed: machine.max_spindle_rpm,
-                blank: Arc::new(Blank {
+                blanks: Arc::new([Blank {
+                    turn: Turn::NONE,
                     stock,
                     part,
                     undersides,
+                    lowest: min.z,
+                    holding: None,
                     part_volume,
-                }),
+                }]),
+                swing: 0.0,
+                leaning: None,
+                nose: machine.nose(),
             },
         })
     }
@@ -724,31 +876,45 @@ fn blocked_by(drilled: &Region2, path: &Path2) -> bool {
     })
 }
 
-/// The heights of the level faces that look up. Each one needs a pass that ends there.
-fn level_faces(parts: &[(&Solid, Vec3)]) -> Vec<f64> {
+/// The area that starts nearest to a place.
+fn nearest(pockets: &[&Part], from: Point2) -> usize {
+    let distances = pockets.iter().map(|pocket| {
+        let start = pocket.outer().starting_near(from).start();
+        start.distance(from)
+    });
+    let nearest = distances.enumerate().min_by(|a, b| a.1.total_cmp(&b.1));
+    nearest.map_or(0, |(index, _)| index)
+}
+
+/// The heights of the level faces that look up. Each one needs a pass that ends there. The corners of a
+/// face may differ by `error`, because turning a part rounds them; then its highest point counts.
+fn level_faces(parts: &[(&Solid, Vec3)], error: f64) -> Vec<f64> {
     let mut faces: Vec<(f64, f64)> = Vec::new();
     for (solid, offset) in parts {
         for [a, b, c] in solid.mesh().corners() {
             let double = (b - a).cross(c - a);
-            if a.z == b.z && b.z == c.z && double.z > 0.0 {
-                faces.push((a.z + offset.z, double.z / 2.0));
+            let (low, high) = (a.z.min(b.z).min(c.z), a.z.max(b.z).max(c.z));
+            // Triangles that are small and steep may also have almost the same heights.
+            let is_level = high == low || high - low <= error && double.z > 0.999 * double.norm();
+            if is_level && double.z > 0.0 {
+                faces.push((high + offset.z, double.z / 2.0));
             }
         }
     }
     faces.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let groups = faces.chunk_by(|a, b| a.0 == b.0);
+    let groups = faces.chunk_by(|a, b| b.0 - a.0 <= error);
     let large = groups.filter(|group| group.iter().map(|face| face.1).sum::<f64>() >= LEVEL_AREA);
-    large.map(|group| group[0].0).collect()
+    large.map(|group| group[group.len() - 1].0).collect()
 }
 
-/// From the top to the lowest of some heights, with at most `step` between two of them. All of them
+/// From a top to the lowest of some heights below it, with at most `step` between two of them. All of them
 /// are there.
-fn divided(wanted: &[f64], step: f64) -> Result<Vec<f64>, MillError> {
+fn divided(wanted: &[f64], top: f64, step: f64) -> Result<Vec<f64>, MillError> {
     let mut wanted = wanted.to_vec();
     wanted.sort_by(|a, b| b.total_cmp(a));
     wanted.dedup();
     let mut levels = Vec::new();
-    let mut last = 0.0;
+    let mut last = top;
     for height in wanted {
         let count = ((last - height) / step - 1e-9).ceil().max(1.0);
         if count + levels.len() as f64 > MOST_LEVELS {
@@ -838,11 +1004,11 @@ mod tests {
         let plan = plan(&input, settings, &codes).unwrap();
         let verified = verify(&plan.program, &plan.machine, &TOLERANCE);
         let verified = verified.unwrap_or_else(|problems| panic!("{problems:?}"));
-        let Head::Spindle { blank, .. } = &plan.machine.head else {
+        let Head::Spindle { blanks, .. } = &plan.machine.head else {
             unreachable!()
         };
-        let left = verified.remains().unwrap().heights();
-        let wanted = blank.part.heights();
+        let left = verified.remains()[0].heights();
+        let wanted = blanks[0].part.heights();
         let above = left.iter().zip(wanted);
         // Some lines at the walls are always on the wrong side, and a ball does not reach the foot of
         // a steep one.
@@ -871,7 +1037,7 @@ mod tests {
         assert!(above < 1e-3, "{above}");
         assert_eq!(codes, []);
         assert_eq!(plan.levels.last(), Some(&-6.2));
-        assert_eq!(plan.origin, Point2::new(40.0, 40.0));
+        assert_eq!(plan.origin, Point3::new(40.0, 40.0, 0.0));
         // A slot of 6 mm around it and the hole, 6.2 mm deep but without the bridges.
         let slot = 6.0 * (200.0 + std::f64::consts::PI * 6.0);
         let hole = std::f64::consts::PI * 64.0;
@@ -882,6 +1048,33 @@ mod tests {
             difference.abs() < 0.03 * expected,
             "{difference} {expected}"
         );
+    }
+
+    #[test]
+    fn adaptive_clearing_leaves_the_same_part() {
+        let plate = block(&[rectangle(0.0, 0.0, 60.0, 40.0)], 10.0);
+        let hole = block(
+            &[
+                rectangle(8.0, 8.0, 44.0, 24.0),
+                circle(30.0, 20.0, 4.0),
+                // A slot that is too narrow for more than rings.
+                rectangle(51.0, 16.0, 5.0, 7.0),
+            ],
+            20.0,
+        );
+        let up = Affine3::translation(Vec3::new(0.0, 0.0, 4.5));
+        let hole = hole.transformed(up, &TOLERANCE).unwrap();
+        let part = plate.difference(&hole, &TOLERANCE).unwrap();
+        let mut settings = MillSettings::default();
+        let (_, rings, _, _) = milled(&part, &settings);
+        settings.process.clearing = ClearingPattern::Adaptive;
+        for climb in [true, false] {
+            settings.process.climb = climb;
+            let (_, statistics, above, _) = milled(&part, &settings);
+            assert!(above < 1e-3, "{above}");
+            let difference = statistics.removed - rings.removed;
+            assert!(difference.abs() < 0.01 * rings.removed, "{difference}");
+        }
     }
 
     #[test]
@@ -1012,6 +1205,21 @@ mod tests {
         // The length that it asks for is enough.
         settings.cutter.length_mm = 20.2;
         milled(&part, &settings);
+        // A wide spindle close above the holder needs a longer one, but only if its size is known.
+        settings.cutter.cutting_length_mm = 21.0;
+        settings.cutter.length_mm = 21.0;
+        settings.cutter.holder_diameter_mm = 6.0;
+        milled(&part, &settings);
+        settings.stock.side_margin_mm = 40.0;
+        settings.machine.head_diameter_mm = 100.0;
+        settings.machine.head_height_mm = 0.0;
+        settings.cutter.length_mm = 15.0;
+        settings.cutter.cutting_length_mm = 15.0;
+        let plan = super::plan(&input, &settings, &()).unwrap();
+        let problems = verify(&plan.program, &plan.machine, &TOLERANCE).unwrap_err();
+        let is_spindle =
+            |problem: &Problem| matches!(problem, Problem::Spindle { length: 15.0, .. });
+        assert!(problems.iter().any(is_spindle), "{problems:?}");
     }
 
     #[test]

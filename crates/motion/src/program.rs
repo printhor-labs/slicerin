@@ -2,9 +2,13 @@
 
 use std::f64::consts::FRAC_PI_4;
 
+use crate::Ram;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use slicerin_kernel::{Curve3, Cutter};
+use slicerin_kernel::{
+    Affine3, Curve3, Cutter, HeadAxes, MotionLimits, Point3, RotaryTable, Rotation3, TableMotion,
+    TablePosition, TiltingHead, Vec3,
+};
 
 /// Everything that a machine does, in order.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
@@ -21,8 +25,35 @@ pub enum Step {
     Travel(Travel),
     /// Moves while it works.
     Work(Work),
+    /// Moves all axes at once, so that the tool leans in another way at the end.
+    Lean(Lean),
     /// Changes the state of the machine.
     Event(Event),
+}
+
+/// A movement in which the work may turn while the tool moves. All axes begin and end together.
+///
+/// After the first one of a program, the tool only moves in this way, because the work may be in any position.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Lean {
+    /// How the axes move, with the tip in the coordinates of the machine.
+    pub motion: TableMotion,
+    /// How the controller counts the angles, for its axes A, B and C. `None` for an axis that the machine does
+    /// not have.
+    pub counted: [Option<Counted>; 3],
+    /// The requested time, in seconds. The machine takes longer where an axis is not fast enough.
+    pub seconds: f64,
+    /// What happens to the material, and what it is for. `None` if it does not touch any.
+    pub work: Option<(Engagement, Role)>,
+}
+
+/// How a controller counts the angle of a rotary axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Counted {
+    /// Which angle of a [`TablePosition`] it is: 0 or 1.
+    pub angle: usize,
+    /// Whether it counts the other way round.
+    pub is_reversed: bool,
 }
 
 /// A movement without work.
@@ -155,6 +186,164 @@ pub enum Event {
     Spindle(f64),
     /// Puts another tool into the spindle.
     Tool(Tool),
+    /// Turns the work, so that another side of it is up. The tool stays where it is. The curves that
+    /// follow are the way of the tool as before, in the coordinates of the machine, which do not turn.
+    ///
+    /// If a head tilts the tool instead ([`Turn::tilt`]), all this is the same in the frame that tilts with it.
+    Turn(Turn),
+}
+
+/// A position of the rotary axes of a machine.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Turn {
+    /// The angles of the axes A, B and C, in degrees and as the controller counts them. `None` for an
+    /// axis that the machine does not have.
+    pub angles: [Option<f64>; 3],
+    /// How the work is turned, compared with all axes at zero.
+    pub rotation: Rotation3,
+    /// The point where all axes meet. The axes of a head do not go through it, but the frame that tilts with the
+    /// head turns about it.
+    pub center: Point3,
+    /// How the head stands, if it has some of the axes. Then the coordinates are those of a frame that tilts with
+    /// it. `None` if all axes are under the work.
+    pub tilt: Option<Tilt>,
+}
+
+/// How a head stands that tilts the tool.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Tilt {
+    /// All rotary axes of the machine. Those of the head turn the other way here, as a table would.
+    pub table: RotaryTable,
+    /// Their angles in radians.
+    pub angles: [f64; 2],
+    /// Which of them the head has.
+    pub axes: HeadAxes,
+    /// How far the lower end of the holder of the tool is from the pivot, where the axes of the head meet, in mm.
+    pub to_holder: f64,
+    /// The part of the head above the pivot, which does not tilt. `None` if its size is not known; then nothing checks
+    /// it.
+    pub ram: Option<Ram>,
+}
+
+impl Tilt {
+    /// The head with a tool in it.
+    pub fn head(&self, tool: Option<&Tool>) -> TiltingHead {
+        TiltingHead {
+            axes: self.axes,
+            pivot: self.to_holder + tool.map_or(0.0, |tool| tool.length),
+        }
+    }
+}
+
+impl Turn {
+    /// The position in which nothing is turned, for a machine without rotary axes.
+    pub const NONE: Self = Self {
+        angles: [None; 3],
+        rotation: Rotation3::IDENTITY,
+        center: Point3::ORIGIN,
+        tilt: None,
+    };
+
+    /// From where something is with all axes at zero to where it is now.
+    pub fn place(&self) -> Affine3 {
+        Affine3::rotation_about(self.center, self.rotation)
+    }
+
+    /// From the coordinates of the curves to where the linear axes of the machine have to be. This only differs if a
+    /// head tilts the tool.
+    pub fn in_machine(&self, tool: Option<&Tool>) -> Affine3 {
+        let tilt = self.tilt.map(|tilt| {
+            let head = tilt.head(tool);
+            head.place(&tilt.table, self.center, tilt.angles)
+        });
+        tilt.unwrap_or(Affine3::IDENTITY)
+    }
+
+    /// From the tip of the tool to the pivot of the head, seen from the work. Zero without such a head.
+    pub fn arm(&self, tool: Option<&Tool>) -> Vec3 {
+        let length = self.tilt.map_or(0.0, |tilt| tilt.head(tool).pivot);
+        self.rotation.inverse() * Vec3::Z * length
+    }
+
+    /// Whether the tool stands as in the machine without rotary axes, so that its length can be measured.
+    pub fn is_upright(&self) -> bool {
+        (self.in_machine(None) * Vec3::Z - Vec3::Z).norm() < 1e-9
+    }
+
+    /// How a head gets here from another position while the tip stays at a place of its frame. The linear axes have to
+    /// move too, because they carry the pivot. In each of these movements all axes go straight on, and the tip leaves
+    /// its place by at most `tolerance` mm. Empty if there is no such head.
+    ///
+    /// The pivot goes straight on, but it should follow an arc: the tip turns about the centre at a distance `r`, and the
+    /// pivot about the tip at a distance `l`. For an angle `w`, a line leaves such an arc by at most `w² (r + l) / 8`.
+    ///
+    /// # References
+    ///
+    /// - [Linear interpolation](https://en.wikipedia.org/wiki/Linear_interpolation)
+    pub fn movements_from(
+        &self,
+        before: Option<&Self>,
+        tip: Point3,
+        tool: Option<&Tool>,
+        tolerance: f64,
+    ) -> Vec<TableMotion> {
+        let Some(tilt) = self.tilt else {
+            return Vec::new();
+        };
+        let from = before.and_then(|before| before.tilt);
+        let from = from.map_or([0.0; 2], |from| from.angles);
+        let angles = |share: f64| {
+            [0, 1].map(|index| from[index] + (tilt.angles[index] - from[index]) * share)
+        };
+        let between = |start: f64, end: f64| {
+            let [from, to] = [start, end].map(|share| TablePosition {
+                tip,
+                angles: angles(share),
+            });
+            let motion = TableMotion::new(tilt.table, self.center, from, to);
+            motion.with_head(Some(tilt.head(tool)))
+        };
+        let reach = tip.distance(self.center) + tilt.head(tool).pivot;
+        let turning = between(0.0, 1.0).turning();
+        let count = (turning * (reach / (8.0 * tolerance)).sqrt()).ceil();
+        let count = count.clamp(1.0, 4096.0) as u32;
+        let share = |index: u32| f64::from(index) / f64::from(count);
+        (0..count)
+            .map(|index| between(share(index), share(index + 1)))
+            .collect()
+    }
+
+    /// What the machine can do along the axes of the curves. If the head is tilted, a movement along one of them
+    /// needs several axes of the machine. The limits are such that no movement within them asks too much of any.
+    pub fn limits(&self, limits: &MotionLimits) -> MotionLimits {
+        if self.tilt.is_none() {
+            return *limits;
+        }
+        let place = self.in_machine(None);
+        // How much of each axis of the machine a movement along each axis of the curves needs.
+        let parts = [Vec3::X, Vec3::Y, Vec3::Z]
+            .map(|axis| place * axis)
+            .map(|part| [part.x.abs(), part.y.abs(), part.z.abs()]);
+        let along = |limit: Vec3| {
+            let limit = [limit.x, limit.y, limit.z];
+            let alone = parts.map(|part| {
+                let own = part.iter().zip(limit).filter(|(part, _)| **part > 1e-9);
+                own.map(|(part, limit)| limit / part)
+                    .fold(f64::INFINITY, f64::min)
+            });
+            let share = (0..3).map(|axis| {
+                let sum = parts.iter().zip(alone).map(|(part, own)| part[axis] * own);
+                limit[axis] / sum.sum::<f64>()
+            });
+            let share = share.fold(1.0, f64::min);
+            Vec3::new(alone[0], alone[1], alone[2]) * share
+        };
+        MotionLimits {
+            speed: along(limits.speed),
+            acceleration: along(limits.acceleration),
+            ..*limits
+        }
+    }
 }
 
 /// A tool of a milling machine.
@@ -182,13 +371,36 @@ pub enum Heater {
     Bed,
 }
 
+impl Counted {
+    /// The angle in degrees, as the controller counts it.
+    pub fn degrees(self, position: &TablePosition) -> f64 {
+        let angle = position.angles.get(self.angle).copied();
+        let angle = angle.unwrap_or(0.0).to_degrees();
+        if self.is_reversed { -angle } else { angle }
+    }
+}
+
+impl Lean {
+    /// Places of the pivot of a head during the movement; see [`TableMotion::pivots`].
+    pub fn pivots(&self, tolerance: f64) -> Vec<Point3> {
+        self.motion.pivots(tolerance)
+    }
+
+    /// The angles of A, B and C, in degrees and as the controller counts them, at some share of the movement.
+    pub fn degrees(&self, share: f64) -> [Option<f64>; 3] {
+        let position = self.motion.position(share);
+        self.counted
+            .map(|counted| counted.map(|counted| counted.degrees(&position)))
+    }
+}
+
 impl Step {
-    /// The path and the requested speed, unless it is an event.
+    /// The path and the requested speed. `None` for an event, and if all axes move.
     pub fn motion(&self) -> Option<(&Curve3, f64)> {
         match self {
             Self::Travel(travel) => Some((&travel.curve, travel.speed)),
             Self::Work(work) => Some((&work.curve, work.speed)),
-            Self::Event(_) => None,
+            Self::Lean(_) | Self::Event(_) => None,
         }
     }
 }
@@ -241,6 +453,7 @@ impl Engagement {
 
 #[cfg(test)]
 mod tests {
+    use slicerin_kernel::RotaryAxis;
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -269,5 +482,74 @@ mod tests {
         let parts = bead.volume(5.0, 0.0, 0.3) + bead.volume(5.0, 0.3, 1.0);
         assert!((whole - parts).abs() < 1e-12);
         assert!(bead.volume(5.0, 0.0, 0.5) < whole / 2.0);
+    }
+
+    /// A head that tilts about Y, above a table that turns.
+    fn turn(tilt: f64) -> Turn {
+        let axis = |way, limit: f64| RotaryAxis::new(way, [-limit, limit]).unwrap();
+        let table = RotaryTable::Double([axis(Vec3::Y, 2.0), axis(Vec3::Z, 7.0)]);
+        let angles = [tilt, 0.5];
+        Turn {
+            angles: [None, Some(-tilt.to_degrees()), Some(28.65)],
+            rotation: table.rotation(angles),
+            center: Point3::new(5.0, 6.0, 7.0),
+            tilt: Some(Tilt {
+                table,
+                angles,
+                axes: HeadAxes::First,
+                to_holder: 120.0,
+                ram: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_head_turns_without_moving_its_tip() {
+        let tool = Tool {
+            number: 1,
+            cutter: Cutter::new(3.0, 0.0).unwrap(),
+            cutting_length: 20.0,
+            length: 40.0,
+            holder_radius: 10.0,
+        };
+        let (before, after) = (turn(0.0), turn(1.4));
+        assert!(before.is_upright() && !after.is_upright());
+        let tip = Point3::new(9.0, 8.0, 60.0);
+        let ways = after.movements_from(Some(&before), tip, Some(&tool), 0.01);
+        assert!(ways.len() > 10, "{}", ways.len());
+        let place = after.in_machine(Some(&tool));
+        assert!(ways.last().unwrap().axes(1.0).tip.distance(place * tip) < 1e-9);
+        assert!(ways[0].axes(0.0).tip.distance(tip) < 1e-9);
+        for way in ways {
+            assert!(way.position(0.5).tip.distance(tip) < 0.01);
+        }
+        assert_eq!(Turn::NONE.movements_from(None, tip, None, 0.01), []);
+    }
+
+    #[test]
+    fn a_tilted_head_keeps_the_limits_of_each_axis() {
+        let limits = MotionLimits {
+            speed: Vec3::new(50.0, 40.0, 10.0),
+            acceleration: Vec3::new(200.0, 200.0, 100.0),
+            deviation: 0.01,
+        };
+        let close = |a: Vec3, b: Vec3| (a - b).norm() < 1e-6;
+        assert!(close(turn(0.0).limits(&limits).speed, limits.speed));
+        let quarter = turn(std::f64::consts::FRAC_PI_2).limits(&limits).speed;
+        assert!(close(quarter, Vec3::new(10.0, 40.0, 50.0)), "{quarter:?}");
+        // All corners of the box, with the head halfway.
+        for tilt in [0.3, 0.8, -1.2] {
+            let turn = turn(tilt);
+            let speed = turn.limits(&limits).speed;
+            assert!(speed.x > 5.0 && speed.y > 5.0 && speed.z > 5.0);
+            for signs in 0..8 {
+                let sign = |bit: u8| if signs >> bit & 1 == 0 { 1.0 } else { -1.0 };
+                let way = Vec3::new(speed.x * sign(0), speed.y * sign(1), speed.z * sign(2));
+                let needed = turn.in_machine(None) * way;
+                assert!(needed.x.abs() <= 50.0 + 1e-6);
+                assert!(needed.y.abs() <= 40.0 + 1e-6);
+                assert!(needed.z.abs() <= 10.0 + 1e-6);
+            }
+        }
     }
 }

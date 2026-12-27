@@ -2125,10 +2125,19 @@ fn the_assistant_changes_a_scan() {
 }
 
 #[test]
-fn it_says_that_it_is_a_beta() {
-    let user = User::new();
+fn it_says_how_far_it_is_for_each_machine() {
+    let mut user = User::new();
     user.harness.get_by_label("BETA");
     assert!(user.sees("Beta: this version can still fail while it runs"));
+    user.click("Machine");
+    for machine in ["Laser cutting", "Milling"] {
+        user.click(machine);
+        user.harness.get_by_label("ALPHA");
+        assert!(user.harness.query_by_label("BETA").is_none());
+        assert!(user.sees("Alpha: lasers and milling machines are new here"));
+    }
+    user.click("3D printing");
+    user.harness.get_by_label("BETA");
 }
 
 fn all<'a>(elements: &'a [Element], found: &mut Vec<&'a Element>) {
@@ -2521,6 +2530,60 @@ fn printing_needs_a_browser_that_can_do_it() {
 }
 
 #[test]
+fn a_mill_works_by_usb() {
+    let mut user = ready_to_print();
+    user.click("Machine");
+    user.click("Milling");
+    user.click("Path");
+    user.click("Calculate the path");
+    user.finish_job();
+    user.click("Connect to the machine");
+    let say = |user: &mut User, line: &str| {
+        let output = user.printer().with(|stream| {
+            stream.receive(format!("{line}\r\n").as_bytes());
+            stream.take_output()
+        });
+        user.harness.run();
+        String::from_utf8(output).unwrap()
+    };
+    assert!(user.printer().is_grbl());
+    user.printer().with(slicerin_engine::Stream::greet);
+    say(&mut user, "ok");
+    assert!(user.sees("The machine is ready.") && !user.sees("Dry run"));
+    say(&mut user, "<Idle|MPos:1.000,2.000,3.000|FS:0,0>");
+    assert!(user.sees("X 1.00, Y 2.00, Z 3.00"));
+    // By hand to the origin. Nothing can start while the machine moves.
+    user.click("10 mm");
+    user.click("Z-");
+    let sent = say(&mut user, "<Jog|MPos:1.000,2.000,3.000|FS:0,0>");
+    assert_eq!(sent, "$J=G91 G21 Z-10.000 F900\n");
+    assert!(!user.is_enabled("Start the work") && user.sees("Emergency stop"));
+    say(&mut user, "ok");
+    say(&mut user, "<Idle|MPos:1.000,2.000,-7.000|FS:0,0>");
+    user.click("Origin of Z here");
+    assert_eq!(say(&mut user, ""), "G10 L20 P1 Z0\n");
+    say(&mut user, "ok");
+    user.click("Start the work");
+    assert_eq!(say(&mut user, ""), "G21\n");
+    user.click("Pause the work");
+    assert_eq!(say(&mut user, ""), "!?");
+    say(&mut user, "<Hold:0|MPos:1.000,2.000,-7.000|FS:0,0>");
+    assert!(user.sees("The work is paused. A spindle keeps turning."));
+    user.click("Resume");
+    assert_eq!(say(&mut user, "ok"), "~G90\n");
+    user.click("Cancel the work");
+    let stop = say(&mut user, "<Hold:0|MPos:1.000,2.000,-7.000|FS:0,0>");
+    assert_eq!(stop, "!?\u{18}");
+    say(&mut user, "Grbl 1.1h ['$' for help]");
+    assert!(user.sees("The work was cancelled.") && user.is_enabled("Start the work"));
+    // The connection only serves this machine.
+    user.click("Machine");
+    user.click("3D printing");
+    user.click("Slice");
+    assert!(!user.sees("Print now") && user.sees("Disconnect"));
+}
+
+#[test]
 fn the_stop_buttons_are_visible_on_every_page() {
     for (width, height) in [(1200.0, 700.0), (360.0, 560.0), (780.0, 340.0)] {
         let mut user = ready_to_print();
@@ -2591,4 +2654,34 @@ fn the_view_in_a_conversation_shows_the_layers() {
         harness.get_by_label("Reproducir");
         harness.state_mut().as_mut().unwrap().speak("en");
     }
+}
+
+#[test]
+fn tools_of_the_mill_are_kept() {
+    let mut user = User::new();
+    user.click("Machine");
+    user.click("Milling");
+    user.click("Tools");
+    // The card is below the settings of the tools.
+    let field = "Name of the tool";
+    let role = eframe::egui::accesskit::Role::TextInput;
+    user.harness
+        .get_by_role_and_label(role, field)
+        .scroll_to_me();
+    user.harness.run();
+    user.enter(role, field, "6 mm, pine");
+    user.harness.get_by_label("Keep the tool").scroll_to_me();
+    user.harness.run();
+    user.click("Keep the tool");
+    assert!(user.sees("The tool 6 mm, pine is kept."));
+    let mut kept = Kept::default();
+    user.comes_back(&mut kept);
+    user.click("Tools");
+    user.harness.get_by_label("Use 6 mm, pine").scroll_to_me();
+    user.harness.run();
+    user.click("Use 6 mm, pine");
+    user.click("Delete 6 mm, pine");
+    assert!(user.harness.query_by_label("Use 6 mm, pine").is_some());
+    user.click("Delete 6 mm, pine");
+    assert!(user.harness.query_by_label("Use 6 mm, pine").is_none());
 }

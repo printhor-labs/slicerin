@@ -23,14 +23,17 @@ pub struct Hole {
 
 /// The vertical round holes with the diameter of the drill that are open above.
 ///
-/// They come from the exact surfaces of the part, so the holes of a mesh without them are milled.
+/// They come from the exact surfaces of the part, so the holes of a mesh without them are milled. A hole only
+/// goes through the lower side of the parts, `lowest`, if the drill has room to leave it there.
 pub fn find(
     parts: &[(&Solid, Vec3)],
     surface: &CutterSurface,
     drill: &DrillSettings,
     lowest: f64,
+    through: f64,
     tolerance: &Tolerance,
 ) -> Vec<Hole> {
+    let end = lowest - self::lowest(drill, through);
     let radius = drill.diameter_mm / 2.0;
     // A little narrower, so that it does not touch the wall.
     let Some(probe) = Cutter::new(radius - DIFFERENCE, 0.0).filter(|_| drill.is_used) else {
@@ -71,7 +74,7 @@ pub fn find(
                 holes.push(Hole {
                     center,
                     bottom,
-                    is_through: below.is_none_or(|below| below <= lowest + tolerance.fit),
+                    is_through: below.is_none_or(|below| below <= end),
                 });
             }
         }
@@ -84,7 +87,9 @@ pub fn find(
 /// # References
 ///
 /// - [Drilling: peck drilling](https://en.wikipedia.org/wiki/Drilling)
-pub fn drill(way: &mut Way, holes: &[Hole], settings: &DrillSettings, through: f64) {
+///
+/// `top` is where the material begins.
+pub fn drill(way: &mut Way, holes: &[Hole], settings: &DrillSettings, through: f64, top: f64) {
     let mut left = holes.to_vec();
     while !left.is_empty() {
         let from = way.place();
@@ -97,7 +102,7 @@ pub fn drill(way: &mut Way, holes: &[Hole], settings: &DrillSettings, through: f
         } else {
             hole.bottom
         };
-        let mut depth = 0.0;
+        let mut depth = top;
         while depth > bottom {
             way.arrive(hole.center, depth);
             depth = (depth - settings.peck_mm).max(bottom);

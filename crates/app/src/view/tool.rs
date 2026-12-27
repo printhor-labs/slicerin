@@ -56,12 +56,13 @@ impl ToolShape {
         }
     }
 
-    /// Its parts with the tip at a place.
-    pub fn at(&self, place: Point3) -> Vec<Shape> {
+    /// Its parts with the tip at a place and the spindle in a direction.
+    pub fn at(&self, place: Point3, axis: Vec3) -> Vec<Shape> {
+        let rotation = Rotation3::between(Vec3::Z, axis).unwrap_or(Rotation3::IDENTITY);
         let shapes = self.parts.iter().map(|(triangles, color)| Shape {
             triangles: Arc::clone(triangles),
             place,
-            rotation: Rotation3::IDENTITY,
+            rotation,
             color: *color,
         });
         shapes.collect()

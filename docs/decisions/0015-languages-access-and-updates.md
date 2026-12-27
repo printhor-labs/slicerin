@@ -17,7 +17,8 @@ Date: 2026-12-24.
 3. **Work is never lost without a question.** While there are parts, photos or a conversation, the browser asks before the page is closed or
    loaded again. The page looks for a newer version and offers to save the work first. `trunk serve` does not load the page again by itself.
 4. **Settings are kept under names** in the storage of the browser or of the window, and can be exported and imported as JSON.
-5. **Printhor is a dialect of its own**: the commands of Marlin, and cubic splines as `G5` when arcs are on. Printhor spreads the filament
+5. **Printhor is a dialect of its own**: the commands of Marlin, and cubic splines as `G5` when arcs are on (since
+   [0021](0021-bezier-curves-for-printhor.md), with a setting of its own). Printhor spreads the filament
    evenly over the parameter of the curve, so curves are divided until their speed along it is almost constant. The reference is its branch
    `beta/0.2.0`.
 
@@ -36,4 +37,5 @@ Date: 2026-12-24.
   and minus turn the scene when it has the focus.
 - Checks by program (`axe-core` and the Nu HTML checker, in CI) find only a part of the problems. **They do not prove
   conformance**; that needs people, also with screen readers.
-- Plans from meshes have no splines, so `G5` only appears in programs with Bézier curves.
+- Plans from meshes have no splines, so `G5` only appears in programs with Bézier curves. *Changed by
+  [0021](0021-bezier-curves-for-printhor.md).*

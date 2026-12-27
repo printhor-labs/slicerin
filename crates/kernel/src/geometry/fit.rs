@@ -11,7 +11,7 @@ const MIN_SIDES: usize = 3;
 
 /// Largest turn between two sides of the same arc, as its cosine: 60°. A sharper one is a
 /// corner, however small it is.
-const CORNER: f64 = 0.5;
+pub(super) const CORNER: f64 = 0.5;
 
 /// Largest angle of an arc.
 const MAX_SWEEP: f64 = 1.25 * PI;
@@ -19,7 +19,7 @@ const MAX_SWEEP: f64 = 1.25 * PI;
 /// Smallest height of an arc over the line between its ends, as a share of the tolerance. Below
 /// it, the sides are straight, and what bends them is rounding. The centre would be so far away
 /// that the ends of the arc could not be exact.
-const FLATTEST: f64 = 1e-3;
+pub(super) const FLATTEST: f64 = 1e-3;
 
 /// A path after replacing some of its lines, and how far it is from the original one.
 #[derive(Debug, Clone, PartialEq)]
@@ -117,7 +117,7 @@ fn is_flat(arc: &Arc2, sides: &[Curve2], tolerance: f64) -> bool {
 }
 
 /// The index of the curve that starts at the joint with the largest turn.
-fn sharpest_joint(curves: &[Curve2]) -> usize {
+pub(super) fn sharpest_joint(curves: &[Curve2]) -> usize {
     let count = curves.len();
     let cosine = |index: usize| {
         let into = curves[(index + count - 1) % count].derivative(1.0);
@@ -250,39 +250,18 @@ fn arc_for(sides: &[Curve2], tolerance: f64) -> Option<(Arc2, f64)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::f64::consts::{FRAC_PI_2, TAU};
-
-    use proptest::prelude::*;
-    #[cfg(target_arch = "wasm32")]
-    use wasm_bindgen_test::wasm_bindgen_test as test;
-
+pub(super) mod testing {
     use super::*;
-    use crate::testing::*;
 
-    fn polygon(points: &[Point2]) -> Path2 {
+    /// A closed path with straight sides.
+    pub fn polygon(points: &[Point2]) -> Path2 {
         let next = points.iter().cycle().skip(1);
         let sides = points.iter().zip(next).map(|(a, b)| Line::new(*a, *b));
         Path2::new(sides.map(Curve2::from).collect(), 0.0).unwrap()
     }
 
-    /// Points on a circle around the origin, from an angle to another one.
-    fn round(radius: f64, from: f64, to: f64, sides: u32) -> Vec<Point2> {
-        let angle = |i| from + (to - from) * f64::from(i) / f64::from(sides);
-        let point = |i| Point2::new(radius * libm::cos(angle(i)), radius * libm::sin(angle(i)));
-        (0..sides).map(point).collect()
-    }
-
-    fn arcs(path: &Path2) -> Vec<Arc2> {
-        let arcs = path.curves().iter().filter_map(|curve| match curve {
-            Curve2::Arc(arc) => Some(*arc),
-            _ => None,
-        });
-        arcs.collect()
-    }
-
     /// The largest distance from points of one path to the other one.
-    fn one_way(from: &Path2, to: &Path2) -> f64 {
+    pub fn one_way(from: &Path2, to: &Path2) -> f64 {
         let samples = from.curves().iter().flat_map(|curve| {
             (0..=20)
                 .map(|i| curve.point(f64::from(i) / 20.0))
@@ -297,6 +276,34 @@ mod tests {
                 .fold(f64::INFINITY, f64::min)
         };
         samples.map(distance).fold(0.0, f64::max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+
+    use proptest::prelude::*;
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    use super::testing::{one_way, polygon};
+    use super::*;
+    use crate::testing::*;
+
+    /// Points on a circle around the origin, from an angle to another one.
+    fn round(radius: f64, from: f64, to: f64, sides: u32) -> Vec<Point2> {
+        let angle = |i| from + (to - from) * f64::from(i) / f64::from(sides);
+        let point = |i| Point2::new(radius * libm::cos(angle(i)), radius * libm::sin(angle(i)));
+        (0..sides).map(point).collect()
+    }
+
+    fn arcs(path: &Path2) -> Vec<Arc2> {
+        let arcs = path.curves().iter().filter_map(|curve| match curve {
+            Curve2::Arc(arc) => Some(*arc),
+            _ => None,
+        });
+        arcs.collect()
     }
 
     #[test]

@@ -9,13 +9,13 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use slicerin_engine::{
-    ArrangeObjects, Bytes, CallError, ChangeSettings, CompareAlternatives, CreateObject, Done,
-    EditObject, ExportModel, FileReference, Form, GetRecipe, ImportModel, InspectObject,
-    InvalidSetting, JobFile, JobKind, LayObject, ListObjects, MakePhotoSheet, Measurements,
-    ModelFormat, NamedFile, ObjectId, ObjectSummary, OpenJob, Operation, OperationError,
-    PlaceObject, Placement, Point3, Profile, Recipe, RecipeResponse, RedoChange, RemoveObject,
-    RenameObject, SaveJob, ScanJob, Session, Settings, UndoChange, Vec3, WorkSpace, is_photo,
-    is_scan,
+    ArrangeBy, ArrangeObjects, Bytes, CallError, ChangeSettings, CompareAlternatives, CreateObject,
+    Done, EditObject, ExportModel, FileReference, ForgetTool, Form, GetRecipe, ImportModel,
+    InspectObject, InvalidSetting, JobFile, JobKind, KeepTool, LayObject, ListObjects,
+    MakePhotoSheet, Measurements, ModelFormat, NamedFile, ObjectId, ObjectSummary, OpenJob,
+    Operation, OperationError, PlaceObject, Placement, Point3, Profile, Recipe, RecipeResponse,
+    RedoChange, RemoveObject, RenameObject, SaveJob, ScanJob, Session, Settings, ToolLibrary,
+    UndoChange, UseTool, Vec3, WorkSpace, is_photo, is_scan,
 };
 
 use crate::assistant::{self, Answer};
@@ -574,6 +574,43 @@ impl Studio {
         self.commit_draft();
     }
 
+    /// The tools that the user keeps between projects.
+    pub fn tools(&self) -> &ToolLibrary {
+        self.session.tools()
+    }
+
+    /// Takes the tools of an earlier visit.
+    pub fn recall_tools(&mut self, tools: ToolLibrary) {
+        self.session.use_tools(tools);
+    }
+
+    /// Keeps a tool of the settings. Returns whether it worked.
+    pub fn keep_tool(&mut self, request: &KeepTool) -> bool {
+        match self.session.run(request, &()) {
+            Ok(_) => {
+                self.say(format!("The tool {} is kept.", request.name));
+                true
+            }
+            Err(error) => {
+                self.complain(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Puts a kept tool into the settings.
+    pub fn use_tool(&mut self, request: &UseTool) {
+        self.change(request);
+    }
+
+    /// Removes a kept tool.
+    pub fn forget_tool(&mut self, request: &ForgetTool) {
+        match self.session.run(request, &()) {
+            Ok(_) => self.say(format!("The tool {} is deleted.", request.name)),
+            Err(error) => self.complain(error.to_string()),
+        }
+    }
+
     /// The name of the file from which settings were just read, once.
     pub fn take_settings_name(&mut self) -> Option<String> {
         self.settings_name.take()
@@ -624,8 +661,11 @@ impl Studio {
     }
 
     /// Moves all parts next to each other.
-    pub fn arrange(&mut self) {
-        self.change(&ArrangeObjects::default());
+    pub fn arrange(&mut self, by: ArrangeBy) {
+        self.change(&ArrangeObjects {
+            by,
+            ..ArrangeObjects::default()
+        });
     }
 
     /// Takes the selected part away.
@@ -756,9 +796,11 @@ impl Studio {
             self.draft = *self.session.settings();
             self.problems.clear();
             let what = tool.replace('_', " ");
-            self.say(format!(
-                "The assistant changed the document ({what}). You can undo it."
-            ));
+            self.say(if tool == KeepTool::NAME {
+                "The assistant kept a tool. You can delete it in the page of the tools.".to_owned()
+            } else {
+                format!("The assistant changed the document ({what}). You can undo it.")
+            });
         }
         Some(Ok(answer))
     }

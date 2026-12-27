@@ -9,6 +9,7 @@ pub mod result;
 pub mod saved;
 mod settings;
 mod shapes;
+pub mod tools;
 mod walk;
 
 use help::card;

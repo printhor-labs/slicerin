@@ -16,6 +16,9 @@ pub struct RehearsalError {
 /// at the same speeds, but no filament moves and no heater turns on. Heaters that were on before
 /// are turned off at the start.
 ///
+/// For a laser, the path stays and the beam is off. A cutter that does not turn would break in the
+/// material, so its programs are an error.
+///
 /// Only known commands are kept. Any other one is an error, because it could do either of both.
 ///
 /// # References
@@ -34,6 +37,10 @@ pub fn rehearse(text: &str) -> Result<String, RehearsalError> {
 /// The commands of a dry run, each with its line in the text, counted from one. Those at the start
 /// have none.
 pub(crate) fn commands(text: &str) -> Result<Vec<(u32, String)>, RehearsalError> {
+    let is_command = |line: &str, command| line.split([' ', ';']).next() == Some(command);
+    if text.lines().any(|line| is_command(line, "M4")) {
+        return without_beam(text);
+    }
     let mut rehearsal = vec![(0, "M104 S0".to_owned()), (0, "M140 S0".to_owned())];
     // The speed of a movement that was left out still holds for the next ones.
     let mut speed: Option<&str> = None;
@@ -73,6 +80,36 @@ pub(crate) fn commands(text: &str) -> Result<Vec<(u32, String)>, RehearsalError>
     Ok(rehearsal)
 }
 
+/// The movements of a laser without its beam.
+fn without_beam(text: &str) -> Result<Vec<(u32, String)>, RehearsalError> {
+    let mut rehearsal = vec![(0, "M5".to_owned())];
+    for (index, line) in text.lines().enumerate() {
+        let code = line.split(';').next().unwrap_or_default().trim();
+        let mut words = code.split_whitespace();
+        let Some(command) = words.next() else {
+            continue;
+        };
+        match command {
+            "G0" | "G1" | "G2" | "G3" => {
+                let words = words.filter(|word| !word.starts_with('S'));
+                let words: Vec<_> = std::iter::once(command).chain(words).collect();
+                rehearsal.push((index as u32 + 1, words.join(" ")));
+            }
+            "M4" | "M5" | "M8" | "M9" => {}
+            "G4" | "G17" | "G21" | "G28" | "G54" | "G90" | "G94" | "$H" => {
+                rehearsal.push((index as u32 + 1, code.to_owned()));
+            }
+            _ => {
+                return Err(RehearsalError {
+                    line: index + 1,
+                    command: command.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(rehearsal)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_arch = "wasm32")]
@@ -88,6 +125,16 @@ mod tests {
         let expected = "M104 S0\nM140 S0\nG21\nM83\nG28\nG0 X0 Y0 Z5 F9000\nG1 X9 F1800\nM106 S255\n\
                         G2 X1 Y2 I3 J4 F1200\nG1 X3\nM107\n";
         assert_eq!(rehearse(text).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_beam_stays_off() {
+        let text = "G21\n$H\nM8\nM4 S0\nG0 X1\nG1 X5 S800 F600\nG2 X1 Y2 I3 J4\nM5\nM9\n";
+        let expected = "M5\nG21\n$H\nG0 X1\nG1 X5 F600\nG2 X1 Y2 I3 J4\n";
+        assert_eq!(rehearse(text).unwrap(), expected);
+        // A cutter must turn.
+        assert!(rehearse("G21\nM3 S9000\nG1 Z-1\n").is_err());
+        assert!(rehearse("M4 S0\nM3 S9000\n").is_err());
     }
 
     #[test]

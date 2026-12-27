@@ -260,7 +260,7 @@ pub fn primary(text: &str) -> egui::Button<'_> {
 
 /// A short word in capitals beside a name, such as the state of a version. The colour ends close to
 /// the letters.
-pub fn badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     /// Colour around the letters, on each side.
     const SPACE: egui::Vec2 = egui::vec2(4.0, 3.0);
     let format = egui::RichText::new(text)
@@ -280,7 +280,7 @@ pub fn badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(letters.size() + 2.0 * SPACE, egui::Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
-    ui.painter().rect_filled(rect, 5.0, WARN);
+    ui.painter().rect_filled(rect, 5.0, color);
     let corner = rect.min + SPACE - letters.min.to_vec2();
     ui.painter().galley(corner, galley, BACKGROUND);
     response

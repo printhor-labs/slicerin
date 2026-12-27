@@ -5,11 +5,16 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Diagnostic;
-use slicerin_kernel::{Curve, Line, Point2, Point3, Tolerance};
-use slicerin_motion::{Clock, Engagement, Event, Heater, Role, Step, Verified};
+use slicerin_kernel::{Affine3, Curve, Line, Point2, Point3, Tolerance, Vec3};
+use slicerin_motion::{
+    Clock, Engagement, Event, Heater, Lean, Role, Step, Tool, Travel, Turn, Verified, Work,
+};
 
 /// The line of a cutter is drawn with this share of its width, or it would hide the others.
 pub(crate) const PATH_SHARE: f64 = 0.12;
+
+/// The largest turn that is drawn as one straight piece, in radians.
+const TURNING: f64 = 0.1;
 
 /// How thick lines are drawn that lay down no material, in mm.
 const PATH_HEIGHT: f64 = 0.05;
@@ -18,10 +23,14 @@ use crate::document::{ObjectId, Placed};
 use crate::error::OperationError;
 use crate::milled::Milled;
 use crate::operations::{Occurrence, PlanId, report};
+use crate::removal::Turned;
 use crate::scene::ScenePlan;
 use crate::session::{Plan, Session};
 
 /// The movements of a plan as straight pieces, in the coordinates of the machine.
+///
+/// If the machine turns the part, they are where the tip of the tool goes around the part as it stands at first.
+/// Each side is a layer, and all that is cut while the part turns is the last one.
 ///
 /// The numbers are in flat lists, so that they can go to a graphics card or to another
 /// thread as they are.
@@ -39,8 +48,10 @@ pub struct Preview {
     pub changes: Vec<Change>,
     /// Where the nozzle is at each time. Heating and finding the origin take no time.
     pub clock: Clock,
-    /// The material and the tools, if it is milled.
+    /// The material and the tools, if it is milled and the machine does not turn the part.
     pub milled: Option<Milled>,
+    /// The material and the tools, if the machine turns the part.
+    pub turned: Option<Turned>,
 }
 
 /// One movement: a line, or a curve made of several pieces.
@@ -90,6 +101,9 @@ pub struct Tools {
     pub tool: u32,
     /// Whether coolant or air flows.
     pub has_coolant: bool,
+    /// The angles of the rotary axes A, B and C, in degrees, or `None` for those that the machine does not
+    /// have.
+    pub angles: [Option<f64>; 3],
 }
 
 /// How much of the movements is done.
@@ -147,7 +161,13 @@ impl Preview {
             ..Self::default()
         };
         let mut tools = Tools::default();
+        // Back to where the part was before it was turned.
+        let mut back = Affine3::IDENTITY;
+        let mut sides = 0;
+        let mut leans = false;
+        let is_turned = program.steps.iter().any(is_turn);
         let mut start = 0.0;
+        let mut axes = Vec::new();
         // The number of pieces up to the last one with material.
         let mut worked = 0;
         for (index, (step, end)) in program.steps.iter().zip(&timeline.ends).enumerate() {
@@ -161,18 +181,59 @@ impl Preview {
                     tools,
                 });
             }
-            let Some((curve, speed)) = step.motion() else {
-                continue;
+            if let Step::Event(Event::Turn(turn)) = step {
+                back = turn.place().inverse().unwrap_or(Affine3::IDENTITY);
+                if !is_only_for_a_tool(&program.steps[index + 1..]) {
+                    if sides > 0 {
+                        preview.layers.push(preview.len());
+                    }
+                    sides += 1;
+                }
+            }
+            if let Step::Lean(lean) = step {
+                let angles = lean.degrees(1.0);
+                if tools.angles != angles {
+                    tools.angles = angles;
+                    preview.changes.push(Change {
+                        movements: preview.movements.len() as u32,
+                        time: start,
+                        tools,
+                    });
+                }
+                if !leans && sides > 0 {
+                    preview.layers.push(preview.len());
+                }
+                (leans, back) = (true, Affine3::IDENTITY);
+            }
+            // Where the tool points, for each point.
+            let mut directions = Vec::new();
+            let points: Vec<Point3> = match step {
+                Step::Lean(lean) => {
+                    let count = (lean.motion.turning() / TURNING).ceil().max(1.0) as u32;
+                    let shares = (0..=count).map(|index| f64::from(index) / f64::from(count));
+                    let places = shares.map(|share| lean.motion.seen_from_work(share));
+                    let (points, axes) = places.unzip();
+                    directions = axes;
+                    points
+                }
+                Step::Travel(Travel { curve, .. }) | Step::Work(Work { curve, .. }) => {
+                    let samples = curve.flatten(tolerance.output);
+                    samples.iter().map(|sample| sample.point).collect()
+                }
+                Step::Event(_) => continue,
             };
-            let samples = curve.flatten(tolerance.output);
+            let speed = match step {
+                Step::Lean(lean) => lean.length() / lean.seconds,
+                _ => step.motion().map_or(0.0, |(_, speed)| speed),
+            };
             // Only material tells the layer, because travels also go above it. They belong to the
             // layer that follows, and the last ones to the last layer.
-            if let (Step::Work(_), Some(end)) = (step, samples.last()) {
+            if let (Step::Work(_), Some(end), false) = (step, points.last(), is_turned) {
                 let is_above = |top: &f64| {
                     if is_down {
-                        end.point.z < top - tolerance.grid
+                        end.z < top - tolerance.grid
                     } else {
-                        end.point.z > top + tolerance.grid
+                        end.z > top + tolerance.grid
                     }
                 };
                 while tops.get(preview.layers.len()).is_some_and(is_above) {
@@ -181,10 +242,14 @@ impl Preview {
             }
             let (engagement, kind) = match step {
                 Step::Work(work) => (Some(work.engagement), kind(work.role)),
-                Step::Travel(_) | Step::Event(_) => (None, Self::TRAVEL),
+                Step::Lean(Lean {
+                    work: Some((engagement, role)),
+                    ..
+                }) => (Some(*engagement), kind(*role)),
+                Step::Travel(_) | Step::Lean(_) | Step::Event(_) => (None, Self::TRAVEL),
             };
-            let pieces = samples.len().saturating_sub(1) as f64;
-            for (index, pair) in samples.windows(2).enumerate() {
+            let pieces = points.len().saturating_sub(1) as f64;
+            for (index, pair) in points.windows(2).enumerate() {
                 let (width, height) = match engagement {
                     Some(Engagement::Deposit { width, height }) => {
                         (width.at((index as f64 + 0.5) / pieces), height)
@@ -193,7 +258,7 @@ impl Preview {
                     Some(Engagement::Mill { width, .. }) => (width * PATH_SHARE, PATH_HEIGHT),
                     None => (0.0, 0.0),
                 };
-                let [a, b] = [pair[0].point, pair[1].point];
+                let [a, b] = [pair[0], pair[1]].map(|point| back * point);
                 let numbers = [
                     a.x,
                     a.y,
@@ -207,6 +272,14 @@ impl Preview {
                 ];
                 preview.pieces.extend(numbers.map(|number| number as f32));
                 preview.pieces.push(kind as f32);
+                if is_turned {
+                    let axis = |end: usize| directions.get(end).copied().unwrap_or(back * Vec3::Z);
+                    let ends = [axis(index), axis(index + 1)];
+                    axes.extend(
+                        ends.into_iter()
+                            .flat_map(|axis| [axis.x, axis.y, axis.z].map(|side| side as f32)),
+                    );
+                }
             }
             if engagement.is_some() {
                 worked = preview.len();
@@ -226,7 +299,22 @@ impl Preview {
         }
         preview.layers.resize(tops.len(), preview.len());
         preview.milled = Milled::new(verified, plan);
+        if is_turned {
+            preview.turned = Turned::new(verified, plan, axes);
+        }
         preview
+    }
+
+    /// Whether the machine turns the part to work on several sides of it.
+    pub fn is_turned(&self) -> bool {
+        let mut changes = self.changes.iter();
+        changes.any(|change| change.tools.angles.iter().any(Option::is_some))
+    }
+
+    /// The tool with a number, if it is milled.
+    pub fn tool(&self, number: u32) -> Option<&Tool> {
+        let milled = self.milled.as_ref().and_then(|milled| milled.tool(number));
+        milled.or_else(|| self.turned.as_ref()?.tool(number))
     }
 
     /// The number of pieces.
@@ -483,10 +571,28 @@ impl Tools {
             Event::Spindle(speed) => self.spindle_rpm = speed,
             Event::Coolant(is_on) => self.has_coolant = is_on,
             Event::Tool(tool) => self.tool = tool.number,
+            Event::Turn(Turn { angles, .. }) => self.angles = angles,
             Event::Dwell(_) | Event::Home => {}
         }
         *self != before
     }
+}
+
+/// Whether a head only turned upright to change the tool, and nothing is cut on that side.
+fn is_only_for_a_tool(rest: &[Step]) -> bool {
+    let events = rest
+        .iter()
+        .take_while(|step| matches!(step, Step::Event(event) if !matches!(event, Event::Turn(_))));
+    let events: Vec<_> = events.collect();
+    let changes = events
+        .iter()
+        .any(|step| matches!(step, Step::Event(Event::Tool(_))));
+    let next = rest.get(events.len());
+    changes && matches!(next, Some(Step::Lean(_) | Step::Event(Event::Turn(_))))
+}
+
+fn is_turn(step: &Step) -> bool {
+    matches!(step, Step::Event(Event::Turn(_)))
 }
 
 fn kind(role: Role) -> usize {

@@ -2,8 +2,8 @@
 
 use std::fmt::{self, Write as _};
 
-use slicerin_kernel::{Curve, Curve3, Point2, Point3, Tolerance, Vec2, Vec3};
-use slicerin_motion::{Engagement, Event, Heater, Step, Verified, Work};
+use slicerin_kernel::{Affine3, Curve, Curve3, Point2, Point3, Tolerance, Vec2, Vec3};
+use slicerin_motion::{Engagement, Event, Heater, Lean, Step, Tool, Turn, Verified, Work};
 use thiserror::Error;
 
 use crate::filament_area;
@@ -15,6 +15,15 @@ const PER_MM: f64 = 1e3;
 const PER_FILAMENT_MM: f64 = 1e5;
 /// Units of a speed: tenths of a millimetre per minute.
 const PER_SPEED: f64 = 10.0;
+
+/// The number that means everything for Printhor.
+const FULL: f64 = 255.0;
+
+/// Units of an angle, in degrees.
+const PER_DEGREE: f64 = 1000.0;
+
+/// Units of the inverse of a time, in movements each minute.
+const PER_TIME: f64 = 1000.0;
 
 /// Largest distance between a point and its rounded coordinates, `√3 / 2` units.
 const POINT_ROUNDING: f64 = 0.9e-3;
@@ -36,7 +45,8 @@ pub enum Dialect {
     /// except that waiting for a temperature always includes cooling down, without `R`.
     Klipper,
     /// The firmware [Printhor](https://github.com/printhor-labs/printhor). It understands
-    /// Marlin's commands, and cubic splines, `G5`.
+    /// Marlin's commands, and cubic splines, `G5`. It also moves lasers and milling machines, whose
+    /// power and speed it counts from 0 to 255.
     Printhor,
     /// The firmware [GRBL](https://github.com/gnea/grbl) and those that follow it, for lasers and
     /// milling machines.
@@ -50,14 +60,19 @@ pub struct Settings {
     pub dialect: Dialect,
     /// Diameter of the filament, in mm.
     pub filament_diameter: f64,
-    /// Whether the controller understands arcs, `G2` and `G3`, and with
-    /// [`Dialect::Printhor`] also splines, `G5`.
+    /// Whether the controller understands arcs, `G2` and `G3`.
     pub arcs: bool,
+    /// Whether cubic Bézier curves are written as splines, `G5`, and not as lines. Only
+    /// [`Dialect::Printhor`] has them; the others ignore this.
+    pub splines: bool,
     /// How to hold back the filament while travelling.
     pub retraction: Retraction,
     /// The number that means the full power of a beam, for [`Dialect::Grbl`]. It is the setting `$30`
     /// of the controller.
     pub full_power: f64,
+    /// The highest speed of the spindle, in turns per minute, for [`Dialect::Printhor`], which only
+    /// gets the share of it.
+    pub full_speed: f64,
     /// Whether the machine changes its tools by itself (`M6`). Otherwise it waits for the user.
     pub has_tool_changer: bool,
     /// Where the text has its origin, in the coordinates of the program.
@@ -96,9 +111,21 @@ pub enum WriteError {
         /// The number.
         full_power: f64,
     },
+    /// The speed is zero, negative or not finite.
+    #[error("the highest speed of the spindle must be positive and finite, but it is {full_speed}")]
+    FullSpeed {
+        /// The speed, in turns per minute.
+        full_speed: f64,
+    },
     /// The commands are not for this kind of machine.
     #[error("step {step}: these commands are not for a machine with this kind of tool")]
     Dialect {
+        /// The step.
+        step: usize,
+    },
+    /// The controller cannot turn the work. If it left out the command, the tool would hit it.
+    #[error("step {step}: only the dialects of GRBL and Printhor have rotary axes")]
+    Rotary {
         /// The step.
         step: usize,
     },
@@ -124,6 +151,17 @@ pub enum WriteError {
 /// cannot stay on by mistake. The controller also needs its laser mode, `$32=1`, to adapt the power
 /// to the speed.
 ///
+/// Rotary axes turn with `G0` and the words `A`, `B` and `C`, in degrees. The original GRBL has none, and
+/// refuses them; its successors [grblHAL](https://github.com/grblHAL/core) and
+/// [FluidNC](https://github.com/bdring/FluidNC) have them. Printhor ignores words that it does not know, so its program
+/// must not run on a firmware without these axes; a [`Stream`](crate::Stream) refuses it then.
+///
+/// If a head tilts the tool ([`Turn::tilt`]), the text has the places of the linear axes, which carry the pivot. The
+/// controller does not need to know the machine, and must not add a compensation of its own (`G43.4`).
+///
+/// If the work turns while the tool cuts, each movement has its time instead of a speed (`G93`), because
+/// controllers do not agree about what a speed means for millimetres and degrees together.
+///
 /// Filament is given for each movement (`M83`). The rounding error of the total is carried
 /// to the next movement, so it never adds up.
 ///
@@ -132,6 +170,7 @@ pub enum WriteError {
 /// - [G-code](https://en.wikipedia.org/wiki/G-code)
 /// - [Error diffusion](https://en.wikipedia.org/wiki/Error_diffusion)
 /// - [Marlin's commands](https://marlinfw.org/meta/gcode/)
+/// - [Feeds and speeds: inverse time, G93](https://linuxcnc.org/docs/html/gcode/g-code.html#gcode:g93-g94-g95)
 /// - [Printhor's commands](https://github.com/printhor-labs/printhor)
 /// - [Grbl: laser mode](https://github.com/gnea/grbl/wiki/Grbl-v1.1-Laser-Mode)
 pub fn write(
@@ -167,15 +206,29 @@ pub fn write_with_lines(
     if !(full_power.is_finite() && full_power > 0.0) {
         return Err(WriteError::FullPower { full_power });
     }
+    let full_speed = settings.full_speed;
+    if !(full_speed.is_finite() && full_speed > 0.0) {
+        return Err(WriteError::FullSpeed { full_speed });
+    }
     let is_grbl = settings.dialect == Dialect::Grbl;
     let steps = &program.program().steps;
+    let is_cut = |step: &Step| matches!(step, Step::Work(work) if !matches!(work.engagement, Engagement::Deposit { .. }));
+    let is_cutting = is_grbl || settings.dialect == Dialect::Printhor && steps.iter().any(is_cut);
     let is_for_printer = |step: &Step| matches!(step, Step::Work(work) if matches!(work.engagement, Engagement::Deposit { .. }));
     let is_wrong = |step: &Step| match step {
-        Step::Work(_) => is_for_printer(step) == is_grbl,
+        Step::Work(_) => is_for_printer(step) == is_cutting,
         _ => false,
     };
     if let Some(step) = steps.iter().position(is_wrong) {
         return Err(WriteError::Dialect { step });
+    }
+    let turns = |step: &Step| matches!(step, Step::Lean(_) | Step::Event(Event::Turn(_)));
+    if let Some(step) = steps
+        .iter()
+        .position(turns)
+        .filter(|_| !is_grbl && settings.dialect != Dialect::Printhor)
+    {
+        return Err(WriteError::Rotary { step });
     }
     let (firmware, wait) = match settings.dialect {
         Dialect::Marlin => ("Marlin", "R"),
@@ -188,7 +241,7 @@ pub fn write_with_lines(
         text: String::new(),
         shapes: Shapes {
             arcs: settings.arcs,
-            splines: settings.arcs && settings.dialect == Dialect::Printhor,
+            splines: settings.splines && settings.dialect == Dialect::Printhor,
         },
         tolerance: output - POINT_ROUNDING,
         width_step: 2.0 * output,
@@ -200,31 +253,56 @@ pub fn write_with_lines(
         filament: 0.0,
         written_filament: 0,
         is_grbl,
+        is_cutting,
         full_power,
+        full_speed,
         has_tool_changer: settings.has_tool_changer,
         origin: settings.origin,
         power: 0,
         written_power: None,
+        angles: [None; 3],
+        stands: Turn::NONE,
+        tool: None,
+        place: Affine3::IDENTITY,
+        tip: Point3::ORIGIN,
+        has_times: false,
     };
     writer
         .text
         .push_str(&format!("; Generated by Slicerin for {firmware}.\n"));
-    if is_grbl {
-        // The user sets the origin of the work, G54.
+    if is_cutting {
+        let tilts =
+            |step: &Step| matches!(step, Step::Event(Event::Turn(turn)) if turn.tilt.is_some());
+        if !is_grbl && steps.iter().any(turns) {
+            writer.text.push_str(
+                "; Never run it with a firmware without rotary axes: it would ignore them, and the tool would hit the part.\n",
+            );
+        }
+        writer.text.push_str(if steps.iter().any(tilts) {
+            "; Set the origin on the table, on its axis, with the tip of the tool and the head upright, and all axes \
+             that turn to zero, before running it.\n\
+             ; The places of X, Y and Z are only right for the pivot in the settings and the length of each tool.\n"
+        } else if steps.iter().any(turns) {
+            "; Set the origin where the rotary axes meet, and all axes that turn to zero, before running it.\n"
+        } else {
+            "; Set the origin of the work before running it.\n"
+        });
         writer.text.push_str(
-            "; Set the origin of the work before running it.\n\
+            "\
              G21 ; millimetres\n\
              G90 ; absolute coordinates\n\
              G17 ; arcs in the XY plane\n\
-             G94 ; speeds per minute\n\
-             G54 ; origin of the work\n",
+             G94 ; speeds per minute\n",
         );
+        if is_grbl {
+            writer.text.push_str("G54 ; origin of the work\n");
+        }
     } else if !steps.contains(&Step::Event(Event::Home)) {
         writer
             .text
             .push_str("; Home the machine before running it.\n");
     }
-    if !is_grbl {
+    if !is_cutting {
         writer.text.push_str(
             "G21 ; millimetres\n\
              G90 ; absolute coordinates\n\
@@ -241,16 +319,24 @@ pub fn write_with_lines(
             .filter(|_| !is_event && writer.position.is_none())
         {
             // The way to the start of the first movement is not part of it.
-            *end = lines + if is_grbl { 2 } else { 1 };
+            *end = lines + if is_cutting { 2 } else { 1 };
         }
         let before = writer.text.len();
         match step {
             Step::Travel(travel) => writer.follow(&travel.curve, travel.speed, None),
             Step::Work(work) => writer.work(work),
+            Step::Lean(lean) => writer.lean(lean),
             Step::Event(event) => writer.event(*event),
         }
         lines += count(&writer.text[before..]);
         ends.push(lines);
+    }
+    if writer.has_times {
+        // Whatever runs next expects speeds.
+        writer.text.push_str("G94 ; speeds per minute\n");
+        if let Some(end) = ends.last_mut() {
+            *end += 1;
+        }
     }
     Ok((writer.text, ends))
 }
@@ -276,13 +362,27 @@ struct Writer {
     /// Filament written so far, in units.
     written_filament: i64,
     is_grbl: bool,
+    /// Whether the machine has a beam or a cutter.
+    is_cutting: bool,
     full_power: f64,
+    full_speed: f64,
     has_tool_changer: bool,
     origin: Vec3,
     /// Power of the beam while it works, in the numbers of the controller.
     power: i64,
     /// The latest power that was written.
     written_power: Option<i64>,
+    /// Where the rotary axes are, in units.
+    angles: [Option<i64>; 3],
+    /// How the work and the head are turned, and the tool in it.
+    stands: Turn,
+    tool: Option<Tool>,
+    /// From the coordinates of the curves to those of the linear axes.
+    place: Affine3,
+    /// Where the tip is, in the coordinates of the curves.
+    tip: Point3,
+    /// Whether the numbers after F are times and not speeds.
+    has_times: bool,
 }
 
 impl Writer {
@@ -291,7 +391,13 @@ impl Writer {
         let width = match work.engagement {
             Engagement::Deposit { width, .. } => width,
             Engagement::Beam { power, .. } => {
-                self.power = (power * self.full_power).round() as i64;
+                let full = if self.is_grbl { self.full_power } else { FULL };
+                self.power = (power * full).round() as i64;
+                if !self.is_grbl && self.written_power != Some(self.power) {
+                    // It takes effect with the next movement that is not a travel.
+                    self.text.push_str(&format!("M4 S{}\n", self.power));
+                    self.written_power = Some(self.power);
+                }
                 return self.follow(&work.curve, work.speed, Some(0.0));
             }
             Engagement::Mill { .. } => {
@@ -325,30 +431,140 @@ impl Writer {
         }
     }
 
+    /// Turns the work or the head as fast as the axes can. The linear axes follow the pivot of a head in small steps, so
+    /// that the tip does not come lower.
+    fn turn(&mut self, turn: Turn) {
+        let tool = self.tool;
+        let ways = turn.movements_from(Some(&self.stands), self.tip, tool.as_ref(), self.tolerance);
+        let count = ways.len().max(1);
+        let before = self.stands.angles;
+        for index in 1..=count {
+            // The last one has the angles without any rounding.
+            let share = index as f64 / count as f64;
+            let angles = [0, 1, 2].map(|axis| {
+                turn.angles[axis].map(|to| {
+                    let from = before[axis].unwrap_or(0.0);
+                    let angle = if index == count {
+                        to
+                    } else {
+                        from + (to - from) * share
+                    };
+                    (angle * PER_DEGREE).round() as i64
+                })
+            });
+            self.text.push_str("G0");
+            if let (Some(way), Some(from)) = (ways.get(index - 1), self.position) {
+                let to = units(way.axes(1.0).tip - self.origin);
+                for (axis, letter) in ["X", "Y", "Z"].into_iter().enumerate() {
+                    if from[axis] != to[axis] {
+                        self.word(letter, to[axis], PER_MM);
+                    }
+                }
+                self.position = Some(to);
+            }
+            for (letter, angle) in ["A", "B", "C"].into_iter().zip(angles) {
+                if let Some(angle) = angle {
+                    self.word(letter, angle, PER_DEGREE);
+                }
+            }
+            self.text.push('\n');
+            self.angles = angles;
+        }
+        self.stands = turn;
+        self.place = turn.in_machine(tool.as_ref());
+    }
+
+    /// A curve in the XY plane of an upright head, whose place may still be turned about Z.
+    fn placed(&self, shape: Shape) -> Shape {
+        let place = |point: Point2| {
+            let placed = self.place * Point3::new(point.x, point.y, 0.0);
+            Point2::new(placed.x, placed.y)
+        };
+        match shape {
+            Shape::Line => Shape::Line,
+            Shape::Arc {
+                center,
+                is_clockwise,
+            } => Shape::Arc {
+                center: place(center),
+                is_clockwise,
+            },
+            Shape::Spline(points) => Shape::Spline(points.map(place)),
+        }
+    }
+
+    /// Moves all axes at once, in a time.
+    fn lean(&mut self, lean: &Lean) {
+        let to = units(lean.motion.axes(1.0).tip - self.origin);
+        let degrees = lean.degrees(1.0);
+        let angles = degrees.map(|angle| angle.map(|angle| (angle * PER_DEGREE).round() as i64));
+        let has_moved = self.position != Some(to) || self.angles != angles;
+        if !has_moved {
+            return; // Shorter than what can be written.
+        }
+        if !self.has_times {
+            self.text.push_str("G93 ; times instead of speeds\n");
+            (self.has_times, self.speed) = (true, None);
+        }
+        self.text.push_str("G1");
+        for (axis, letter) in ["X", "Y", "Z"].into_iter().enumerate() {
+            if self.position.is_none_or(|from| from[axis] != to[axis]) {
+                self.word(letter, to[axis], PER_MM);
+            }
+        }
+        for (axis, letter) in ["A", "B", "C"].into_iter().enumerate() {
+            if let Some(angle) = angles[axis].filter(|_| self.angles[axis] != angles[axis]) {
+                self.word(letter, angle, PER_DEGREE);
+            }
+        }
+        // How often it could be done in a minute. It only counts for this line.
+        let times = (60.0 / lean.seconds * PER_TIME).round() as i64;
+        self.word("F", times.max(1), PER_TIME);
+        self.text.push('\n');
+        (self.position, self.angles) = (Some(to), angles);
+    }
+
     /// Moves along a curve while depositing a volume, in mm³.
     fn follow(&mut self, curve: &Curve3, speed: f64, volume: Option<f64>) {
         if self.position.is_none() {
             let start = Lowered {
-                to: curve.start(),
+                to: self.place * curve.start(),
                 share: 0.0,
                 shape: Shape::Line,
             };
-            if self.is_grbl {
+            if self.is_cutting {
                 // First up, because nobody knows what is in between.
                 let height = units(start.to - self.origin)[2];
                 self.text.push_str("G0");
                 self.word("Z", height, PER_MM);
+                if !self.is_grbl {
+                    self.speed(speed);
+                }
                 self.text.push('\n');
             }
             self.move_to(&start, speed, false);
         }
         let start = self.filament;
         let filament = volume.unwrap_or(0.0) / self.area;
-        for lowered in lower(curve, self.shapes, self.tolerance) {
+        let shapes = if self.stands.is_upright() {
+            self.shapes
+        } else {
+            // The controller only has curves in the XY plane.
+            Shapes {
+                arcs: false,
+                splines: false,
+            }
+        };
+        for mut lowered in lower(curve, shapes, self.tolerance) {
+            if self.stands.tilt.is_some() {
+                lowered.shape = self.placed(lowered.shape);
+                lowered.to = self.place * lowered.to;
+            }
             self.filament = start + filament * lowered.share;
             self.move_to(&lowered, speed, volume.is_some());
         }
         self.filament = start + filament;
+        self.tip = curve.end();
     }
 
     fn move_to(&mut self, lowered: &Lowered, speed: f64, is_work: bool) {
@@ -388,7 +604,7 @@ impl Writer {
                 self.written_filament = total;
             }
         }
-        if let Some(written) = self.written_power {
+        if let Some(written) = self.written_power.filter(|_| self.is_grbl) {
             let power = if is_work { self.power } else { 0 };
             if power != written {
                 self.word("S", power, 1.0);
@@ -443,6 +659,10 @@ impl Writer {
     /// - [Klipper: G-codes](https://www.klipper3d.org/G-Codes.html)
     /// - [Marlin: M109](https://marlinfw.org/docs/gcode/M109.html)
     fn event(&mut self, event: Event) {
+        if let Event::Tool(tool) = event {
+            self.tool = Some(tool);
+            self.place = self.stands.in_machine(Some(&tool));
+        }
         let line = match event {
             Event::Temperature {
                 heater,
@@ -476,6 +696,8 @@ impl Writer {
                 if self.is_grbl { "$H" } else { "G28" }.to_owned()
             }
             // The power adapts to the speed, and is zero while the machine stands still.
+            // Printhor turns it off in each travel, so it only gets it before the work.
+            Event::Beam(true) if !self.is_grbl => return,
             Event::Beam(true) => {
                 self.written_power = Some(0);
                 "M4 S0".to_owned()
@@ -487,6 +709,10 @@ impl Writer {
             Event::Coolant(true) => "M8".to_owned(),
             Event::Coolant(false) => "M9".to_owned(),
             Event::Spindle(0.0) => "M5".to_owned(),
+            Event::Spindle(speed) if !self.is_grbl => {
+                let share = (speed / self.full_speed * FULL).round();
+                format!("M3 S{}", share.clamp(1.0, FULL))
+            }
             Event::Spindle(speed) => format!("M3 S{}", speed.round()),
             Event::Tool(tool) if self.has_tool_changer => format!("T{} M6", tool.number),
             Event::Tool(tool) => {
@@ -497,6 +723,7 @@ impl Writer {
                      and go on"
                 )
             }
+            Event::Turn(turn) => return self.turn(turn),
             Event::Retract => return self.move_filament(-1),
             Event::Prime => return self.move_filament(1),
         };

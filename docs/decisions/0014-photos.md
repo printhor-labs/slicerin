@@ -59,7 +59,31 @@ We found no comparison of all of these on small objects. Matching is a separate 
 ## Results
 
 **Public benchmark for pairs**: [Middlebury, version 3](https://vision.middlebury.edu/stereo/submit3/), the 15 training pairs at a quarter of the size.
-The test `middlebury` of `crates/reconstruct/src/photos/matching.rs` measures it with the downloaded files. Its results are not recorded here yet.
+The test `middlebury` of `crates/reconstruct/src/photos/matching.rs` measures it with the downloaded files. On 2026-12-27 it took 0.28 s for each pair on average, natively on an Apple M1:
+
+| Pair | With a result | Wrong by more than 0.5 px | 1 px | 2 px |
+|---|---|---|---|---|
+| Adirondack | 65.7 % | 18.7 % | 5.2 % | 1.7 % |
+| ArtL | 80.3 % | 18.5 % | 7.1 % | 4.4 % |
+| Jadeplant | 62.0 % | 18.7 % | 7.2 % | 4.0 % |
+| Motorcycle | 85.4 % | 19.5 % | 5.9 % | 2.5 % |
+| MotorcycleE | 85.9 % | 17.2 % | 5.2 % | 2.3 % |
+| Piano | 71.1 % | 16.5 % | 6.5 % | 3.7 % |
+| PianoL | 57.2 % | 25.1 % | 11.0 % | 5.6 % |
+| Pipes | 83.6 % | 16.0 % | 6.1 % | 3.7 % |
+| Playroom | 62.8 % | 24.4 % | 9.9 % | 5.1 % |
+| Playtable | 58.5 % | 29.2 % | 12.8 % | 7.3 % |
+| PlaytableP | 73.4 % | 14.5 % | 5.7 % | 3.1 % |
+| Recycle | 71.8 % | 21.8 % | 8.5 % | 3.2 % |
+| Shelves | 56.4 % | 34.3 % | 18.1 % | 7.5 % |
+| Teddy | 84.5 % | 14.6 % | 4.1 % | 1.8 % |
+| Vintage | 51.1 % | 27.0 % | 10.2 % | 3.0 % |
+| **Mean** | 70.0 % | 21.1 % | 8.2 % | 3.9 % |
+
+Only pixels that both pictures show count. The errors are parts of the pixels with a result, in pixels of the small pictures, and the
+rest is left empty on purpose, because a hole is better than a wrong point. The table of the benchmark counts errors in pixels of the full size,
+so its numbers cannot be compared directly with these. The worst pairs have other light in the second picture (PianoL) or surfaces without
+texture (Shelves, Vintage, Playtable).
 
 **Public photos of objects** with known cameras ([Middlebury multi-view](https://vision.middlebury.edu/mview/data/), `templeRing` and
 `dinoRing`, 47 and 48 photos of 640 x 480 pixels): both give closed, recognisable objects. Their exact shape is not public, so there

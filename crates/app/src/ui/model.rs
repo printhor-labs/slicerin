@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::f64::consts::PI;
 
 use eframe::egui::{self, Button, DragValue, RichText, Ui};
-use slicerin_engine::{DefectName, ModelFormat, ObjectId, Placement, Rotation3, Vec3};
+use slicerin_engine::{ArrangeBy, DefectName, ModelFormat, ObjectId, Placement, Rotation3, Vec3};
 
 use super::help::muted;
 use super::photos::{Cameras, PhotosCard};
@@ -341,7 +341,17 @@ fn list(ui: &mut Ui, studio: &mut Studio, selected: &Part) -> Option<ModelReques
                     .on_hover_text(tr("Move all parts next to each other"))
                     .clicked()
             {
-                studio.arrange();
+                studio.arrange(ArrangeBy::Boxes);
+            }
+            if studio.parts().len() > 1
+                && ui
+                    .button(tr("Nest"))
+                    .on_hover_text(tr(
+                        "Fit all parts into each other by their outlines, to save material",
+                    ))
+                    .clicked()
+            {
+                studio.arrange(ArrangeBy::Outlines);
             }
             if studio.parts().len() > 1
                 && let Some(file) = export(ui, studio, None)

@@ -48,9 +48,11 @@ pub struct MachineSettings {
     pub retraction_length_mm: f64,
     /// Speed of the filament when it is pulled back, in mm/s.
     pub retraction_speed_mm_s: f64,
-    /// Whether the controller understands arcs, `G2` and `G3`, and with Printhor also splines,
-    /// `G5`.
+    /// Whether the controller understands arcs, `G2` and `G3`.
     pub arcs: bool,
+    /// Whether chains of short movements become cubic Bézier curves, `G5`, in addition to arcs. Only the
+    /// firmware Printhor understands them; the others ignore this.
+    pub bezier_curves: bool,
     /// The firmware of the controller, which decides the commands.
     pub firmware: Firmware,
 }
@@ -198,7 +200,7 @@ pub struct ProcessSettings {
     /// about twice as much. Narrower places are left out.
     pub min_bead_width_mm: f64,
     /// Straight sides of the model become arcs where both are at most this far apart, in mm.
-    /// It makes round parts round again. Zero keeps the sides.
+    /// It makes round parts round again. Bézier curves may be this far from the path too. Zero keeps the sides.
     pub arc_tolerance_mm: f64,
     /// The shape of the infill with gaps.
     pub infill_pattern: InfillPattern,
@@ -238,6 +240,7 @@ impl Default for MachineSettings {
             retraction_length_mm: 1.0,
             retraction_speed_mm_s: 30.0,
             arcs: false,
+            bezier_curves: false,
             firmware: Firmware::Marlin,
         }
     }
@@ -302,6 +305,13 @@ impl Default for ProcessSettings {
             support_distance_mm: 0.7,
             support_speed_mm_s: 50.0,
         }
+    }
+}
+
+impl MachineSettings {
+    /// Whether the machine gets Bézier curves: they are wanted, and the firmware understands them.
+    pub fn has_beziers(&self) -> bool {
+        self.bezier_curves && self.firmware == Firmware::Printhor
     }
 }
 

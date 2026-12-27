@@ -238,7 +238,8 @@ Independent tasks, ordered by expected benefit:
 - [x] Time estimate with acceleration (done in milestone 5).
 - [x] Klipper dialect.
 - [x] 3MF import; several objects.
-- [x] Decide on native spline output: none, because it depends on the firmware (0007).
+- [x] Decide on native spline output: none, because it depends on the firmware (0007); later `G5` for Printhor, as an option next
+  to arcs ([0021](docs/decisions/0021-bezier-curves-for-printhor.md)).
 
 **Done when** each strategy has golden tests and its deposited volume is checked. The physical prints are left for the end; see
 [Printed tests](#printed-tests).
@@ -267,9 +268,12 @@ Independent tasks, ordered by expected benefit:
 - [x] Kerf compensation to the correct side; inner contours before outer ones.
 - [x] Lead-ins, lead-outs, holding tabs, multiple passes.
 - [x] Engraving by hatching.
-- [ ] Nesting of several parts on a sheet, with an R-tree. Today `arrange_objects` places them by their boxes.
+- [x] Nesting of several parts on a sheet by their outlines, in four directions (`arrange_objects` with `"by": "outlines"`). It looks for
+  free places on a grid of squares (`morphology::nesting`), so it needs no R-tree.
 - [x] GRBL dialect with laser mode.
-- [ ] Sending programs to GRBL by USB. It needs its own protocol, and a way to stop that is tried on a machine.
+- [x] Protocol of GRBL and Printhor by USB: pause, stop, origin and change of tools by hand
+      ([decision 0018](docs/decisions/0018-printing-by-usb.md), [specification](docs/printhor-protocol.md)); tested with simulated machines.
+- [ ] Try GRBL by USB on a real machine, above all how it stops.
 - [x] Safety checks: beam off during travel, work area limits.
 
 **Done when**
@@ -281,14 +285,15 @@ Independent tasks, ordered by expected benefit:
 ## 11. 2.5D milling
 
 - [x] Stock, work offset, clearance heights, and three tools: cutter, finisher and drill.
-- [ ] A library of tools that is kept between projects.
+- [x] A library of tools that is kept between projects (`list_tools`, `keep_tool`, `use_tool`, `forget_tool`).
 - [x] `mill` crate and `Engagement::Mill`; feeds and speeds as explicit inputs.
 - [x] Contours with cutter compensation, climb or conventional.
 - [x] Pockets by repeated offset; places where the cutter does not fit are reported.
 - [x] Drilling, including peck cycles.
 - [x] Ramps along the path, also around a circle; tabs.
 - [x] `morphology`: what a cutter removes along a curve, on a field of heights. This is complete for three axes.
-- [ ] Jerk limits in the speed planning.
+- [ ] Jerk limits in the speed planning. Left for later by decision of the project owner (2026-12-27): the G-code only has speeds, so they
+      would only improve the estimate of the time.
 - [x] Verification: no rapid through stock, no gouging, spindle state; export blocked on failure.
 
 **Done when**
@@ -301,10 +306,10 @@ Independent tasks, ordered by expected benefit:
 
 - [x] Cutter shapes: flat, ball and bull nose (`morphology::cutter`).
 - [x] Drop-cutter against meshes, with a bounding volume hierarchy.
-- [ ] Closest point of a mesh.
+- [x] Closest point of a mesh (`NearSurface`).
 - [x] Layered roughing that leaves an allowance.
 - [x] Finishing: parallel and waterline passes with scallop-height control.
-- [ ] Adaptive clearing with limited cutter engagement.
+- [x] Adaptive clearing with limited cutter engagement (`mill::adaptive`). It has not been tried on a machine yet.
 - [x] Collisions of the tool holder with the part and the stock.
 
 **Done when** the simulated surface deviates from the model by no more than the requested scallop height plus tolerance.
@@ -392,19 +397,31 @@ Decided in [0014](docs/decisions/0014-photos.md).
 - Depth error on a public stereo benchmark is measured and documented.
 - A reference object of known size is photographed, reconstructed and printed, and its measurements recorded.
 
-Neither holds yet: the test `middlebury` measures the benchmark, but its results are not recorded, and the only real photos so far show an
-object of unknown size.
+The first one holds ([decision 0014](docs/decisions/0014-photos.md), "Results"). The second one does not yet: the only real photos so far show
+an object of unknown size.
 
 ## 17. 5-axis machining
 
-- [ ] `kinematics`: machines with rotary axes, forward and inverse, with their singular positions.
-- [ ] Tool orientation along the surface: lead, tilt, and smooth changes.
-- [ ] Swept volume of a tool that moves and turns.
-- [ ] Simulation of material removal with an adaptive signed distance field. Three axes use a field of heights, which the project
-  owner accepted on 2026-12-27 ([decision 0019](docs/decisions/0019-lasers-and-milling-machines.md)); a tool that leans needs more.
-- [ ] Collisions of tool, holder and machine, between positions as well as at them.
-- [ ] Speed planning for all axes together, with a certified bound at the tool tip.
-- [ ] Indexed machining (3+2) before continuous motion.
+- [x] `kinematics`: tables and chucks with one or two rotary axes, forward and inverse, with their singular positions.
+- [x] `kinematics`: heads that tilt, with the other axis in the table or in the head too ([0024](docs/decisions/0024-heads-that-tilt.md)).
+- [ ] A part cut on a real machine with a head that tilts. The project owner plans to have one.
+- [x] Tool orientation along the surface: lead, tilt, and smooth changes. Lines around the part with a ball end, also below overhangs, with a table or
+      a chuck; the cradle stands still on each line.
+- [x] Continuous finish of surfaces that are almost level or look down, and of the strip next to the foot. Not on a chuck, which cannot lean
+      the tool enough for the end of a part.
+- [x] `kinematics`: all axes of a table moving together, with a certified bound of how far the tip leaves its line.
+- [x] Swept volume of a tool that moves and turns ([decision 0023](docs/decisions/0023-continuous-five-axes.md)).
+- [x] Simulation of material removal with an adaptive signed distance field. Three axes use a field of heights, which the project
+  owner accepted on 2026-12-27 ([decision 0019](docs/decisions/0019-lasers-and-milling-machines.md)); `MaterialField` is for a tool that leans.
+- [x] Collisions of the tool and the holder with the part, the foot and the table, between positions as well as at them.
+- [x] Collisions of the spindle above the holder (`head_diameter_mm`, `head_height_mm`), with three axes, 3+2 and leaning tools.
+- [x] Collisions of the part of a head that does not tilt (`ram_diameter_mm`, `ram_height_mm`).
+- [ ] Collisions of the frame of a machine: columns, a gantry and the cradle. They need the measurements of a real machine.
+- [x] Speed planning for all axes together, with a certified bound at the tool tip.
+- [x] Indexed machining (3+2) before continuous motion: sides found by the program, material followed from side to side, simulated only
+      ([decision 0022](docs/decisions/0022-indexed-milling.md)).
+- [x] Indexed machining: each tool is taken only once.
+- [x] Indexed machining and leaning tools: the material and the tool in the scene.
 
 **Done when**
 

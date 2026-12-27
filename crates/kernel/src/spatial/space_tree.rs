@@ -14,14 +14,14 @@ const LEAF: usize = 4;
 /// # References
 ///
 /// - [Bounding volume hierarchy](https://en.wikipedia.org/wiki/Bounding_volume_hierarchy)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SpaceTree {
     nodes: Vec<Node>,
     /// The boxes in the order of the leaves, with their original positions.
     boxes: Vec<(Bounds3, u32)>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Node {
     bounds: Bounds3,
     first: u32,
@@ -98,10 +98,26 @@ impl SpaceTree {
         &self,
         place: Point3,
         limit: f64,
+        measure: impl FnMut(usize) -> f64,
+    ) -> Option<(usize, f64)> {
+        self.smallest(|bounds| apart(bounds, place), limit, measure)
+    }
+
+    /// The position of the shape with the smallest value, with that value, if it is less than `limit`.
+    /// `bound` returns a value for a box that nothing inside of it is below, and `measure` returns that of
+    /// a shape. Of several with the same value, it is the one with the smallest position.
+    ///
+    /// # References
+    ///
+    /// - [Branch and bound](https://en.wikipedia.org/wiki/Branch_and_bound)
+    pub fn smallest(
+        &self,
+        bound: impl Fn(Bounds3) -> f64,
+        limit: f64,
         mut measure: impl FnMut(usize) -> f64,
     ) -> Option<(usize, f64)> {
         let mut best: Option<(f64, u32)> = None;
-        let mut pending = vec![(0, apart(self.nodes[0].bounds, place))];
+        let mut pending = vec![(0, bound(self.nodes[0].bounds))];
         while let Some((index, distance)) = pending.pop() {
             let farthest = best.map_or(limit, |best| best.0);
             if distance > farthest {
@@ -111,7 +127,7 @@ impl SpaceTree {
             if node.second == 0 {
                 for (bounds, position) in &self.boxes[node.first as usize..node.last as usize] {
                     let farthest = best.map_or(limit, |best| best.0);
-                    if apart(*bounds, place) > farthest {
+                    if bound(*bounds) > farthest {
                         continue;
                     }
                     let found = (measure(*position as usize), *position);
@@ -122,7 +138,7 @@ impl SpaceTree {
                 continue;
             }
             let halves = [index + 1, node.second as usize];
-            let [near, far] = halves.map(|half| (half, apart(self.nodes[half].bounds, place)));
+            let [near, far] = halves.map(|half| (half, bound(self.nodes[half].bounds)));
             if near.1 <= far.1 {
                 pending.extend([far, near]);
             } else {

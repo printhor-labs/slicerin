@@ -45,7 +45,8 @@ pub enum Content {
         preview: Arc<crate::job::Sliced>,
         /// How it is shown.
         options: BeadOptions,
-        /// The parts that were sliced, cut where the last visible layer begins. In milling, the tool.
+        /// The parts that were sliced, cut where the last visible layer begins. In milling, the tool, and the
+        /// material if the machine turns it.
         models: Vec<Shape>,
         /// The material at this moment, if it is milled and visible.
         material: Option<Material>,
@@ -381,7 +382,7 @@ impl Renderer {
                     pass.draw_indexed(0..matter.count, 0, 0..1);
                 }
                 // A tool is whole, and the path lies on the material.
-                let is_whole = preview.preview.milled.is_some();
+                let is_whole = preview.preview.milled.is_some() || preview.preview.is_turned();
                 pass.set_pipeline(if is_whole { &self.part } else { &self.cut });
                 self.encode_shapes(&mut pass, models);
                 let [start, end] = pieces(&preview.preview, options);
@@ -724,7 +725,7 @@ fn uniforms(seen: &Seen, content: &Content) -> Uniforms {
 
 /// Whether the parts are visible below the last layer. Below the first one there is nothing.
 pub fn has_model(preview: &Preview, options: &BeadOptions) -> bool {
-    if preview.milled.is_some() {
+    if preview.milled.is_some() || preview.is_turned() {
         return options.shows_model;
     }
     options.shows_model && options.layers[1] > 0 && preview.floor(options.layers[1]) > 0.0

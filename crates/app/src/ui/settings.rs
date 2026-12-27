@@ -47,7 +47,9 @@ enum Kind {
 }
 
 /// The ends of names that tell the unit. The longest come first.
-const UNITS: [(&str, &str); 9] = [
+const UNITS: [(&str, &str); 11] = [
+    ("_deg_s2", "°/s²"),
+    ("_deg_s", "°/s"),
     ("_mm3_s", "mm³/s"),
     ("_mm_s2", "mm/s²"),
     ("_mm_s", "mm/s"),
@@ -60,7 +62,7 @@ const UNITS: [(&str, &str); 9] = [
 ];
 
 /// The parts of the settings and the types that describe them.
-const SECTIONS: [(&str, &str); 12] = [
+const SECTIONS: [(&str, &str); 13] = [
     ("machine", "MachineSettings"),
     ("material", "MaterialSettings"),
     ("process", "ProcessSettings"),
@@ -73,6 +75,7 @@ const SECTIONS: [(&str, &str); 12] = [
     ("mill.finisher", "FinisherSettings"),
     ("mill.drill", "DrillSettings"),
     ("mill.process", "MillProcess"),
+    ("mill.rotary", "RotarySettings"),
 ];
 
 /// The parts of the settings on a page, and the titles of their cards.
@@ -84,7 +87,10 @@ fn sections(page: Page, profile: Profile) -> &'static [(&'static str, &'static s
         (Page::Machine, Profile::Laser) => &[("laser.machine", "Laser")],
         (Page::Material, Profile::Laser) => &[("laser.material", "Power and speed for the sheet")],
         (Page::Process, Profile::Laser) => &[("laser.process", "Cuts and engravings")],
-        (Page::Machine, Profile::Mill) => &[("mill.machine", "Milling machine")],
+        (Page::Machine, Profile::Mill) => &[
+            ("mill.machine", "Milling machine"),
+            ("mill.rotary", "Rotary axes"),
+        ],
         (Page::Material, Profile::Mill) => &[
             ("mill.stock", "Material before milling"),
             ("mill.cutter", "Cutter"),
@@ -469,6 +475,8 @@ mod tests {
             ("walls", "Walls", ""),
             ("min_layer_time_s", "Min layer time", "s"),
             ("support_angle_deg", "Support angle", "°"),
+            ("table_speed_deg_s", "Table speed", "°/s"),
+            ("acceleration_deg_s2", "Acceleration", "°/s²"),
             ("infill_pattern", "Infill pattern", ""),
             ("spindle_rpm", "Spindle", "rpm"),
             ("step_over", "Step over", "%"),

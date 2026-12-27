@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use slicerin_cam::monitor::Monitor;
 use slicerin_cam::settings::InvalidSetting;
-use slicerin_kernel::{Bounds2, Point2, Rotation3, Vec2, Vec3};
+use slicerin_kernel::{Bounds2, Footprint, Point2, Rotation3, Sheet, Tolerance, Vec2, Vec3};
 
 use super::exchange::{Bytes, objects_of};
 use super::modelling::make;
@@ -105,6 +105,21 @@ pub struct ArrangeObjects {
     /// Smallest distance between two objects, in mm.
     #[serde(default = "default_gap")]
     pub gap_mm: f64,
+    /// How the parts share the bed. `outlines` needs the least material of a sheet.
+    #[serde(default)]
+    pub by: ArrangeBy,
+}
+
+/// What decides how near two objects may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrangeBy {
+    /// The boxes around them. They keep their direction.
+    #[default]
+    Boxes,
+    /// Their outlines from above, so that they fit into each other, also into holes. They may get
+    /// quarter turns around the vertical.
+    Outlines,
 }
 
 fn default_gap() -> f64 {
@@ -113,7 +128,10 @@ fn default_gap() -> f64 {
 
 impl Default for ArrangeObjects {
     fn default() -> Self {
-        Self { gap_mm: 5.0 }
+        Self {
+            gap_mm: 5.0,
+            by: ArrangeBy::Boxes,
+        }
     }
 }
 
@@ -459,8 +477,7 @@ impl Operation for TurnObject {
 impl Operation for ArrangeObjects {
     type Response = Done;
     const NAME: &'static str = "arrange_objects";
-    const SUMMARY: &'static str =
-        "Moves all objects next to each other, around the middle of the bed.";
+    const SUMMARY: &'static str = "Moves all objects next to each other, around the middle of the bed: by the boxes around them, or by their outlines, which saves material.";
     const EFFECT: Effect = Effect::Undoable;
     const IS_IDEMPOTENT: bool = true;
 
@@ -484,6 +501,10 @@ impl Operation for ArrangeObjects {
             }]));
         }
         let document = session.document();
+        if self.by == ArrangeBy::Outlines {
+            let placements = nested(document, gap, &session.tolerance)?;
+            return place_all(session, placements);
+        }
         let mut objects = Vec::new();
         for (id, placed) in &document.objects {
             let solid = placed.solid(&session.tolerance)?;
@@ -521,14 +542,143 @@ impl Operation for ArrangeObjects {
                     },
                 )
             });
-        let placements: Vec<_> = placements.collect();
-        let is_same =
-            |(id, placement): &(ObjectId, Placement)| document.objects[id].placement == *placement;
-        if !placements.iter().all(is_same) {
-            session.history.apply(Command::Place(placements))?;
-        }
-        Ok(Done::new(session))
+        let placements = placements.collect();
+        place_all(session, placements)
     }
+}
+
+/// Moves several objects at once, if anything changes.
+fn place_all(
+    session: &mut Session,
+    placements: Vec<(ObjectId, Placement)>,
+) -> Result<Done, OperationError> {
+    let objects = &session.document().objects;
+    let is_same = |(id, placement): &(ObjectId, Placement)| objects[id].placement == *placement;
+    if !placements.iter().all(is_same) {
+        session.history.apply(Command::Place(placements))?;
+    }
+    Ok(Done::new(session))
+}
+
+/// An object in one of the directions that it may have.
+struct Turned {
+    placement: Placement,
+    /// Of the box around it, in mm.
+    size: Vec2,
+    /// What it covers, without and with the gap.
+    own: Footprint,
+    wide: Footprint,
+}
+
+/// Places for all objects by their outlines, around the middle of the bed.
+///
+/// From the largest one to the smallest one, each goes to the first free place in the direction in which it
+/// ends nearest to the front. First the sheet is about square, and if that is too deep, as wide as the
+/// bed. If the parts do not fit on that either, this is an error.
+///
+/// # References
+///
+/// - J. A. Bennell, J. F. Oliveira (2008), *The geometry of nesting problems: A tutorial*,
+///   [doi:10.1016/j.ejor.2006.11.038](https://doi.org/10.1016/j.ejor.2006.11.038)
+/// - B. S. Baker, E. G. Coffman, R. L. Rivest (1980), *Orthogonal Packings in Two Dimensions*,
+///   [doi:10.1137/0209064](https://doi.org/10.1137/0209064)
+fn nested(
+    document: &Document,
+    gap: f64,
+    tolerance: &Tolerance,
+) -> Result<Vec<(ObjectId, Placement)>, OperationError> {
+    /// Squares along the longer side of the bed.
+    const SQUARES: f64 = 400.0;
+    /// How much larger than the parts the first sheet is, because some room is always lost.
+    const SPARE: f64 = 1.3;
+    let room = document.settings.work_space();
+    let step = room.width.max(room.depth) / SQUARES;
+    let mut objects = Vec::new();
+    for (id, placed) in &document.objects {
+        let mut turned = Vec::new();
+        for quarter in 0..4 {
+            let placement = placed.placement.turned(quarter);
+            let moved = Placed {
+                placement,
+                ..placed.clone()
+            };
+            let solid = moved.solid(tolerance)?;
+            let cover = |margin| {
+                let found = Footprint::new(&solid, step, margin);
+                found.ok_or(OperationError::TooLargeToArrange { object: *id })
+            };
+            turned.push(Turned {
+                placement,
+                size: placement.footprint(&solid).size(),
+                own: cover(0.0)?,
+                wide: cover(gap)?,
+            });
+        }
+        objects.push((*id, turned));
+    }
+    // Sorting is stable, so equal ones stay in the order of their identifiers.
+    objects.sort_by(|a, b| b.1[0].own.area().total_cmp(&a.1[0].own.area()));
+    let areas = objects.iter().map(|(_, turned)| turned[0].wide.area());
+    let longest = objects.iter().flat_map(|(_, turned)| turned);
+    let longest = longest.map(|one| one.size.x).fold(0.0, f64::max) + 4.0 * step;
+    let side = (SPARE * areas.sum::<f64>()).sqrt().max(longest);
+    let mut found = None;
+    if side < room.width.min(room.depth) {
+        found = fill([side, side], step, &objects);
+    }
+    let found = found.or_else(|| fill([room.width, room.depth], step, &objects));
+    let found = found.ok_or(OperationError::NoRoomToArrange {
+        width: room.width,
+        depth: room.depth,
+    })?;
+    let boxes = found.iter().map(|(_, one, corner)| {
+        let corner = Point2::ORIGIN + *corner;
+        Bounds2::from_point(corner).union(Bounds2::from_point(corner + one.size))
+    });
+    let Some(all) = boxes.reduce(Bounds2::union) else {
+        return Ok(Vec::new());
+    };
+    let placements = found.iter().map(|(id, one, corner)| {
+        let offset = Point2::ORIGIN + *corner + one.size / 2.0 - all.center();
+        let offset_mm = [offset.x, offset.y];
+        (
+            *id,
+            Placement {
+                offset_mm,
+                ..one.placement
+            },
+        )
+    });
+    Ok(placements.collect())
+}
+
+/// The direction of each object and the corner of its box on a sheet, or `None` if they do not all fit.
+fn fill(
+    [width, depth]: [f64; 2],
+    step: f64,
+    objects: &[(ObjectId, Vec<Turned>)],
+) -> Option<Vec<(ObjectId, &Turned, Vec2)>> {
+    let mut sheet = Sheet::new(width, depth, step)?;
+    let mut found = Vec::with_capacity(objects.len());
+    for (id, turned) in objects {
+        let places = turned
+            .iter()
+            .filter_map(|one| Some((one, sheet.find(&one.own)?)));
+        // The first of equal ones, so that repeating it changes nothing.
+        let (one, place) = places.min_by(|(a, at), (b, other)| {
+            let ends = |one: &Turned, at: &Vec2| at.y + one.size.y;
+            let (first, second) = (ends(a, at), ends(b, other));
+            let is_same = (first - second).abs() < step / 2.0;
+            if is_same {
+                std::cmp::Ordering::Equal
+            } else {
+                first.total_cmp(&second)
+            }
+        })?;
+        sheet.cover(&one.wide, place);
+        found.push((*id, one, place));
+    }
+    Some(found)
 }
 
 /// Places for boxes on shelves of some length, or longer if one box is.

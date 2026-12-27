@@ -6,13 +6,14 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 
 use clap::Parser;
 use serde_json::Value;
+use slicerin_engine::ToolLibrary;
 use slicerin_mcp::{Approval, Folder, Link, Server};
 use tracing_subscriber::EnvFilter;
 
@@ -40,6 +41,9 @@ struct Options {
     /// The page with the view in 3D, for clients that can show it in the conversation.
     #[arg(long, value_name = "FILE")]
     viewer: Option<PathBuf>,
+    /// Where the library of milling tools is kept [default: slicerin-tools.json in the folder]
+    #[arg(long, value_name = "FILE")]
+    tools: Option<PathBuf>,
 }
 
 pub fn main() -> ExitCode {
@@ -53,6 +57,7 @@ pub fn main() -> ExitCode {
         allow_replace,
         create_folder,
         viewer,
+        tools,
     } = Options::parse();
     if create_folder
         && !folder.exists()
@@ -88,13 +93,42 @@ pub fn main() -> ExitCode {
         }
         None => {}
     }
-    match serve(server) {
+    let tools = tools.unwrap_or_else(|| folder.join("slicerin-tools.json"));
+    match read_tools(&tools) {
+        Ok(library) => server = server.with_tools(library),
+        Err(error) => {
+            // Otherwise the next change would write over the tools of the user.
+            eprintln!(
+                "error: cannot use the tools in {}: {error}",
+                tools.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    match serve(server, &tools) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// The library of tools. It is empty if there is no file yet.
+fn read_tools(path: &Path) -> io::Result<ToolLibrary> {
+    match std::fs::read(path) {
+        Ok(text) => Ok(serde_json::from_slice(&text)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ToolLibrary::default()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Writes the library next to its place first, so that it is never half written.
+fn write_tools(path: &Path, tools: &ToolLibrary) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(tools)? + "\n";
+    let new = path.with_extension("json.new");
+    std::fs::write(&new, text)?;
+    std::fs::rename(&new, path)
 }
 
 /// The requests without an answer, and whether each one was cancelled. The keys are the
@@ -157,7 +191,7 @@ fn write(message: &Value) -> io::Result<()> {
 }
 
 /// Reads in one thread and works in another, so that a request can be cancelled.
-fn serve(mut server: Server) -> io::Result<()> {
+fn serve(mut server: Server, library: &Path) -> io::Result<()> {
     let pending = Pending::default();
     let (sender, receiver) = mpsc::sync_channel(WAITING);
     let reader = pending.clone();
@@ -176,7 +210,14 @@ fn serve(mut server: Server) -> io::Result<()> {
         let answer = if way.is_cancelled() {
             None
         } else {
-            server.answer(&text, &way)
+            let before = server.tools().clone();
+            let answer = server.answer(&text, &way);
+            if *server.tools() != before
+                && let Err(error) = write_tools(library, server.tools())
+            {
+                tracing::error!("the tools are not kept in {}: {error}", library.display());
+            }
+            answer
         };
         if let Some(id) = &id {
             pending.lock().remove(id);

@@ -23,6 +23,7 @@ order of work. These decision records explain the reasons and alternatives:
 - [0018](decisions/0018-printing-by-usb.md): printing by USB, with a dry run and step by step.
 - [0019](decisions/0019-lasers-and-milling-machines.md): profiles for lasers and milling machines, drawings, and the simulation of a cutter.
 - [0020](decisions/0020-extension-for-claude-desktop.md): an extension for Claude Desktop, with a view in 3D in the conversation.
+- [0021](decisions/0021-bezier-curves-for-printhor.md): Bézier curves in the G-code for Printhor.
 
 Slicerin turns geometry into machine motion. It targets FDM printing first, then cutting (laser, plasma, drag knife) and
 milling, at first with 3 axes and later with 5. It is written in Rust and runs entirely in the browser as WebAssembly:
@@ -209,7 +210,7 @@ distance allows: a disc of radius 1 offset inwards by 2 would come back as a dis
 - SVG and DXF contain real curves, and they are preserved.
 - STL and most 3MF files contain only triangles, so their sections are polylines. `Region2::with_arcs` recovers arcs with
   a proven Hausdorff distance. It improves output size and motion smoothness but cannot recover detail the mesh has
-  already lost. Béziers are not recovered, because their offsets would only be approximate; see
+  already lost. Sections get no Béziers, because their offsets would only be approximate; see
   [0007](decisions/0007-arcs-strokes-and-several-objects.md).
 - Each post-processor declares which curves the machine accepts. Everything else is lowered:
 
@@ -218,8 +219,9 @@ NURBS ──► cubic Bézier ──► arcs ──► lines
 ```
 
 Exact lowering is used where possible (a non-rational NURBS splits exactly into Béziers); otherwise the tolerance applies.
-Arcs are widely supported, while splines (`G5`, `G5.2`) depend on the firmware and its configuration, so
-they are not written. Lines are always available.
+Arcs are widely supported, while splines (`G5`, `G5.2`) depend on the firmware and its configuration, so only Printhor
+gets `G5`, if the user wants it. For that, `Path2::with_beziers` joins short movements of the finished paths, with a proven
+distance; see [0021](decisions/0021-bezier-curves-for-printhor.md). Lines are always available.
 
 ### 4.5 Tolerances
 
@@ -359,6 +361,10 @@ minus the swept cutter is a maximum of distances. That gives correct signs but o
 error of each cell is stored and compared with the tolerance. The part is compared with the simulated stock to find
 gouges and leftover material.
 
+For tools that lean while they cut, `kernel` has this field (`MaterialField`) and collisions that are certain between positions
+too (`Obstacles`). `motion::verify` uses both for each `Step::Lean`, after the 3+2 part of the program, and `mill` plans such steps with the
+finish `leaning` ([0023](decisions/0023-continuous-five-axes.md)).
+
 ## 6. Workspace
 
 ```text
@@ -434,12 +440,12 @@ collisions from `kinematics`.
 | `numeric` | Decisions independent of rounding | Adaptive orientation, intervals, lazy exact numbers | Algebraic numbers `a + b√c` if needed |
 | `topology` | Connectivity, incidence, orientation, components, holes | Winding rules, half-edges, meshes and their defects | B-rep (14) |
 | `primitives` | Points, vectors, rotations, transforms, planes, boxes | Complete for `f64`; exact points, planes and rotations | – |
-| `spatial` | Candidates that may touch or be near | Bounding volume hierarchy, welding of points with a hash table, k-d tree of points | GPU (9), R-tree (10) |
-| `geometry` | Evaluate, split, measure and convert shapes | Curves in the plane and in space, NURBS, helices, paths, regions, solids made of triangles, arcs for polygons, exact surfaces of triangles | |
+| `spatial` | Candidates that may touch or be near | Bounding volume hierarchy, welding of points with a hash table, k-d tree of points | GPU (9) |
+| `geometry` | Evaluate, split, measure and convert shapes | Curves in the plane and in space, NURBS, helices, paths, regions, solids made of triangles, arcs and Bézier curves for polygons, exact surfaces of triangles | |
 | `boolean` | Regularised union, intersection, difference; clipping | 2D and 3D with exact arrangements, hatching, plane sections of solids | – |
-| `distance` | Closest point, inside or outside, deviation | Point location in a region, with the winding rule of `topology`; ways around its edge; middle lines of narrow places | Distance fields (11) |
-| `morphology` | Offset, Minkowski sum, swept volume, tool compensation, removed material | Offsets of curves, regions and solids; extrusion, revolution, sweeps, threads and lattices; finished edges, changed surfaces and moved faces; shapes of cutters, where they touch a surface, and what they remove | Adaptive field of removed material (11) |
-| `kinematics` | Rigid motion in time, limits, collisions | Speed along a path, with a certificate | Collisions (12), rotary axes (17) |
+| `distance` | Closest point, inside or outside, deviation | Point location in a region, with the winding rule of `topology`; ways around its edge; middle lines of narrow places; closest point of a mesh | Distance fields (11) |
+| `morphology` | Offset, Minkowski sum, swept volume, tool compensation, removed material | Offsets of curves, regions and solids; extrusion, revolution, sweeps, threads and lattices; finished edges, changed surfaces and moved faces; shapes of cutters, where they touch a surface, and what they remove; free places for footprints | Adaptive field of removed material (11) |
+| `kinematics` | Rigid motion in time, limits, collisions | Speed along a path, with a certificate; rotary tables and heads that tilt, also while they turn | Collisions (12) |
 
 `Tolerance` and the notes about lost accuracy are part of the interface: every service that approximates takes the first
 and returns the second.
@@ -475,7 +481,7 @@ operations, and all of them share the same models.
 | Documents | Create, open, save, list objects, undo, redo | 6 |
 | Exchange | Import STL, 3MF, PLY and XYZ, later SVG and DXF; export 3MF and STL | 6, 15 |
 | Inspection | Measure, section, check validity, render a preview | 6 |
-| Placement | Move, rotate, scale, arrange | 7 |
+| Placement | Move, rotate, scale, arrange by boxes or by outlines | 7 |
 | Construction | Primitives, extrude, revolve, booleans, offset | 14 |
 | Planning | Settings, plan a job for a process; compare alternatives | 6; 13 |
 | Verification | Limits, collisions, simulation, certificates | 6, 11 |
@@ -560,7 +566,7 @@ in [0005](decisions/0005-browser-app.md).
 | `view` | Camera, picking and the `wgpu` scene |
 | `native`, `thread` | The host of the native window |
 | `web`, `worker` | The host in the browser |
-| `printer`, `ui/printer`, `web/serial.js` | A print by USB: the shared `Stream` of `gcode`, its card, and the port of the browser |
+| `printer`, `ui/printer`, `web/serial.js` | Work by USB: the shared `Stream` of `gcode` with its protocols (Marlin, Printhor, GRBL), its card, and the port of the browser |
 | `language` | Translations of the interface; everything else is in English |
 | `accessible`, `text_view`, `web/text-view.js` | The interface as HTML elements, made from the tree of AccessKit |
 | `saved`, `ui/saved` | Settings that the user keeps under a name |

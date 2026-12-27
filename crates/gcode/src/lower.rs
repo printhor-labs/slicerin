@@ -179,7 +179,7 @@ fn halve(
     parts: &mut Vec<(Bezier<Point3>, bool)>,
 ) {
     let is_straight = spline.flatten(tolerance).len() <= 2;
-    let is_even = !is_straight && is_even(spline);
+    let is_even = !is_straight && spline.speed_ratio() <= MAX_SPEED_RATIO;
     match (
         is_even || is_straight || times == 0,
         spline.trim(0.0, 0.5),
@@ -191,27 +191,6 @@ fn halve(
         }
         _ => parts.push((*spline, is_even)),
     }
-}
-
-/// Whether the speed along the parameter is almost constant.
-///
-/// The derivative is a Bézier curve too, so it stays in the convex hull of its control points.
-/// None is longer than the longest of them, and none is shorter along a direction than the
-/// shortest of them is along it.
-///
-/// # References
-///
-/// - [Bézier curve: derivative](https://en.wikipedia.org/wiki/B%C3%A9zier_curve#Cubic_B%C3%A9zier_curves)
-fn is_even(spline: &Bezier<Point3>) -> bool {
-    let [a, b, c, d] = spline.points;
-    let sides = [b - a, c - b, d - c];
-    let Some(direction) = (d - a).normalized() else {
-        return false;
-    };
-    let longest = sides.iter().map(|side| side.norm()).fold(0.0, f64::max);
-    let along = sides.iter().map(|side| side.dot(direction));
-    let shortest = along.fold(f64::INFINITY, f64::min);
-    longest <= MAX_SPEED_RATIO * shortest
 }
 
 fn half_turns(arc: &Arc3) -> Vec<Lowered> {

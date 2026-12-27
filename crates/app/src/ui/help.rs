@@ -6,7 +6,7 @@ use crate::language::tr;
 use crate::theme;
 
 /// The instructions of a card, by its title.
-const HELP: [(&str, &str); 13] = [
+const HELP: [(&str, &str); 14] = [
     (
         "Kind of machine",
         "1. Choose what you have: a printer, a laser or a milling machine. The next pages then show its \
@@ -90,6 +90,20 @@ const HELP: [(&str, &str); 13] = [
          3. Download the G-code and take it to the printer.\n\
          “Save job” keeps the parts, their places and the settings in a file, to repeat the print \
          another day.",
+    ),
+    (
+        "Work by USB",
+        "1. Connect the machine to this computer with a USB cable, and turn it on. Choose its controller \
+         on the page “Machine”.\n\
+         2. Connect, and move the tool by hand to where the G-code begins. Set the origin there. For a \
+         mill, Z is zero when the tool touches the top of the material. With rotary axes, the origin of \
+         X, Y and Z is where these axes meet, or on the table if the head tilts.\n\
+         3. Start the work. Use “Step by step” for the first time, and stay near the emergency stop.\n\
+         “Pause” holds the movement. The beam goes off, but a spindle keeps turning. “Cancel” slows the \
+         machine down first, so that it still knows where it is. The emergency stop ends everything at \
+         once, and the origin must be checked afterwards.\n\
+         When the program needs another tool, it waits: change the tool, set the origin of Z again, and \
+         go on.",
     ),
     (
         "Print by USB",

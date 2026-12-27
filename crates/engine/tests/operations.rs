@@ -5,12 +5,13 @@
 use std::collections::BTreeSet;
 
 use slicerin_engine::{
-    AdjustSettings, Alternative, ArrangeObjects, Bytes, ChangeSettings, CompareAlternatives,
-    CreateDocument, DrawLayer, DrawObjects, Effect, ImportModel, InspectObject, LayObject,
-    ListObjects, Measurements, Monitor, NewPlacement, ObjectId, OpenJob, OperationError,
-    PlaceObject, Placement, PlanId, PlanObjects, Point2, Preview, RedoChange, RemoveObject,
-    SaveJob, SectionObject, Session, Settings, SuggestOrientations, TurnObject, UndoChange,
-    VerifyPlan, WriteGcode, catalogue,
+    AdjustSettings, Alternative, ArrangeBy, ArrangeObjects, Bytes, ChangeSettings,
+    CompareAlternatives, CreateDocument, DrawLayer, DrawObjects, Effect, ForgetTool, ImportModel,
+    InspectObject, KeepTool, KeptTool, LayObject, ListObjects, ListTools, Measurements, Monitor,
+    NewPlacement, ObjectId, OpenJob, OperationError, PlaceObject, Placement, PlanId, PlanObjects,
+    Point2, Preview, RedoChange, RemoveObject, SaveJob, SectionObject, Session, Settings,
+    SuggestOrientations, ToolLibrary, ToolPlace, TurnObject, UndoChange, UseTool, VerifyPlan,
+    WriteGcode, catalogue,
 };
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -647,7 +648,10 @@ fn objects_are_arranged_on_the_bed() {
     for _ in 0..12 {
         import(&mut session, "a.stl");
     }
-    let arrange = ArrangeObjects { gap_mm: 3.0 };
+    let arrange = ArrangeObjects {
+        gap_mm: 3.0,
+        ..ArrangeObjects::default()
+    };
     let done = session.run(&arrange, &()).unwrap();
     let all = boxes(&mut session);
     assert!((smallest_gap(&all) - 3.0).abs() < 1e-9, "{all:?}");
@@ -671,9 +675,46 @@ fn objects_are_arranged_on_the_bed() {
     assert_eq!(session.run(&arrange, &()).unwrap(), done);
     session.run(&UndoChange {}, &()).unwrap();
     assert_ne!(boxes(&mut session), all);
-    let wrong = ArrangeObjects { gap_mm: -1.0 };
+    let wrong = ArrangeObjects {
+        gap_mm: -1.0,
+        ..ArrangeObjects::default()
+    };
     let error = session.run(&wrong, &()).unwrap_err();
     assert!(matches!(error, OperationError::Settings(_)), "{error}");
+}
+
+#[test]
+fn objects_are_nested_by_their_outlines() {
+    let mut session = Session::default();
+    for _ in 0..12 {
+        import(&mut session, "a.stl");
+    }
+    let by_boxes = ArrangeObjects {
+        gap_mm: 3.0,
+        ..ArrangeObjects::default()
+    };
+    session.run(&by_boxes, &()).unwrap();
+    let nest = ArrangeObjects {
+        by: ArrangeBy::Outlines,
+        ..by_boxes
+    };
+    let done = session.run(&nest, &()).unwrap();
+    // Their boxes are also their outlines, so nothing may be nearer than the gap.
+    let all = boxes(&mut session);
+    assert!(smallest_gap(&all) >= 3.0 - 1e-9, "{all:?}");
+    // Again, nothing changes.
+    assert_eq!(session.run(&nest, &()).unwrap(), done);
+    assert_eq!(boxes(&mut session), all);
+
+    let huge = ArrangeObjects {
+        gap_mm: 200.0,
+        ..nest
+    };
+    let error = session.run(&huge, &()).unwrap_err();
+    assert!(
+        matches!(error, OperationError::NoRoomToArrange { .. }),
+        "{error}"
+    );
 }
 
 #[test]
@@ -915,4 +956,51 @@ fn operations_can_be_called_by_name() {
         serde_json::json!({ "object": 7 }),
     );
     assert!(error.contains("the document has 1"), "{error}");
+}
+
+#[test]
+fn tools_are_kept_between_projects() {
+    let mut session = Session::default();
+    let change = serde_json::json!({ "mill": { "cutter": { "diameter_mm": 4, "feed_mm_s": 12 } } });
+    session.run(&adjust(change), &()).unwrap();
+    let keep = |name: &str, place| KeepTool {
+        name: name.to_owned(),
+        place,
+    };
+    session
+        .run(&keep(" 4 mm, pine ", ToolPlace::Cutter), &())
+        .unwrap();
+    session.run(&keep("Drill", ToolPlace::Drill), &()).unwrap();
+    let again = session.run(&keep("Drill", ToolPlace::Cutter), &());
+    assert!(matches!(again, Err(OperationError::ToolExists { .. })));
+    let unnamed = session.run(&keep(" ", ToolPlace::Cutter), &());
+    assert!(matches!(unnamed, Err(OperationError::Name { .. })));
+
+    // The document of another project does not know them, but the library does.
+    session.run(&CreateDocument {}, &()).unwrap();
+    assert_eq!(session.tools().iter().count(), 2);
+    let text = serde_json::to_string(session.tools()).unwrap();
+    let stored: ToolLibrary = serde_json::from_str(&text).unwrap();
+    let mut other = Session::default();
+    other.use_tools(stored);
+    let used = |name: &str| UseTool {
+        name: name.to_owned(),
+    };
+    other.run(&used("4 mm, pine"), &()).unwrap();
+    let cutter = other.settings().mill.cutter;
+    assert_eq!((cutter.diameter_mm, cutter.feed_mm_s), (4.0, 12.0));
+    other.run(&used("Drill"), &()).unwrap();
+    assert!(other.settings().mill.drill.is_used);
+    other.run(&UndoChange {}, &()).unwrap();
+    assert!(!other.settings().mill.drill.is_used);
+
+    let forget = ForgetTool {
+        name: "Drill".to_owned(),
+    };
+    let left = other.run(&forget, &()).unwrap();
+    assert_eq!(left.tools.len(), 1);
+    assert!(matches!(left.tools[0].tool, KeptTool::Cutter(_)));
+    let error = other.run(&used("Drill"), &()).unwrap_err().to_string();
+    assert!(error.contains("“4 mm, pine”"), "{error}");
+    assert_eq!(other.run(&ListTools {}, &()).unwrap(), left);
 }

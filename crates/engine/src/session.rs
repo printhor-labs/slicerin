@@ -3,12 +3,14 @@
 use std::sync::Arc;
 
 use slicerin_cam::monitor::Monitor;
-use slicerin_kernel::{Tolerance, Vec3};
+use slicerin_kernel::{Bounds3, Tolerance, Vec3};
 use slicerin_motion::{Machine, Program, Verified, verify};
 
 use crate::document::{Document, Form, History, ObjectId};
 use crate::error::OperationError;
-use crate::operations::{Effect, Occurrence, Operation, PlanId, PlanSummary, materials};
+use crate::operations::{
+    Effect, Occurrence, Operation, PlanId, PlanSummary, ToolLibrary, materials,
+};
 use crate::recipe::{
     ReadyFile, ReadyPart, ReadyScan, ReadySurface, Smoothed, pack_scan, pack_smooth,
 };
@@ -22,6 +24,8 @@ pub struct Session {
     pub(crate) history: History,
     pub(crate) plan: Option<Plan>,
     pub(crate) tolerance: Tolerance,
+    /// The tools that the user keeps. They are not part of the document.
+    pub(crate) tools: ToolLibrary,
     /// Surfaces of scans that something else has calculated.
     pub(crate) ready_scans: Vec<Arc<ReadyScan>>,
     /// Smooth surfaces that something else has calculated.
@@ -48,6 +52,8 @@ pub(crate) struct Plan {
     pub tops: Vec<f64>,
     /// Height of the origin of the program above the bed, in mm.
     pub lift: f64,
+    /// The material before milling, in the coordinates of the program.
+    pub stock: Option<Bounds3>,
     /// Where the G-code has its origin, in the coordinates of the program.
     pub origin: Vec3,
     /// All its diagnostics.
@@ -96,6 +102,16 @@ impl Session {
     /// The current settings.
     pub fn settings(&self) -> &Settings {
         &self.document().settings
+    }
+
+    /// The tools that the user keeps between projects. The host stores them after a change.
+    pub fn tools(&self) -> &ToolLibrary {
+        &self.tools
+    }
+
+    /// Takes the tools that the host has stored.
+    pub fn use_tools(&mut self, tools: ToolLibrary) {
+        self.tools = tools;
     }
 
     /// The plan that operations can use, if there is one.

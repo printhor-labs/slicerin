@@ -69,11 +69,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         dialect: Dialect::Marlin,
         filament_diameter: 1.75,
         arcs: true,
+        splines: false,
         retraction: Retraction {
             length: 1.0,
             speed: 30.0,
         },
         full_power: 1000.0,
+        full_speed: 10_000.0,
         has_tool_changer: false,
         origin: Vec3::ZERO,
     };

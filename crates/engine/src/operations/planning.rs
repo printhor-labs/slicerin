@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Evidence, Monitor, Severity, Stage};
 use slicerin_cut::{Sheet, SheetPart};
 use slicerin_fdm::{FdmInput, FdmPart, LayerPlan, PlanError, Preparation};
-use slicerin_kernel::{Affine2, Frame, Point2, Point3, Solid, Tolerance, Vec2, Vec3};
+use slicerin_kernel::{Affine2, Bounds3, Frame, Point2, Point3, Solid, Tolerance, Vec2, Vec3};
 use slicerin_mill::{MillInput, MillPart};
 use slicerin_motion::{Machine, Program};
 
@@ -290,6 +290,7 @@ struct Finished {
     machine: Machine,
     tops: Vec<f64>,
     lift: f64,
+    stock: Option<Bounds3>,
     origin: Vec3,
 }
 
@@ -333,6 +334,7 @@ impl PreparedPlan {
             machine: self.settings.printer().machine(),
             tops: preparation.tops().collect(),
             lift: 0.0,
+            stock: None,
             origin: Vec3::ZERO,
         }
     }
@@ -359,6 +361,7 @@ impl PreparedPlan {
                         .collect(),
                     // The beam is in focus on the surface of the sheet.
                     lift: *height,
+                    stock: None,
                     origin: Vec3::ZERO,
                 })
             }
@@ -378,7 +381,8 @@ impl PreparedPlan {
                     machine: plan.machine,
                     tops: plan.levels,
                     lift: -plan.stock.min().z,
-                    origin: Vec3::new(plan.origin.x, plan.origin.y, 0.0),
+                    stock: Some(plan.stock),
+                    origin: plan.origin - Point3::ORIGIN,
                 })
             }
         }
@@ -555,6 +559,7 @@ fn keep(
         machine,
         tops,
         lift,
+        stock,
         origin,
     } = finished;
     let (diagnostics, occurrences) = group(diagnostics, |layer| {
@@ -575,6 +580,7 @@ fn keep(
         machine,
         tops,
         lift,
+        stock,
         origin,
         occurrences,
         document: session.document().clone(),

@@ -3,6 +3,7 @@
 mod cloud;
 mod curve;
 mod fit;
+mod fit_bezier;
 mod path;
 pub(crate) mod region;
 mod sliver;

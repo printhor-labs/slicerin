@@ -186,7 +186,10 @@ impl Diagnostic {
             | DiagnosticCode::NoRoomToPrime
             | DiagnosticCode::PartsTooClose
             | DiagnosticCode::CutterTooLarge
-            | DiagnosticCode::UnevenPart => Severity::Warning,
+            | DiagnosticCode::UnevenPart
+            | DiagnosticCode::HiddenSurface
+            | DiagnosticCode::UnfinishedSurface
+            | DiagnosticCode::WeakHold => Severity::Warning,
         }
     }
 }
@@ -224,6 +227,12 @@ pub enum DiagnosticCode {
     CutterTooLarge,
     /// The outline of a part changes with the height, but a beam cuts the same one at all heights.
     UnevenPart,
+    /// No side of the part that the machine can turn up reaches this surface.
+    HiddenSurface,
+    /// A tool that leans could not finish a part of the surface.
+    UnfinishedSurface,
+    /// The part hardly touches the material that holds it.
+    WeakHold,
 }
 
 impl DiagnosticCode {
@@ -292,6 +301,18 @@ impl DiagnosticCode {
                  a pocket. The beam cuts straight down, so everything gets the outline at half the \
                  height of the part."
             }
+            Self::HiddenSurface => {
+                "Something is above this surface from each side that the machine can turn up, so \
+                 material is left there."
+            }
+            Self::UnfinishedSurface => {
+                "At any inclination, the finisher or its holder would touch the part, the table or too much \
+                 material here, so the allowance for the finish is left."
+            }
+            Self::WeakHold => {
+                "Only a small area of the part is connected with the material in the chuck or on the \
+                 table. It may break off while it is milled."
+            }
         }
     }
 
@@ -329,6 +350,16 @@ impl DiagnosticCode {
             Self::UnevenPart => {
                 Some("Print or mill the part, or cut it from several sheets with one outline each.")
             }
+            Self::HiddenSurface => Some(
+                "Lay the part on another side, allow more sides or a larger tilt, or mill the rest \
+                 with another setup.",
+            ),
+            Self::UnfinishedSurface => Some(
+                "Use a longer or thinner finisher, a thinner holder or more foot, or allow a larger tilt.",
+            ),
+            Self::WeakHold => {
+                Some("Turn the part so that a large flat face of it is at the table or the chuck.")
+            }
         }
     }
 }
@@ -362,6 +393,9 @@ impl fmt::Display for DiagnosticCode {
             Self::PartsTooClose => "the cut around a part goes into another one",
             Self::CutterTooLarge => "the cutter does not fit here, so material is left",
             Self::UnevenPart => "the part has other outlines above or below the cut",
+            Self::HiddenSurface => "no side of the part reaches this surface",
+            Self::UnfinishedSurface => "the finisher does not reach a part of the surface",
+            Self::WeakHold => "the part hardly touches what holds it",
         })
     }
 }

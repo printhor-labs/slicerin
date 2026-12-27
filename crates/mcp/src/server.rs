@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::fmt;
 
 use serde_json::{Value, json};
-use slicerin_engine::{Effect, GUIDE, Monitor, Session};
+use slicerin_engine::{Effect, ForgetTool, GUIDE, Monitor, Operation, Session, ToolLibrary};
 
 use crate::files::Files;
 use crate::protocol::{LEGACY_VERSIONS, Message, Problem, VERSION, identity, response};
@@ -115,6 +115,18 @@ impl Server {
         self
     }
 
+    /// Starts with the tools that the user keeps between projects.
+    #[must_use]
+    pub fn with_tools(mut self, tools: ToolLibrary) -> Self {
+        self.session.use_tools(tools);
+        self
+    }
+
+    /// The tools that the user keeps. The host stores them when they change.
+    pub fn tools(&self) -> &ToolLibrary {
+        self.session.tools()
+    }
+
     /// Whether the client that sent a message gets the view in 3D.
     fn shows(&self, message: &Message) -> bool {
         self.viewer.is_some() && (self.can_show || viewer::is_possible(message.capabilities()))
@@ -205,14 +217,21 @@ impl Server {
             Some(Value::Object(arguments)) => arguments,
             Some(_) => return Err(Problem::params("`arguments` must be an object")),
         };
+        let is_forgetting = name == ForgetTool::NAME;
         if effect == Effect::Destructive
             && self.approval == Approval::Ask
-            && !self.session.is_untouched()
+            && (is_forgetting || !self.session.is_untouched())
         {
             match answer_of_user(&message) {
                 Some("accept") => {}
                 Some(_) => return Ok(failed("the user did not allow it")),
                 None if message.can_ask_user() => return Ok(question(&name)),
+                None if is_forgetting => {
+                    return Ok(failed(
+                        "this cannot be undone, and this client cannot ask the user. The user can \
+                         remove tools in the file with the library",
+                    ));
+                }
                 None => {
                     return Ok(failed(
                         "this replaces the document and cannot be undone, and this client cannot \
@@ -276,10 +295,14 @@ fn question(tool: &str) -> Value {
                 "method": "elicitation/create",
                 "params": {
                     "mode": "form",
-                    "message": format!(
-                        "`{tool}` replaces the document in Slicerin. Its objects, settings and \
-                         history will be lost. Continue?"
-                    ),
+                    "message": if tool == ForgetTool::NAME {
+                        "Remove a tool from your library in Slicerin? This cannot be undone.".to_owned()
+                    } else {
+                        format!(
+                            "`{tool}` replaces the document in Slicerin. Its objects, settings and \
+                             history will be lost. Continue?"
+                        )
+                    },
                     "requestedSchema": { "type": "object", "properties": {} },
                 },
             },

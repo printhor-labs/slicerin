@@ -4,12 +4,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use slicerin_kernel::{
-    Bounds3, Certificate, Curve, Curve3, Cutter, HeightField, InvalidTolerance, KinematicsError,
-    Leg, MotionLimits, Point3, Tolerance, Vec3, plan_speed,
+    Affine3, Bounds3, Certificate, Curve, Curve3, Cutter, HeightField, InvalidTolerance,
+    KinematicsError, Leg, MaterialField, MotionLimits, Point3, SeenFrom, TiltingHead, Tolerance,
+    Vec3, plan_joints, plan_speed,
 };
 use thiserror::Error;
 
-use crate::{Engagement, Event, Heater, Instant, Program, Role, Step, Timeline, Tool};
+use crate::leaning;
+use crate::{
+    Engagement, Event, Heater, Instant, Lean, Leaning, Material, Program, Role, Step, Timeline,
+    Tool, Turn,
+};
 
 /// Accuracy of lengths without a closed form, in mm.
 const LENGTH_ACCURACY: f64 = 1e-6;
@@ -45,14 +50,38 @@ pub enum Head {
     Spindle {
         /// Its highest speed, in turns per minute.
         max_speed: f64,
-        /// The material, to follow what is left of it.
-        blank: Arc<Blank>,
+        /// The material, to follow what is left of it: once for each side that the program turns up. The
+        /// first one is up at the start.
+        blanks: Arc<[Blank]>,
+        /// How far the work, and all that turns with it, reaches from the point where the rotary axes
+        /// meet, in mm. The tool must be higher while they turn.
+        swing: f64,
+        /// What is needed to turn the work while it is cut. `None` if the machine cannot do that.
+        leaning: Option<Arc<Leaning>>,
+        /// The machine above the holder. `None` if its size is not known; then nothing checks it.
+        nose: Option<Nose>,
     },
+}
+
+/// The lower end of the spindle and all that moves with it, as a cylinder around the tool that is open above.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Nose {
+    /// Its radius, in mm.
+    pub radius: f64,
+    /// How far it is above the lower end of the holder, in mm.
+    pub height: f64,
+}
+
+impl Nose {
+    /// How much of it is followed when the tool leans, in mm.
+    pub const LENGTH: f64 = 400.0;
 }
 
 /// The material before milling, and the part that must not be touched. Both have the same lines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Blank {
+    /// How the work is turned.
+    pub turn: Turn,
     /// The top of the material.
     pub stock: HeightField,
     /// The lowest surface that the cutter may reach.
@@ -60,11 +89,23 @@ pub struct Blank {
     /// On each line, the highest place where a face of the part looks down. Below it, material remains
     /// that no cutter from above can reach, unless it is the bottom of the material.
     pub undersides: HeightField,
+    /// The surface of what holds the part on a machine that turns it. The field `part` has it too, because
+    /// it must not be touched either.
+    pub holding: Option<HeightField>,
+    /// The lower side of the material.
+    pub lowest: f64,
     /// The volume of the part, in mm³.
     pub part_volume: f64,
 }
 
 impl Head {
+    fn leaning(&self) -> Option<&Leaning> {
+        match self {
+            Self::Spindle { leaning, .. } => leaning.as_deref(),
+            Self::Extruder { .. } | Self::Laser => None,
+        }
+    }
+
     fn retraction_time(&self) -> f64 {
         match self {
             Self::Extruder {
@@ -82,7 +123,8 @@ pub struct Verified<'a> {
     statistics: Statistics,
     certificate: Certificate,
     timeline: Timeline,
-    remains: Option<HeightField>,
+    remains: Vec<HeightField>,
+    material: Option<MaterialField>,
 }
 
 /// Totals of a program.
@@ -248,6 +290,78 @@ pub enum Problem {
         /// How deep, in mm.
         depth: f64,
     },
+    /// The machine does not know this position of its rotary axes.
+    #[error("step {step}: the material is not known for this position of the rotary axes")]
+    UnknownSide {
+        /// The step.
+        step: usize,
+    },
+    /// The work would turn into the tool.
+    #[error(
+        "step {step}: the tool is at Z {height:.1} mm while the work turns, but the work reaches up to \
+         {needed:.1} mm"
+    )]
+    TurnTooLow {
+        /// The step.
+        step: usize,
+        /// Z of the tip of the tool, in mm.
+        height: f64,
+        /// How high it must be, in mm.
+        needed: f64,
+    },
+    /// The rotary axes are not where this step begins.
+    #[error("step {step}: the rotary axes are not where this movement begins")]
+    WrongAngles {
+        /// The step.
+        step: usize,
+    },
+    /// The rotary axes cannot go there.
+    #[error("step {step}: the rotary axes cannot reach these angles")]
+    AnglesOutOfReach {
+        /// The step.
+        step: usize,
+    },
+    /// The work may be in any position, but this step needs to know which side is up.
+    #[error("step {step}: after a movement of all axes, only such movements are possible")]
+    AfterLeaning {
+        /// The step.
+        step: usize,
+    },
+    /// There are too many samples of the material, or its values make no sense.
+    #[error(
+        "the material is too large to simulate a tool that leans. Use a smaller part, or less material \
+         around it"
+    )]
+    TooLarge,
+    /// The tool touches what holds the part.
+    #[error(
+        "the tool would go {depth:.2} mm deep into the table, the chuck or the foot of the part, next to \
+         X {:.1}, Y {:.1}, Z {:.1} of the work (step {step}). Use a longer tool, a thinner holder or more \
+         foot, or let the tool lean less",
+        position.x, position.y, position.z
+    )]
+    HitsTable {
+        /// The step.
+        step: usize,
+        /// Where, in the coordinates of the work.
+        position: Point3,
+        /// How deep, in mm.
+        depth: f64,
+    },
+    /// The shaft or the holder of a tool that leans touches the material.
+    #[error(
+        "the shaft or the holder would go {depth:.2} mm deep into the material next to X {:.1}, Y {:.1}, \
+         Z {:.1} of the work (step {step}). Use a longer tool or a thinner holder, or let it lean more",
+        position.x, position.y, position.z
+    )]
+    LeansIntoMaterial {
+        /// The step.
+        step: usize,
+        /// Where, in the coordinates of the work.
+        position: Point3,
+        /// How deep, in mm.
+        depth: f64,
+    },
     /// The shaft of the tool, above its cutting part, would touch the material.
     #[error(
         "the cutting part of tool {tool} is too short: it is {length:.1} mm long, but at X {:.1}, \
@@ -266,6 +380,45 @@ pub enum Problem {
         length: f64,
         /// How long it must be for the whole program, in mm.
         needed: f64,
+    },
+    /// The spindle above the holder would touch the material.
+    #[error(
+        "the spindle would hit the material: tool {tool} sticks {length:.1} mm out of its holder, but at \
+         X {:.1}, Y {:.1} it needs at least {needed:.1} mm. Let the tool stick out further, use a longer \
+         one, or lay the part so that it is less high",
+        position.x, position.y
+    )]
+    Spindle {
+        /// The step where most is missing.
+        step: usize,
+        /// Where.
+        position: Point3,
+        /// The number of the tool.
+        tool: u32,
+        /// How far it sticks out of its holder, in mm.
+        length: f64,
+        /// How far it must stick out for the whole program, in mm.
+        needed: f64,
+    },
+    /// What carries a head that tilts is in the way.
+    #[error(
+        "the part of the head that does not tilt would go {depth:.1} mm into the material or the table at X {:.1}, \
+         Y {:.1}, Z {:.1} (step {step}). Use a longer tool, a thicker foot or a smaller part, or tilt the head less",
+        position.x, position.y, position.z
+    )]
+    Ram {
+        /// The step where it is deepest.
+        step: usize,
+        /// Where, with all rotary axes at zero.
+        position: Point3,
+        /// How deep, in mm.
+        depth: f64,
+    },
+    /// The length of a tool can only be measured, and is only added, along Z.
+    #[error("step {step}: the head must stand upright to change the tool")]
+    ToolWhileTilted {
+        /// The step.
+        step: usize,
     },
     /// The holder of the tool would touch the material.
     #[error(
@@ -309,9 +462,16 @@ impl<'a> Verified<'a> {
         &self.timeline
     }
 
-    /// What a cutter leaves of the material.
-    pub fn remains(&self) -> Option<&HeightField> {
-        self.remains.as_ref()
+    /// What a cutter leaves of the material at the end, seen from each side of the
+    /// [`Head::Spindle`]. Empty for other machines.
+    pub fn remains(&self) -> &[HeightField] {
+        &self.remains
+    }
+
+    /// What a cutter leaves at the end, if it leans while it cuts. Then [`remains`](Self::remains) is only what
+    /// there was before that. Its coordinates are those of the work with all rotary axes at zero.
+    pub fn material(&self) -> Option<&MaterialField> {
+        self.material.as_ref()
     }
 }
 
@@ -339,6 +499,9 @@ impl Statistics {
 /// - The spindle turns while it cuts, and stands still at the end and while the tool changes. On the
 ///   lines of the [`Blank`], no fast movement touches material, no movement touches the part, and
 ///   neither the shaft nor the holder touches anything, each within [`CONTACT`].
+/// - The work only turns while the tool is above everything that turns with it.
+/// - While the tool leans, it touches neither the part nor what holds it, at any moment. Nothing but its cutting
+///   part touches the material.
 /// - The speeds and accelerations have a valid certificate; see [`plan_speed`].
 ///
 /// # References
@@ -358,15 +521,52 @@ pub fn verify<'a>(
         return Err(vec![Problem::RetractionTime { seconds }]);
     }
 
+    let nose = match machine.head {
+        Head::Spindle { nose, .. } => nose,
+        Head::Extruder { .. } | Head::Laser => None,
+    };
     let (mut problems, milling) = find_problems(program, machine, tolerance.output);
     // What a damaged program cuts says nothing.
-    let (removed, remains) = match milling.filter(|_| problems.is_empty()) {
-        Some(blank) => {
-            let (removed, remains) = simulate(program, blank, tolerance.output, &mut problems);
-            (removed, Some(remains))
-        }
-        None => (0.0, None),
+    let (mut removed, remains) = match milling.filter(|_| problems.is_empty()) {
+        Some(material) => simulate(program, material, nose, tolerance.output, &mut problems),
+        None => (0.0, Vec::new()),
     };
+    let leans = program
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::Lean(_)));
+    let leaning = machine
+        .head
+        .leaning()
+        .filter(|_| leans && problems.is_empty());
+    let mut material = None;
+    if let Some(leaning) = leaning {
+        let blanks: &[Blank] = match &machine.head {
+            Head::Spindle { blanks, .. } => blanks,
+            Head::Extruder { .. } | Head::Laser => &[],
+        };
+        let surfaces = remains.iter().zip(blanks).map(|(field, blank)| SeenFrom {
+            field,
+            place: blank.turn.place(),
+        });
+        let surfaces: Vec<SeenFrom> = surfaces.collect();
+        let field = Some(leaning).filter(|leaning| leaning.is_valid());
+        let field =
+            field.and_then(|field| MaterialField::below(field.bounds, field.step, &surfaces));
+        match field {
+            Some(mut field) => {
+                removed += leaning::simulate(program, (leaning, nose), &mut field, &mut problems);
+                material = Some(field);
+            }
+            None => problems.push(Problem::TooLarge),
+        }
+    }
+    if problems.is_empty()
+        && let Head::Spindle { blanks, .. } = &machine.head
+        && let Some(blank) = blanks.first()
+    {
+        crate::ram::check(program, &blank.stock, &mut problems);
+    }
     if !problems.is_empty() {
         return Err(problems);
     }
@@ -383,6 +583,7 @@ pub fn verify<'a>(
         certificate,
         timeline,
         remains,
+        material,
     })
 }
 
@@ -391,10 +592,17 @@ fn find_problems<'a>(
     program: &Program,
     machine: &'a Machine,
     tolerance: f64,
-) -> (Vec<Problem>, Option<&'a Blank>) {
+) -> (Vec<Problem>, Option<Material<'a>>) {
     let mut problems = Vec::new();
     let mut last: Option<Point3> = None;
     let mut nozzle = Nozzle::default();
+    // The angles of the rotary axes in degrees, and whether the tool has leaned already.
+    let mut angles = [None; 3];
+    let mut leans = false;
+    // How a head stands, and with which tool. The linear axes only go where the tip goes if it is upright.
+    let mut stands = Turn::NONE;
+    let mut tool: Option<Tool> = None;
+    let mut place = Affine3::IDENTITY;
     let mut retracted = false;
     // Whether the beam is ready or the spindle turns, and whether it has a tool.
     let (mut is_on, mut has_tool) = (false, false);
@@ -414,13 +622,33 @@ fn find_problems<'a>(
             }
             last = Some(curve.end());
             let samples = curve.flatten(tolerance);
-            let mut points = samples.iter().map(|sample| sample.point);
+            let mut points = samples.iter().map(|sample| place * sample.point);
             if let Some(position) = points.find(|&point| !machine.work_area.contains(point)) {
                 problems.push(Problem::OutOfReach { step, position });
             }
         }
+        let needs_side = matches!(
+            action,
+            Step::Travel(_) | Step::Work(_) | Step::Event(Event::Turn(_))
+        );
+        if leans && needs_side {
+            problems.push(Problem::AfterLeaning { step });
+        }
         match action {
             Step::Travel(_) => {}
+            Step::Lean(lean) => {
+                let machine = LeaningMachine {
+                    machine,
+                    angles,
+                    last,
+                    is_ready: is_on && has_tool,
+                    head: stands.tilt.map(|tilt| tilt.head(tool.as_ref())),
+                    tolerance,
+                };
+                machine.check(step, lean, &mut problems);
+                (angles, last) = (lean.degrees(1.0), Some(lean.motion.position(1.0).tip));
+                leans = true;
+            }
             Step::Work(work) => match (work.engagement, &machine.head) {
                 (
                     Engagement::Deposit { width, height },
@@ -480,13 +708,43 @@ fn find_problems<'a>(
                         }
                         is_on = *speed > 0.0;
                     }
-                    (Event::Tool(_), Head::Spindle { .. }) => {
+                    (Event::Tool(next), Head::Spindle { .. }) => {
+                        if !stands.is_upright() {
+                            problems.push(Problem::ToolWhileTilted { step });
+                        }
+                        tool = Some(*next);
+                        place = stands.in_machine(tool.as_ref());
                         if is_on {
                             problems.push(Problem::Turning { step });
                         }
                         has_tool = true;
                     }
-                    (Event::Beam(_) | Event::Spindle(_) | Event::Tool(_), _)
+                    (Event::Turn(turn), Head::Spindle { blanks, swing, .. }) => {
+                        if blanks.iter().all(|blank| blank.turn != *turn) {
+                            problems.push(Problem::UnknownSide { step });
+                        }
+                        angles = turn.angles;
+                        let tip = last.unwrap_or(turn.center);
+                        let ways =
+                            turn.movements_from(Some(&stands), tip, tool.as_ref(), tolerance);
+                        let mut ways = ways.iter().map(|way| way.axes(1.0).tip);
+                        let area = machine.work_area;
+                        if let Some(position) = ways.find(|way| !area.contains(*way)) {
+                            problems.push(Problem::OutOfReach { step, position });
+                        }
+                        (stands, place) = (*turn, turn.in_machine(tool.as_ref()));
+                        let needed = turn.center.z + swing;
+                        // Without a position, it is not known where the tool is.
+                        let height = last.map_or(f64::NEG_INFINITY, |last| last.z);
+                        if turn.angles.iter().any(Option::is_some) && height < needed - tolerance {
+                            problems.push(Problem::TurnTooLow {
+                                step,
+                                height,
+                                needed,
+                            });
+                        }
+                    }
+                    (Event::Beam(_) | Event::Spindle(_) | Event::Tool(_) | Event::Turn(_), _)
                     | (
                         Event::Temperature { .. } | Event::Fan(_) | Event::Retract | Event::Prime,
                         Head::Laser | Head::Spindle { .. },
@@ -513,16 +771,94 @@ fn find_problems<'a>(
     if is_on {
         problems.push(Problem::StillOn);
     }
-    let blank = match &machine.head {
-        Head::Spindle { blank, .. } => Some(&**blank),
+    let material = match &machine.head {
+        Head::Spindle { blanks, .. } => Material::new(blanks),
         Head::Extruder { .. } | Head::Laser => None,
     };
-    (problems, blank)
+    (problems, material)
+}
+
+/// What is known when all axes begin to move.
+struct LeaningMachine<'a> {
+    machine: &'a Machine,
+    angles: [Option<f64>; 3],
+    last: Option<Point3>,
+    is_ready: bool,
+    /// The head that tilts, with the tool that it has.
+    head: Option<TiltingHead>,
+    tolerance: f64,
+}
+
+impl LeaningMachine<'_> {
+    fn check(&self, step: usize, lean: &Lean, problems: &mut Vec<Problem>) {
+        let ends = [0.0, 1.0].map(|share| lean.motion.position(share));
+        let numbers = ends.iter().flat_map(|end| {
+            let [a, b] = end.angles;
+            [end.tip.x, end.tip.y, end.tip.z, a, b]
+        });
+        if !numbers.chain([lean.motion.rate(1.0)]).all(f64::is_finite) {
+            problems.push(Problem::NotFinite { step });
+            return;
+        }
+        if self.machine.head.leaning().is_none() || lean.motion.head() != self.head {
+            problems.push(Problem::WrongTool { step });
+        }
+        if !(lean.seconds.is_finite() && lean.seconds > 0.0) {
+            let speed = lean.length() / lean.seconds;
+            problems.push(Problem::Speed { step, speed });
+        }
+        // Without a position it is not known what is in the way.
+        let gap = self.last.map(|last| last.distance(ends[0].tip));
+        let distance = gap.unwrap_or(f64::INFINITY);
+        if distance > self.tolerance {
+            problems.push(Problem::Gap { step, distance });
+        }
+        // Closer than what is written in the G-code.
+        let is_there = self
+            .angles
+            .iter()
+            .zip(lean.degrees(0.0))
+            .all(|pair| match pair {
+                (Some(is), Some(needed)) => (is - needed).abs() < 1e-6,
+                (is, needed) => is.is_none() && needed.is_none(),
+            });
+        if !is_there {
+            problems.push(Problem::WrongAngles { step });
+        }
+        let table = lean.motion.table();
+        if !ends.iter().all(|end| table.allows(end.angles)) {
+            problems.push(Problem::AnglesOutOfReach { step });
+        }
+        // The linear axes move straight on, so the ends tell about all of it.
+        let area = self.machine.work_area;
+        let mut ends = [0.0, 1.0]
+            .map(|share| lean.motion.axes(share).tip)
+            .into_iter();
+        if let Some(position) = ends.find(|end| !area.contains(*end)) {
+            problems.push(Problem::OutOfReach { step, position });
+        }
+        if let Some((engagement, _)) = lean.work {
+            if !matches!(engagement, Engagement::Mill { .. }) {
+                problems.push(Problem::WrongTool { step });
+            }
+            if !self.is_ready {
+                problems.push(Problem::NotReady { step });
+            }
+        }
+    }
+}
+
+/// What is above the part of a tool that cuts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Above {
+    Shaft,
+    Holder,
+    Nose,
 }
 
 /// A tool that is too short, at the place where most is missing.
 struct Shortage {
-    is_holder: bool,
+    above: Above,
     step: usize,
     position: Point3,
     tool: u32,
@@ -533,7 +869,7 @@ struct Shortage {
 impl From<Shortage> for Problem {
     fn from(shortage: Shortage) -> Self {
         let Shortage {
-            is_holder,
+            above,
             step,
             position,
             tool,
@@ -542,22 +878,28 @@ impl From<Shortage> for Problem {
         } = shortage;
         // Rounded up to what is written, so that this length is enough.
         let needed = (needed * 10.0 - 1e-3).ceil() / 10.0;
-        if is_holder {
-            Self::Holder {
+        match above {
+            Above::Shaft => Self::Shaft {
                 step,
                 position,
                 tool,
                 length,
                 needed,
-            }
-        } else {
-            Self::Shaft {
+            },
+            Above::Holder => Self::Holder {
                 step,
                 position,
                 tool,
                 length,
                 needed,
-            }
+            },
+            Above::Nose => Self::Spindle {
+                step,
+                position,
+                tool,
+                length,
+                needed,
+            },
         }
     }
 }
@@ -573,11 +915,11 @@ impl From<Shortage> for Problem {
 ///   [doi:10.1145/15886.15887](https://doi.org/10.1145/15886.15887)
 fn simulate(
     program: &Program,
-    blank: &Blank,
+    mut material: Material,
+    nose: Option<Nose>,
     tolerance: f64,
     problems: &mut Vec<Problem>,
-) -> (f64, HeightField) {
-    let mut left = blank.stock.clone();
+) -> (f64, Vec<HeightField>) {
     let mut removed = 0.0;
     let mut tool: Option<Tool> = None;
     let mut found = [false; 2];
@@ -596,7 +938,13 @@ fn simulate(
                 tool = Some(*next);
                 continue;
             }
-            Step::Event(_) => continue,
+            Step::Event(Event::Turn(turn)) => {
+                if let Some(side) = material.side_of(turn) {
+                    material.turn(side);
+                }
+                continue;
+            }
+            Step::Lean(_) | Step::Event(_) => continue,
         };
         let Some(tool) = tool else {
             continue;
@@ -605,11 +953,13 @@ fn simulate(
         // The shaft is as wide as the cutter, and the holder is above it.
         let shaft = Cutter::new(tool.cutter.radius() - CONTACT, 0.0);
         let holder = Cutter::new(tool.holder_radius, 0.0);
+        let spindle = nose.and_then(|nose| Cutter::new(nose.radius, 0.0));
+        let nose_height = nose.map_or(0.0, |nose| nose.height);
         let samples = curve.flatten(tolerance);
         for pair in samples.windows(2) {
             let [from, to] = [pair[0].point, pair[1].point];
             if let Some(inner) = inner {
-                if let Some(bite) = blank.part.deepest(inner, from, to, CONTACT) {
+                if let Some(bite) = material.deepest_in_part(inner, from, to, CONTACT) {
                     let (position, depth) = (bite.place, bite.depth);
                     report(
                         0,
@@ -620,7 +970,7 @@ fn simulate(
                         },
                     );
                 }
-                if !is_work && let Some(bite) = left.deepest(inner, from, to, CONTACT) {
+                if !is_work && let Some(bite) = material.deepest(inner, from, to, CONTACT) {
                     let (position, depth) = (bite.place, bite.depth);
                     report(
                         1,
@@ -633,25 +983,31 @@ fn simulate(
                 }
             }
             // Before the cut, because only the cutting part makes room.
-            for (is_holder, shape, height) in [
-                (false, shaft, tool.cutting_length),
-                (true, holder, tool.length),
+            for (above, shape, height, length) in [
+                (
+                    Above::Shaft,
+                    shaft,
+                    tool.cutting_length,
+                    tool.cutting_length,
+                ),
+                (Above::Holder, holder, tool.length, tool.length),
+                (Above::Nose, spindle, tool.length + nose_height, tool.length),
             ] {
                 let bite = shape.and_then(|shape| {
-                    left.deepest(shape, from + up(height), to + up(height), CONTACT)
+                    material.deepest(shape, from + up(height), to + up(height), CONTACT)
                 });
                 if let Some(bite) = bite {
                     let shortage = Shortage {
-                        is_holder,
+                        above,
                         step,
                         position: bite.place,
                         tool: tool.number,
-                        length: height,
-                        needed: height + bite.depth,
+                        length,
+                        needed: length + bite.depth,
                     };
                     let known = shortages
                         .iter_mut()
-                        .find(|known| known.is_holder == is_holder && known.tool == tool.number);
+                        .find(|known| known.above == above && known.tool == tool.number);
                     match known {
                         Some(known) if known.needed < shortage.needed => *known = shortage,
                         Some(_) => {}
@@ -660,12 +1016,12 @@ fn simulate(
                 }
             }
             if is_work {
-                removed += left.remove(tool.cutter, from, to);
+                removed += material.cut(tool.cutter, from, to);
             }
         }
     }
     problems.extend(shortages.into_iter().map(Problem::from));
-    (removed, left)
+    (removed, material.finish())
 }
 
 /// Returns the value if it is out of range.
@@ -676,6 +1032,10 @@ fn check_event(event: Event) -> Result<(), f64> {
         Event::Dwell(seconds) => (seconds, 86_400.0),
         Event::Spindle(speed) => (speed, 1e6),
         Event::Tool(tool) => (tool.length - tool.cutting_length, 1000.0),
+        Event::Turn(turn) => {
+            let known = turn.angles.iter().flatten();
+            (known.map(|angle| angle.abs()).fold(0.0, f64::max), 36_000.0)
+        }
         Event::Home | Event::Retract | Event::Prime | Event::Beam(_) | Event::Coolant(_) => {
             return Ok(());
         }
@@ -723,23 +1083,43 @@ fn plan(
         timeline: Timeline::default(),
         certificate: Certificate::default(),
         now: Instant::default(),
+        stands: Turn::NONE,
     };
     let steps = &program.steps;
     let mut first = 0;
     for (index, step) in steps.iter().enumerate() {
+        if index < first {
+            continue;
+        }
         let wait = match step {
+            Step::Lean(_) => {
+                planner.run(&steps[first..index], machine, max_gap)?;
+                let rest = steps[index..].iter();
+                let leans = rest.map_while(|step| match step {
+                    Step::Lean(lean) => Some(*lean),
+                    _ => None,
+                });
+                let leans: Vec<Lean> = leans.collect();
+                planner.lean(&leans, machine)?;
+                first = index + leans.len();
+                continue;
+            }
             Step::Event(Event::Dwell(seconds)) => *seconds,
             Step::Event(Event::Retract | Event::Prime) => machine.head.retraction_time(),
             Step::Event(
                 Event::Temperature { wait: true, .. }
                 | Event::Home
                 | Event::Tool(_)
+                | Event::Turn(_)
                 | Event::Spindle(_),
             ) => 0.0,
             _ => continue,
         };
         planner.run(&steps[first..index], machine, max_gap)?;
         planner.wait(wait);
+        if let Step::Event(Event::Turn(turn)) = step {
+            planner.stands = *turn;
+        }
         first = index + 1;
     }
     planner.run(&steps[first..], machine, max_gap)?;
@@ -752,15 +1132,18 @@ struct Planner {
     timeline: Timeline,
     certificate: Certificate,
     now: Instant,
+    /// How the work and the head are turned.
+    stands: Turn,
 }
 
 impl Planner {
     /// Steps without a stop between them.
     fn run(&mut self, steps: &[Step], machine: &Machine, max_gap: f64) -> Result<(), Problem> {
+        let limits = self.stands.limits(&machine.motion);
         let legs = steps.iter().filter_map(Step::motion);
         let legs: Vec<Leg> = legs.map(|(curve, speed)| Leg { curve, speed }).collect();
         // The curves were already checked, so only the limits can be wrong.
-        let plan = plan_speed(&legs, &machine.motion, max_gap).map_err(Problem::Machine)?;
+        let plan = plan_speed(&legs, &limits, max_gap).map_err(Problem::Machine)?;
         self.certificate = self.certificate.combined(plan.certificate);
         let mut phases = plan.phases.iter().peekable();
         let mut leg = 0;
@@ -776,6 +1159,38 @@ impl Planner {
                     };
                 }
                 leg += 1;
+            }
+            self.timeline.ends.push(self.now);
+        }
+        Ok(())
+    }
+
+    /// Movements of all axes without a stop between them.
+    fn lean(&mut self, leans: &[Lean], machine: &Machine) -> Result<(), Problem> {
+        let limits = machine
+            .head
+            .leaning()
+            .map(|leaning| leaning.limits(&machine.motion));
+        let legs: Vec<_> = leans.iter().map(Lean::leg).collect();
+        let plan = limits.and_then(|limits| plan_joints(&legs, &limits));
+        // The movements were already checked.
+        let plan = plan.ok_or(Problem::Machine(KinematicsError::InvalidLimit {
+            name: "speed of the rotary axes",
+            value: 0.0,
+        }))?;
+        self.certificate = self.certificate.combined(plan.certificate);
+        let mut phases = plan.phases.iter().peekable();
+        for (index, lean) in leans.iter().enumerate() {
+            let length = lean.length();
+            while let Some(phase) = phases.next_if(|phase| phase.leg == index) {
+                let [start, end] = phase.speeds.map(|speed| speed * length / lean.seconds);
+                self.now.speed = start;
+                self.timeline.clock.instants.push(self.now);
+                self.now = Instant {
+                    time: self.now.time + phase.seconds,
+                    distance: self.now.distance + phase.share * length,
+                    speed: end,
+                };
             }
             self.timeline.ends.push(self.now);
         }
@@ -802,6 +1217,13 @@ fn measure(program: &Program) -> Statistics {
                 total.length += length;
                 total.volume += work.engagement.volume(length, 0.0, 1.0);
             }
+            Step::Lean(lean) => match lean.work {
+                Some((_, role)) => {
+                    let total = statistics.deposited.entry(role).or_default();
+                    total.length += lean.length();
+                }
+                None => statistics.travel += lean.length(),
+            },
             Step::Event(_) => {}
         }
     }
@@ -810,12 +1232,16 @@ fn measure(program: &Program) -> Statistics {
 
 #[cfg(test)]
 mod tests {
-    use slicerin_kernel::{Arc2, Curve2, Curve3, Frame, Line, Point2, Vec3};
+    use crate::Counted;
+    use slicerin_kernel::{
+        Arc2, Bounds2, Curve2, Curve3, Frame, Line, Obstacles, Point2, RotaryAxis, RotaryTable,
+        Rotation2, Rotation3, Solid, TableMotion, TablePosition, Vec3,
+    };
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
     use super::*;
-    use crate::{Profile, Travel, Work};
+    use crate::{Profile, Route, Travel, Work};
 
     fn machine() -> Machine {
         let corners = [Point3::ORIGIN, Point3::new(200.0, 200.0, 180.0)];
@@ -1114,15 +1540,114 @@ mod tests {
             work_area: Bounds3::from_points(corners).unwrap(),
             head: Head::Spindle {
                 max_speed: 12_000.0,
-                blank: Arc::new(Blank {
+                blanks: Arc::new([Blank {
+                    turn: Turn::NONE,
                     undersides: part.clone(),
                     part_volume: 0.0,
+                    lowest: -10.0,
+                    holding: None,
                     stock,
                     part,
-                }),
+                }]),
+                swing: 0.0,
+                leaning: None,
+                nose: None,
             },
             ..machine()
         }
+    }
+
+    /// A block with a part in it, a machine that turns it by a quarter, and the program that cuts a slot
+    /// from above and then crosses it from the front.
+    #[test]
+    fn material_that_one_side_removed_is_gone_for_the_next_one() {
+        let center = Point3::new(20.0, 20.0, -20.0);
+        let quarter = Rotation3::from_axis_angle(Vec3::X, -std::f64::consts::FRAC_PI_2).unwrap();
+        let sides = [Rotation3::IDENTITY, quarter].map(|rotation| Turn {
+            angles: [Some(rotation.angle().to_degrees()), None, None],
+            rotation,
+            center,
+            tilt: None,
+        });
+        // A cube of 40 mm looks the same from both sides.
+        let area = Bounds2::from_points([Point2::ORIGIN, Point2::new(40.0, 40.0)]).unwrap();
+        let blanks = sides.map(|turn| Blank {
+            turn,
+            stock: HeightField::new(area, 0.25, 0.0).unwrap(),
+            part: HeightField::new(area, 0.25, -30.0).unwrap(),
+            undersides: HeightField::new(area, 0.25, -1e4).unwrap(),
+            lowest: -40.0,
+            holding: None,
+            part_volume: 0.0,
+        });
+        let swing = 20.0 * 3.0_f64.sqrt();
+        let corners = [
+            Point3::new(-10.0, -10.0, -40.0),
+            Point3::new(60.0, 60.0, 50.0),
+        ];
+        let machine = Machine {
+            work_area: Bounds3::from_points(corners).unwrap(),
+            head: Head::Spindle {
+                max_speed: 12_000.0,
+                blanks: Arc::new(blanks),
+                swing,
+                leaning: None,
+                nose: None,
+            },
+            ..machine()
+        };
+        let tool = Tool {
+            number: 1,
+            cutter: Cutter::new(3.0, 0.0).unwrap(),
+            cutting_length: 25.0,
+            length: 40.0,
+            holder_radius: 10.0,
+        };
+        let run = |height: f64| {
+            let engagement = Engagement::Mill {
+                width: 6.0,
+                depth: 5.0,
+            };
+            let mut route = Route::default();
+            let at = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+            route.event(Event::Tool(tool));
+            route.event(Event::Spindle(9000.0));
+            route.travel(at(-6.0, 20.0, 5.0), 50.0);
+            route.travel(at(-6.0, 20.0, -20.0), 50.0);
+            // Through the whole block, 20 mm deep.
+            let slot = Line::new(at(-6.0, 20.0, -20.0), at(46.0, 20.0, -20.0));
+            route.work(slot.into(), 20.0, engagement, Role::Rough);
+            route.travel(at(46.0, 20.0, height), 50.0);
+            route.event(Event::Turn(sides[1]));
+            // From the front the slot is open, from 17 to 23 mm behind it.
+            route.travel(at(20.0, 46.0, 5.0), 50.0);
+            route.travel(at(20.0, 46.0, -10.0), 50.0);
+            let cross = Line::new(at(20.0, 46.0, -10.0), at(20.0, -6.0, -10.0));
+            route.work(cross.into(), 20.0, engagement, Role::Rough);
+            route.travel(at(20.0, -6.0, 5.0), 50.0);
+            route.event(Event::Spindle(0.0));
+            route.finish()
+        };
+        let program = run(20.0);
+        let verified = verify(&program, &machine, &Tolerance::default()).unwrap();
+        let [above, front] = verified.remains() else {
+            unreachable!()
+        };
+        // Seen from above, the second way is a tunnel or a notch, 10 mm deep behind the front.
+        let near =
+            |field: &HeightField, x: f64, y: f64| field.height_near(Point2::new(x, y)).unwrap();
+        assert!((near(above, 5.0, 20.0) + 20.0).abs() < 0.5);
+        assert_eq!(near(above, 5.0, 5.0), 0.0);
+        assert_eq!(near(front, 5.0, 5.0), 0.0);
+        assert!((near(front, 20.0, 5.0) + 10.0).abs() < 0.5);
+        // The front view and the slot agree about where it is: its height is 20 mm of 40.
+        let removed = verified.statistics().removed;
+        let expected = 6.0 * 40.0 * 20.0 + 6.0 * 40.0 * 10.0;
+        assert!((removed - expected).abs() < 0.02 * expected, "{removed}");
+        // While it turns, a corner of the block would hit the tool.
+        let program = run(5.0);
+        let low = verify(&program, &machine, &Tolerance::default());
+        assert!(matches!(low.unwrap_err()[..], [Problem::TurnTooLow { .. }]));
     }
 
     #[test]
@@ -1193,5 +1718,257 @@ mod tests {
         let program = Program::default();
         let result = verify(&program, &broken, &Tolerance::default());
         assert!(matches!(result.unwrap_err()[..], [Problem::Machine(_)]));
+    }
+
+    /// A block of 30 × 30 × 20 mm on a table, with a part 1 mm below its surface. It stands on the table with its
+    /// lower side at zero, and the table turns about Z and tilts about X, 10 mm below.
+    struct Bench {
+        machine: Machine,
+        table: RotaryTable,
+        center: Point3,
+        at: TablePosition,
+        steps: Vec<Step>,
+    }
+
+    const COUNTED: [Option<Counted>; 3] = [
+        Some(Counted {
+            angle: 0,
+            is_reversed: false,
+        }),
+        None,
+        Some(Counted {
+            angle: 1,
+            is_reversed: true,
+        }),
+    ];
+
+    impl Bench {
+        fn new() -> Self {
+            let center = Point3::new(0.0, 0.0, -10.0);
+            let axis = |way, limits| RotaryAxis::new(way, limits).unwrap();
+            let tilt = axis(Vec3::X, [-0.1, 2.0]);
+            let table = RotaryTable::Double([tilt, axis(Vec3::Z, [-20.0, 20.0])]);
+            let tolerance = Tolerance::default();
+            let block = |size, z: f64| {
+                let solid = Solid::cuboid(size, &tolerance).unwrap();
+                (solid, Vec3::new(0.0, 0.0, z))
+            };
+            let (part, plate) = (
+                block([28.0, 28.0, 19.0], 0.0),
+                block([60.0, 60.0, 5.0], -5.0),
+            );
+            let corners = [Point2::new(-15.0, -15.0), Point2::new(15.0, 15.0)];
+            let area = Bounds2::from_points(corners).unwrap();
+            let stock = HeightField::new(area, 0.25, 20.0).unwrap();
+            let mut surface = HeightField::new(area, 0.25, -20.0).unwrap();
+            surface.cover(&part.0, part.1);
+            let turn = Turn {
+                angles: [Some(0.0), None, Some(0.0)],
+                rotation: Rotation3::IDENTITY,
+                center,
+                tilt: None,
+            };
+            let blank = Blank {
+                turn,
+                undersides: surface.clone(),
+                part_volume: 0.0,
+                lowest: 0.0,
+                holding: None,
+                stock,
+                part: surface,
+            };
+            let corners = [[-15.0, -15.0, 0.0], [15.0, 15.0, 20.0]];
+            let bounds = corners.map(|[x, y, z]| Point3::new(x, y, z));
+            let leaning = Leaning {
+                parts: Obstacles::new([(&part.0, part.1)]),
+                holding: Obstacles::new([(&plate.0, plate.1)]),
+                bounds: Bounds3::from_points(bounds).unwrap(),
+                step: 0.25,
+                speed: [1.0, 2.0],
+                acceleration: [10.0, 20.0],
+            };
+            let area = [-150.0, 150.0].map(|at| Point3::new(at, at, at));
+            let start = Point3::new(0.0, 0.0, 80.0);
+            let tool = Tool {
+                number: 1,
+                cutter: Cutter::new(3.0, 3.0).unwrap(),
+                cutting_length: 12.0,
+                length: 35.0,
+                holder_radius: 10.0,
+            };
+            Self {
+                machine: Machine {
+                    work_area: Bounds3::from_points(area).unwrap(),
+                    head: Head::Spindle {
+                        max_speed: 12_000.0,
+                        blanks: Arc::new([blank]),
+                        swing: 60.0,
+                        leaning: Some(Arc::new(leaning)),
+                        nose: None,
+                    },
+                    ..machine()
+                },
+                table,
+                center,
+                at: TablePosition {
+                    tip: start,
+                    angles: [0.0; 2],
+                },
+                steps: vec![
+                    move_to([0.0, 0.0, 85.0], [0.0, 0.0, 80.0]),
+                    Step::Event(Event::Turn(turn)),
+                    Step::Event(Event::Tool(tool)),
+                    Step::Event(Event::Spindle(9000.0)),
+                ],
+            }
+        }
+
+        /// Goes on to a place of the work, with the tool in a direction.
+        fn go(&mut self, tip: [f64; 3], axis: [f64; 3], seconds: f64, is_work: bool) {
+            let [tip, axis] = [tip, axis].map(|[x, y, z]| Vec3::new(x, y, z));
+            let table = self.table;
+            let to = table.reach(self.center, Point3::ORIGIN + tip, axis, self.at.angles);
+            let to = to.unwrap();
+            let mill = Engagement::Mill {
+                width: 6.0,
+                depth: 1.0,
+            };
+            self.steps.push(Step::Lean(Lean {
+                motion: TableMotion::new(table, self.center, self.at, to),
+                counted: COUNTED,
+                seconds,
+                work: is_work.then_some((mill, Role::Finish)),
+            }));
+            self.at = to;
+        }
+
+        fn check(mut self) -> Result<(Statistics, MaterialField), Vec<Problem>> {
+            self.steps.push(Step::Event(Event::Spindle(0.0)));
+            let program = Program { steps: self.steps };
+            let verified = verify(&program, &self.machine, &Tolerance::default())?;
+            let material = verified.material().unwrap().clone();
+            Ok((verified.statistics().clone(), material))
+        }
+    }
+
+    /// The side at X = 15, 1 mm deep, with a ball that leans over by 45° and then by 70°.
+    #[test]
+    fn a_ball_that_leans_cuts_a_side() {
+        let mut bench = Bench::new();
+        let ways = |angle: f64| Rotation2::from_angle(angle).direction();
+        let lean = |angle: f64| [ways(angle).y, 0.0, ways(angle).x];
+        // The middle of the ball is 3 mm from the part, however it leans.
+        let tip = |angle: f64, y: f64| [17.0 - 3.0 * ways(angle).y, y, 12.0 - 3.0 * ways(angle).x];
+        let (from, to) = (0.8, 1.2);
+        bench.go([60.0, -25.0, 60.0], lean(from), 1.0, false);
+        bench.go(tip(from, -25.0), lean(from), 1.0, false);
+        let count = 40;
+        for index in 1..=count {
+            let share = f64::from(index) / f64::from(count);
+            let angle = from + (to - from) * share;
+            bench.go(tip(angle, 50.0 * share - 25.0), lean(angle), 0.1, true);
+        }
+        bench.go([60.0, 25.0, 60.0], lean(to), 1.0, false);
+        let (statistics, material) = bench.check().unwrap();
+        assert!((statistics.deposited[&Role::Finish].length - 50.0).abs() < 0.1);
+        // A segment of a circle with a radius of 3 mm and a height of 1 mm, 30 mm long: `r² acos(2/3) - …`.
+        let segment = 9.0 * 0.841_068_670_567_930_3 - 2.0 * 5.0_f64.sqrt();
+        let volume = statistics.removed / (30.0 * segment);
+        assert!((volume - 1.0).abs() < 0.1, "{volume}");
+        let left = material.thickness(Point3::new(14.0, 0.0, 12.0), Vec3::X, 5.0);
+        assert!(left.abs() < 0.1, "{left}");
+        let left = material.thickness(Point3::new(14.0, 0.0, 5.0), Vec3::X, 5.0);
+        assert!((left - 1.0).abs() < 0.3, "{left}");
+        assert!(statistics.duration > 4.0 + 3.0, "{}", statistics.duration);
+    }
+
+    #[test]
+    fn what_a_leaning_tool_must_not_touch() {
+        let side = [1.0, 0.0, 0.0];
+        // Both ends are free, but on the way the tool swings through the part.
+        let mut bench = Bench::new();
+        bench.go([0.0, 0.0, 30.0], [0.0, 0.0, 1.0], 1.0, false);
+        bench.go([22.0, 0.0, 10.0], side, 1.0, false);
+        let problems = bench.check().unwrap_err();
+        assert!(
+            problems
+                .iter()
+                .any(|one| matches!(one, Problem::Gouge { step: 5, .. })),
+            "{problems:?}"
+        );
+
+        // Beside the part, the holder reaches below the top of the table.
+        let mut bench = Bench::new();
+        bench.go([60.0, 0.0, 60.0], side, 1.0, false);
+        bench.go([20.0, 0.0, 9.0], side, 1.0, false);
+        assert!(bench.check().is_ok());
+        let mut bench = Bench::new();
+        bench.go([60.0, 0.0, 60.0], side, 1.0, false);
+        bench.go([-6.0, 0.0, 9.0], side, 1.0, false);
+        let problems = bench.check().unwrap_err();
+        assert!(
+            problems
+                .iter()
+                .any(|one| matches!(one, Problem::Gouge { .. }))
+        );
+        let mut bench = Bench::new();
+        bench.go([60.0, 0.0, 60.0], side, 1.0, false);
+        bench.go([-14.0, 25.0, 4.0], side, 1.0, false);
+        let problems = bench.check().unwrap_err();
+        let hits = |one: &Problem| matches!(one, Problem::HitsTable { step: 5, .. });
+        assert!(problems.iter().any(hits), "{problems:?}");
+
+        // Fast into the margin around the part.
+        let mut bench = Bench::new();
+        bench.go([60.0, 0.0, 60.0], [0.0, 0.0, 1.0], 1.0, false);
+        bench.go([17.3, 0.0, 30.0], [0.0, 0.0, 1.0], 1.0, false);
+        bench.go([17.3, 0.0, 10.0], [0.0, 0.0, 1.0], 1.0, false);
+        let problems = bench.check().unwrap_err();
+        assert!(
+            matches!(problems[..], [Problem::Crash { step: 6, .. }]),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_leaning_tool_goes_on_where_it_is() {
+        let start = |bench: &mut Bench| bench.go([40.0, 0.0, 60.0], [1.0, 0.0, 1.0], 1.0, false);
+        let mut bench = Bench::new();
+        start(&mut bench);
+        bench
+            .steps
+            .push(move_to([0.0, 0.0, 80.0], [0.0, 0.0, 81.0]));
+        let found = bench.check().unwrap_err();
+        assert!(
+            found.contains(&Problem::AfterLeaning { step: 5 }),
+            "{found:?}"
+        );
+        let mut bench = Bench::new();
+        bench.at.angles[1] = 0.1;
+        start(&mut bench);
+        assert_eq!(
+            bench.check().unwrap_err(),
+            [Problem::WrongAngles { step: 4 }]
+        );
+        let mut bench = Bench::new();
+        bench.at.tip.z = 79.0;
+        start(&mut bench);
+        assert!(matches!(
+            bench.check().unwrap_err()[..],
+            [Problem::Gap { step: 4, .. }]
+        ));
+        let mut bench = Bench::new();
+        bench.go([40.0, 0.0, 60.0], [1.0, 0.0, 1.0], f64::NAN, false);
+        assert!(matches!(
+            bench.check().unwrap_err()[..],
+            [Problem::Speed { .. }]
+        ));
+        // A machine that only turns between the cuts.
+        let mut bench = Bench::new();
+        start(&mut bench);
+        if let Head::Spindle { leaning, .. } = &mut bench.machine.head {
+            *leaning = None;
+        }
+        assert_eq!(bench.check().unwrap_err(), [Problem::WrongTool { step: 4 }]);
     }
 }

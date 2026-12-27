@@ -107,6 +107,14 @@ impl Mark {
     }
 }
 
+/// What is drawn of a milling program at a moment.
+struct Milled {
+    tool: Vec<Shape>,
+    /// The material, in one of these two forms.
+    surface: Vec<Shape>,
+    material: Option<Material>,
+}
+
 impl View {
     /// Creates a view that draws with a graphics card, if there is one.
     pub fn new(state: Option<&RenderState>) -> Self {
@@ -244,13 +252,20 @@ impl View {
         models: impl FnOnce() -> Vec<Shape>,
     ) -> (Content, bool) {
         let milling = self.follow_milling(ui, layers);
-        let has_tool = milling.as_ref().is_some_and(|(tool, _)| !tool.is_empty());
+        let has_tool = milling
+            .as_ref()
+            .is_some_and(|milled| !milled.tool.is_empty());
         let Layers {
             sliced, options, ..
         } = layers;
         let is_visible = has_model(&sliced.preview, &options);
         let (models, material) = match milling {
-            Some((tool, material)) => (tool, is_visible.then_some(material)),
+            Some(mut milled) => {
+                if is_visible {
+                    milled.tool.append(&mut milled.surface);
+                }
+                (milled.tool, milled.material.filter(|_| is_visible))
+            }
             None if is_visible => (models(), None),
             None => (Vec::new(), None),
         };
@@ -303,7 +318,7 @@ impl View {
     }
 
     /// The tool and the material of a milling program at the moment that is visible.
-    fn follow_milling(&mut self, ui: &Ui, layers: Layers) -> Option<(Vec<Shape>, Material)> {
+    fn follow_milling(&mut self, ui: &Ui, layers: Layers) -> Option<Milled> {
         let Layers {
             sliced, options, ..
         } = layers;
@@ -315,7 +330,11 @@ impl View {
             ui.ctx().request_repaint();
         }
         let tool = options.moment.map(|moment| milling.tool(moment));
-        Some((tool.unwrap_or_default(), milling.material()))
+        Some(Milled {
+            tool: tool.unwrap_or_default(),
+            surface: milling.surface(),
+            material: milling.material(),
+        })
     }
 
     /// Draws the marks over the scene, also those behind the part. Returns the one below the
