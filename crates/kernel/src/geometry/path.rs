@@ -98,6 +98,63 @@ impl Path2 {
         self.curves.iter().map(|curve| curve.length(share)).sum()
     }
 
+    /// The parts between some lengths, in mm, which must be in order. Each one comes with the length
+    /// where it starts. Those without length are left out. `accuracy` is that of the lengths.
+    ///
+    /// # References
+    ///
+    /// - [Arc length](https://en.wikipedia.org/wiki/Arc_length)
+    pub fn divided(&self, lengths: &[f64], accuracy: f64) -> Vec<(f64, Self)> {
+        let mut parts = Vec::new();
+        let mut current: Vec<Curve2> = Vec::new();
+        let (mut done, mut first) = (0.0, 0.0);
+        let mut cuts = lengths.iter().copied().peekable();
+        for curve in &self.curves {
+            let length = curve.length(accuracy);
+            let mut from = 0.0;
+            while let Some(cut) = cuts.next_if(|cut| *cut < done + length) {
+                let at = if cut <= done + accuracy {
+                    0.0
+                } else {
+                    curve.parameter_at_length(cut - done, accuracy)
+                };
+                current.extend(curve.trim(from, at));
+                if !current.is_empty() {
+                    let curves = std::mem::take(&mut current);
+                    parts.push((first, Self { curves }));
+                }
+                (from, first) = (at.max(from), cut);
+            }
+            current.extend(curve.trim(from, 1.0));
+            done += length;
+        }
+        if !current.is_empty() {
+            parts.push((first, Self { curves: current }));
+        }
+        parts
+    }
+
+    /// The same closed path, but it starts at the joint of two curves that is nearest to a point.
+    /// An open one only changes its direction, if that brings its start nearer.
+    pub fn starting_near(&self, point: Point2) -> Self {
+        if !self.is_closed(1e-3 * self.length(1e-3)) {
+            let is_far = self.end().distance(point) < self.start().distance(point);
+            return if is_far {
+                self.reversed()
+            } else {
+                self.clone()
+            };
+        }
+        let distances = self
+            .curves
+            .iter()
+            .map(|curve| curve.start().distance(point));
+        let nearest = distances.enumerate().min_by(|a, b| a.1.total_cmp(&b.1));
+        let mut curves = self.curves.clone();
+        curves.rotate_left(nearest.map_or(0, |(index, _)| index));
+        Self { curves }
+    }
+
     /// Green integral, in mm², with an estimated error below `tolerance` mm². For
     /// a closed path this is the enclosed area, positive if it runs
     /// counter-clockwise. See [`PlanarCurve::area_integral`].
@@ -198,6 +255,26 @@ mod tests {
             end(-3.0, FRAC_PI_2),
         ];
         Path2::new(curves, 1e-9).unwrap()
+    }
+
+    #[test]
+    fn a_path_is_divided_where_the_lengths_say() {
+        let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 5.0), (0.0, 0.0)];
+        let corners = corners.map(|(x, y)| Point2::new(x, y));
+        let sides = corners
+            .windows(2)
+            .map(|pair| Line::new(pair[0], pair[1]).into());
+        let path = Path2::new(sides.collect(), 0.0).unwrap();
+        let parts = path.divided(&[0.0, 4.0, 10.0, 12.0, 99.0], 1e-6);
+        let starts: Vec<f64> = parts.iter().map(|part| part.0).collect();
+        assert_eq!(starts, [0.0, 4.0, 10.0, 12.0]);
+        let lengths = parts.iter().map(|part| part.1.length(1e-6));
+        for (length, expected) in lengths.zip([4.0, 6.0, 2.0, 3.0 + 125.0_f64.sqrt()]) {
+            assert!((length - expected).abs() < 1e-5, "{length} {expected}");
+        }
+        let turned = path.starting_near(Point2::new(9.0, 9.0));
+        assert_eq!(turned.start(), corners[2]);
+        assert!((turned.length(1e-6) - path.length(1e-6)).abs() < 1e-9);
     }
 
     #[test]

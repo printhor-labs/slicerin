@@ -984,7 +984,9 @@ mod tests {
             }
         }
         let mentioned = system.split('`').skip(1).step_by(2);
-        for name in mentioned.filter(|name| *name != "_deg") {
+        let settings = json!(slicerin_engine::Settings::default());
+        let is_setting = |name: &str| settings.get(name).is_some() || ["printer"].contains(&name);
+        for name in mentioned.filter(|name| *name != "_deg" && !is_setting(name)) {
             assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
         }
     }

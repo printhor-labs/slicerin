@@ -5,9 +5,11 @@
 
 use eframe::egui::{self, DragValue, RichText, Ui};
 use serde_json::Value;
-use slicerin_engine::{ChangeSettings, FdmSettings, InvalidSetting, Operation as _, catalogue};
+use slicerin_engine::{
+    ChangeSettings, InvalidSetting, Operation as _, Profile, Settings, catalogue,
+};
 
-use super::card;
+use super::{Page, card};
 use crate::language::tr;
 use crate::studio::Studio;
 use crate::theme;
@@ -21,7 +23,7 @@ pub struct Editor {
 /// One setting.
 #[derive(Debug, Clone, PartialEq)]
 struct Field {
-    /// `machine`, `material` or `process`.
+    /// Where it is in the settings, such as `machine` or `mill.cutter`.
     section: &'static str,
     /// Its name in the settings.
     name: String,
@@ -45,23 +47,54 @@ enum Kind {
 }
 
 /// The ends of names that tell the unit. The longest come first.
-const UNITS: [(&str, &str); 8] = [
+const UNITS: [(&str, &str); 9] = [
     ("_mm3_s", "mm³/s"),
     ("_mm_s2", "mm/s²"),
     ("_mm_s", "mm/s"),
     ("_mm", "mm"),
     ("_c", "°C"),
     ("_deg", "°"),
+    ("_rpm", "rpm"),
     ("_s", "s"),
     ("", ""),
 ];
 
 /// The parts of the settings and the types that describe them.
-const SECTIONS: [(&str, &str); 3] = [
+const SECTIONS: [(&str, &str); 12] = [
     ("machine", "MachineSettings"),
     ("material", "MaterialSettings"),
     ("process", "ProcessSettings"),
+    ("laser.machine", "LaserMachine"),
+    ("laser.material", "SheetSettings"),
+    ("laser.process", "CutProcess"),
+    ("mill.machine", "MillMachine"),
+    ("mill.stock", "StockSettings"),
+    ("mill.cutter", "CutterSettings"),
+    ("mill.finisher", "FinisherSettings"),
+    ("mill.drill", "DrillSettings"),
+    ("mill.process", "MillProcess"),
 ];
+
+/// The parts of the settings on a page, and the titles of their cards.
+fn sections(page: Page, profile: Profile) -> &'static [(&'static str, &'static str)] {
+    match (page, profile) {
+        (Page::Machine, Profile::Printer) => &[("machine", "Printer")],
+        (Page::Material, Profile::Printer) => &[("material", "Filament")],
+        (Page::Process, Profile::Printer) => &[("process", "Layers and lines")],
+        (Page::Machine, Profile::Laser) => &[("laser.machine", "Laser")],
+        (Page::Material, Profile::Laser) => &[("laser.material", "Power and speed for the sheet")],
+        (Page::Process, Profile::Laser) => &[("laser.process", "Cuts and engravings")],
+        (Page::Machine, Profile::Mill) => &[("mill.machine", "Milling machine")],
+        (Page::Material, Profile::Mill) => &[
+            ("mill.stock", "Material before milling"),
+            ("mill.cutter", "Cutter"),
+            ("mill.finisher", "Cutter for the finish"),
+            ("mill.drill", "Drill"),
+        ],
+        (Page::Process, Profile::Mill) => &[("mill.process", "Milling")],
+        (Page::Model | Page::Result, _) => &[],
+    }
+}
 
 impl Editor {
     /// Reads the schema.
@@ -86,15 +119,18 @@ impl Editor {
         }
     }
 
-    /// Shows one part of the settings. Returns whether the user finished a change.
-    pub fn show(&self, ui: &mut Ui, section: &str, studio: &mut Studio) -> bool {
+    /// Shows the settings of a page. Returns whether the user finished a change.
+    pub fn show(&self, ui: &mut Ui, page: Page, studio: &mut Studio) -> bool {
+        let mut is_done = false;
+        for (section, title) in sections(page, studio.settings().profile) {
+            is_done |= self.section(ui, section, title, studio);
+        }
+        is_done
+    }
+
+    fn section(&self, ui: &mut Ui, section: &str, title: &str, studio: &mut Studio) -> bool {
         let fields = self.fields.iter().filter(|field| field.section == section);
         let (motion, shape): (Vec<_>, Vec<_>) = fields.partition(|field| field.is_motion());
-        let title = match section {
-            "machine" => "Printer",
-            "material" => "Filament",
-            _ => "Layers and lines",
-        };
         let mut is_done = false;
         for (title, fields) in [(title, shape), ("Speeds and accelerations", motion)] {
             if fields.is_empty() {
@@ -103,7 +139,7 @@ impl Editor {
             card(ui, title, |ui| {
                 for field in fields {
                     let problem = studio.problems().iter().find(|problem| {
-                        let name = problem.name.split_once('.');
+                        let name = problem.name.rsplit_once('.');
                         name == Some((section, field.name.as_str()))
                     });
                     let problem = problem.copied();
@@ -140,7 +176,7 @@ impl Field {
             Kind::Flag
         } else if has_type("integer") {
             Kind::Count
-        } else if unit.is_empty() {
+        } else if unit.is_empty() && name != "full_power" {
             Kind::Share
         } else {
             Kind::Number
@@ -160,7 +196,10 @@ impl Field {
     }
 
     fn is_motion(&self) -> bool {
-        ["mm/s", "mm/s²"].contains(&self.unit) && self.section != "material"
+        let is_general = ["machine", "process"]
+            .iter()
+            .any(|end| self.section.ends_with(end));
+        is_general && ["mm/s", "mm/s²"].contains(&self.unit)
     }
 
     /// Factor from the value in the settings to the visible one.
@@ -169,13 +208,13 @@ impl Field {
     }
 
     /// Returns whether the user finished a change.
-    fn show(&self, ui: &mut Ui, draft: &mut FdmSettings, problem: Option<InvalidSetting>) -> bool {
-        let path = format!("/{}/{}", self.section, self.name);
-        let read = |settings: &FdmSettings| {
+    fn show(&self, ui: &mut Ui, draft: &mut Settings, problem: Option<InvalidSetting>) -> bool {
+        let path = format!("/{}/{}", self.section.replace('.', "/"), self.name);
+        let read = |settings: &Settings| {
             let value = serde_json::to_value(settings).ok()?;
             value.pointer(&path).cloned()
         };
-        let (Some(before), Some(usual)) = (read(draft), read(&FdmSettings::default())) else {
+        let (Some(before), Some(usual)) = (read(draft), read(&Settings::default())) else {
             return false;
         };
         let description = tr(&self.description);
@@ -371,9 +410,20 @@ mod tests {
     #[test]
     fn every_setting_has_a_field() {
         let editor = Editor::new();
-        let settings = serde_json::to_value(FdmSettings::default()).unwrap();
-        let sections = settings.as_object().unwrap();
-        for (section, values) in sections {
+        let settings = serde_json::to_value(Settings::default()).unwrap();
+        let mut sections = Vec::new();
+        for (name, value) in settings.as_object().unwrap() {
+            match name.as_str() {
+                // It has its own card.
+                "profile" => {}
+                "laser" | "mill" => {
+                    let parts = value.as_object().unwrap().iter();
+                    sections.extend(parts.map(|(part, values)| (format!("{name}.{part}"), values)));
+                }
+                _ => sections.push((name.clone(), value)),
+            }
+        }
+        for (section, values) in &sections {
             for (name, value) in values.as_object().unwrap() {
                 let mut fields = editor.fields.iter();
                 let field = fields.find(|field| field.section == section && field.name == *name);
@@ -393,8 +443,8 @@ mod tests {
             }
         }
         let count: usize = sections
-            .values()
-            .map(|s| s.as_object().unwrap().len())
+            .iter()
+            .map(|(_, s)| s.as_object().unwrap().len())
             .sum();
         assert_eq!(editor.fields.len(), count);
         // As in the type, and not in alphabetical order.
@@ -420,6 +470,9 @@ mod tests {
             ("min_layer_time_s", "Min layer time", "s"),
             ("support_angle_deg", "Support angle", "°"),
             ("infill_pattern", "Infill pattern", ""),
+            ("spindle_rpm", "Spindle", "rpm"),
+            ("step_over", "Step over", "%"),
+            ("full_power", "Full power", ""),
         ] {
             assert_eq!((find(name).label.as_str(), find(name).unit), (label, unit));
         }

@@ -17,6 +17,7 @@ use super::smooth::SmoothKey;
 use super::{FileReference, ModelReference, Recipe};
 use crate::document::{Object, Origin, Turned};
 use crate::error::OperationError;
+use crate::sheet::Outlines;
 
 /// An object of a file, for another instance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -25,6 +26,7 @@ pub(crate) struct PackedObject {
     model: ModelReference,
     form: PackedSolid,
     repairs: Repairs,
+    outlines: Option<Outlines>,
 }
 
 impl PackedObject {
@@ -34,6 +36,7 @@ impl PackedObject {
             model: object.model()?.clone(),
             form: object.solid.pack(),
             repairs: object.repairs,
+            outlines: object.outlines.as_deref().cloned(),
         })
     }
 
@@ -44,6 +47,7 @@ impl PackedObject {
             solid: unpack(self.form)?,
             repairs: self.repairs,
             turned: Turned::default(),
+            outlines: self.outlines.map(Arc::new),
         })
     }
 }

@@ -13,8 +13,9 @@ use thiserror::Error;
 use crate::layer::{LayerPlan, LayerPlanner};
 use crate::prime;
 use crate::route::{Route, Task};
-use crate::settings::{FdmSettings, InvalidSetting};
+use crate::settings::FdmSettings;
 use crate::support;
+use slicerin_cam::settings::InvalidSetting;
 
 /// Part of the progress for cutting the solid. The rest is for filling the layers.
 const CUTTING_SHARE: f64 = 0.2;

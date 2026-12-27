@@ -219,7 +219,10 @@ fn the_server_describes_itself() {
     let instructions = result["instructions"].as_str().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     let mentioned = instructions.split('`').skip(1).step_by(2);
-    for name in mentioned.filter(|name| *name != "_deg") {
+    // It also names the parts of the settings, and the profile for a printer.
+    let settings = json!(slicerin_engine::Settings::default());
+    let is_setting = |name: &str| settings.get(name).is_some() || name == "printer";
+    for name in mentioned.filter(|name| *name != "_deg" && !is_setting(name)) {
         assert!(names.contains(&name), "`{name}` is not a tool");
     }
     for tool in tools {

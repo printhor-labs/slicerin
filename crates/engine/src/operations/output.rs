@@ -6,13 +6,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Monitor;
 use slicerin_fdm::Firmware;
-use slicerin_gcode::{Dialect, Retraction, Settings, write_with_lines};
+use slicerin_gcode::{Dialect, Retraction, write_with_lines};
 use slicerin_kernel::Tolerance;
 use slicerin_motion::{Role, Verified};
 
 use super::{Effect, Operation, PlanId};
 use crate::error::OperationError;
 use crate::session::{Plan, Session};
+use crate::settings::{Profile, Settings};
 use crate::view::Preview;
 
 /// Checks that a plan is safe for its machine and measures it.
@@ -39,11 +40,14 @@ pub struct Report {
     pub duration_s: f64,
     /// Length of filament, in mm.
     pub filament_mm: f64,
-    /// Volume of material, in mm³.
+    /// Volume of material that a printer lays down, in mm³.
     pub volume_mm3: f64,
-    /// Material for each purpose.
+    /// Volume that a milling cutter removes, in mm³. It comes from the simulation of the cutter in the
+    /// material.
+    pub removed_mm3: f64,
+    /// Material or work for each purpose.
     pub deposits: Vec<Deposit>,
-    /// Length without printing, in mm.
+    /// Length without work, in mm.
     pub travel_mm: f64,
     /// The nozzle can follow the plan without leaving the path further than this, in mm.
     pub deviation_mm: f64,
@@ -53,14 +57,14 @@ pub struct Report {
     pub acceleration_use: f64,
 }
 
-/// Material for one purpose.
+/// Material or work for one purpose.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Deposit {
     /// The purpose.
     pub role: Role,
-    /// Length of the beads, in mm.
+    /// Length of the beads or cuts, in mm.
     pub length_mm: f64,
-    /// Volume, in mm³.
+    /// Volume that is laid down, in mm³.
     pub volume_mm3: f64,
 }
 
@@ -73,7 +77,8 @@ pub struct Gcode {
     pub report: Report,
 }
 
-pub(super) fn report(verified: &Verified, filament_diameter: f64) -> Report {
+pub(super) fn report(verified: &Verified, settings: &Settings) -> Report {
+    let filament_diameter = settings.material.filament_diameter_mm;
     let (statistics, certificate) = (verified.statistics(), verified.certificate());
     let volume = statistics.total().volume;
     let deposits = statistics.deposited.iter().map(|(&role, part)| Deposit {
@@ -85,6 +90,7 @@ pub(super) fn report(verified: &Verified, filament_diameter: f64) -> Report {
         duration_s: statistics.duration,
         filament_mm: volume / (FRAC_PI_4 * filament_diameter * filament_diameter),
         volume_mm3: volume,
+        removed_mm3: statistics.removed,
         deposits: deposits.collect(),
         travel_mm: statistics.travel,
         deviation_mm: certificate.deviation,
@@ -103,8 +109,7 @@ impl Operation for VerifyPlan {
     fn run(&self, session: &mut Session, _: &dyn Monitor) -> Result<Report, OperationError> {
         let plan = session.find_plan(self.plan)?;
         let verified = plan.verify(&session.tolerance)?;
-        let diameter = plan.settings.material.filament_diameter_mm;
-        Ok(report(&verified, diameter))
+        Ok(report(&verified, &plan.settings))
     }
 }
 
@@ -128,21 +133,28 @@ fn gcode(
     tolerance: &Tolerance,
 ) -> Result<(Gcode, Vec<u32>), OperationError> {
     let (machine, material) = (&plan.settings.machine, &plan.settings.material);
-    let settings = Settings {
-        dialect: match machine.firmware {
-            Firmware::Marlin => Dialect::Marlin,
-            Firmware::Klipper => Dialect::Klipper,
-            Firmware::Printhor => Dialect::Printhor,
-        },
+    let (laser, mill) = (&plan.settings.laser.machine, &plan.settings.mill.machine);
+    let (dialect, arcs) = match (plan.settings.profile, machine.firmware) {
+        (Profile::Printer, Firmware::Marlin) => (Dialect::Marlin, machine.arcs),
+        (Profile::Printer, Firmware::Klipper) => (Dialect::Klipper, machine.arcs),
+        (Profile::Printer, Firmware::Printhor) => (Dialect::Printhor, machine.arcs),
+        (Profile::Laser, _) => (Dialect::Grbl, laser.arcs),
+        (Profile::Mill, _) => (Dialect::Grbl, mill.arcs),
+    };
+    let settings = slicerin_gcode::Settings {
+        dialect,
         filament_diameter: material.filament_diameter_mm,
-        arcs: machine.arcs,
+        arcs,
         retraction: Retraction {
             length: machine.retraction_length_mm,
             speed: machine.retraction_speed_mm_s,
         },
+        full_power: laser.full_power,
+        has_tool_changer: mill.tool_changer,
+        origin: plan.origin,
     };
     let (text, lines) = write_with_lines(verified, &settings, tolerance)?;
-    let report = report(verified, material.filament_diameter_mm);
+    let report = report(verified, &plan.settings);
     Ok((Gcode { text, report }, lines))
 }
 
@@ -153,7 +165,7 @@ impl Session {
         let plan = self.find_plan(plan)?;
         let verified = plan.verify(&self.tolerance)?;
         let (gcode, lines) = gcode(plan, &verified, &self.tolerance)?;
-        let preview = Preview::new(&verified, &plan.tops, &lines, &self.tolerance);
+        let preview = Preview::new(&verified, plan, &lines, &self.tolerance);
         Ok((gcode, preview))
     }
 }

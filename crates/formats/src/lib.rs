@@ -3,9 +3,12 @@
 //! Files come from anywhere, so every reader treats them as untrusted: it never panics,
 //! checks the size before using memory, and says where the problem is.
 
+pub mod drawing;
+pub mod dxf;
 pub mod photo;
 pub mod ply;
 pub mod stl;
+pub mod svg;
 pub mod three_mf;
 pub mod xyz;
 
@@ -57,6 +60,12 @@ pub enum ImportError {
     /// The file is not a list of points.
     #[error("cannot read the file as a list of points: {0}")]
     Xyz(#[from] xyz::XyzError),
+    /// The file is not a valid SVG.
+    #[error("cannot read the SVG file: {0}")]
+    Svg(#[from] svg::SvgError),
+    /// The file is not a valid DXF.
+    #[error("cannot read the DXF file: {0}")]
+    Dxf(#[from] dxf::DxfError),
     /// Its content is not a solid.
     #[error("cannot build a solid: {0}")]
     Solid(#[from] SolidError),
@@ -157,5 +166,21 @@ pub fn import_cloud(bytes: &[u8], limits: &Limits) -> Result<PointCloud, ImportE
         Ok(ply::read(bytes, limits)?.cloud)
     } else {
         Ok(xyz::read(bytes, limits)?)
+    }
+}
+
+/// Reads the lines of an SVG or DXF file, in mm. Its content decides which one it is.
+///
+/// See [`svg::read`] and [`dxf::read`].
+///
+/// # References
+///
+/// - [SVG](https://en.wikipedia.org/wiki/SVG)
+/// - [AutoCAD DXF](https://en.wikipedia.org/wiki/AutoCAD_DXF)
+pub fn import_drawing(bytes: &[u8]) -> Result<drawing::Drawing, ImportError> {
+    if svg::is_svg(bytes) {
+        Ok(svg::read(bytes)?)
+    } else {
+        Ok(dxf::read(bytes)?)
     }
 }

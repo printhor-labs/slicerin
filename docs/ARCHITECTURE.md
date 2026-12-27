@@ -1,6 +1,6 @@
 # Slicerin architecture
 
-Status: draft. The way from an STL file to G-code for 3D printers exists, in the command line and in the browser; see [ROADMAP.md](../ROADMAP.md) for the
+Status: draft. The way from a model or a drawing to G-code for 3D printers, lasers and milling machines exists, in the command line and in the browser; see [ROADMAP.md](../ROADMAP.md) for the
 order of work. These decision records explain the reasons and alternatives:
 
 - [0001](decisions/0001-exact-kernel-and-services.md): exact numbers, hybrid solids, simulation, certified motion and services. The
@@ -21,6 +21,7 @@ order of work. These decision records explain the reasons and alternatives:
 - [0016](decisions/0016-own-ai-server.md): a server of the user in the place of Claude, with simpler tools.
 - [0017](decisions/0017-exact-faces-and-work-away-from-the-page.md): exact faces of solids, and no long work on the thread of the interface.
 - [0018](decisions/0018-printing-by-usb.md): printing by USB, with a dry run and step by step.
+- [0019](decisions/0019-lasers-and-milling-machines.md): profiles for lasers and milling machines, drawings, and the simulation of a cutter.
 
 Slicerin turns geometry into machine motion. It targets FDM printing first, then cutting (laser, plasma, drag knife) and
 milling, at first with 3 axes and later with 5. It is written in Rust and runs entirely in the browser as WebAssembly:
@@ -299,7 +300,7 @@ pub struct Program {
 pub enum Step {
     Travel(Travel),           // not engaged with material
     Work(Work),               // engaged
-    Event(Event),             // temperature, fan, dwell, homing, retraction; later tool change, spindle
+    Event(Event),             // temperature, fan, dwell, homing, retraction, beam, spindle, tool, coolant
 }
 
 pub struct Work {
@@ -311,14 +312,13 @@ pub struct Work {
 
 pub enum Engagement {
     Deposit { width: Profile, height: f64 },
-    // Added by their milestones:
-    // Beam { power: Profile },
-    // Mill { .. },
+    Beam { power: f64, width: f64 },
+    Mill { width: f64, .. },
 }
 ```
 
-`Profile` is a value varying linearly with arc length, so variable-width walls need no new structure. Work offset, stock and
-tools are added to `Program` when milling needs them.
+`Profile` is a value varying linearly with arc length, so variable-width walls need no new structure. The stock and the
+part are in the `Blank` of the `Machine`, and the work offset belongs to the output (`gcode::Settings::origin`).
 
 For FDM, a bead of width `w` and height `h` has the cross-section `A = h(w - h) + πh²/4`. Filament advance is
 `∫ A ds` divided by the filament area. The planner stores physical bead dimensions; only the post-processor knows about `E`.
@@ -326,7 +326,7 @@ For FDM, a bead of width `w` and height `h` has the cross-section `A = h(w - h) 
 ### Verification
 
 `motion::verify` checks a `Program` against a `Machine`: finite values, connected curves, the work area, a nozzle that is hot
-enough, filament that is not retracted, and the certificate below. It returns all problems, or a `Verified` program with its statistics. `gcode::write`
+enough, filament that is not retracted, a beam or spindle in the right state, the simulation of a cutter, and the certificate below. It returns all problems, or a `Verified` program with its statistics. `gcode::write`
 only accepts a `Verified` one.
 
 ### Kinematics
@@ -351,8 +351,8 @@ carried to the next movement, so the total is right. The parser reads the same c
 
 ### Simulation
 
-`motion` simulates a `Program`; the field is part of `kernel::distance` and the removal of `kernel::morphology`. Removed
-material is represented by an adaptive signed distance field: an octree that is refined only near the surface. The stock
+Today `motion::verify` simulates a cutter on a field of heights (`HeightField` in `kernel::morphology`), which is complete for three axes; [0019](decisions/0019-lasers-and-milling-machines.md)
+tells its limits. The target is more general: removed material is represented by an adaptive signed distance field: an octree that is refined only near the surface. The stock
 minus the swept cutter is a maximum of distances. That gives correct signs but only a bound of the distance, so the
 error of each cell is stored and compared with the tolerance. The part is compared with the simulated stock to find
 gouges and leftover material.
@@ -434,8 +434,8 @@ collisions from `kinematics`.
 | `spatial` | Candidates that may touch or be near | Bounding volume hierarchy, welding of points with a hash table, k-d tree of points | GPU (9), R-tree (10) |
 | `geometry` | Evaluate, split, measure and convert shapes | Curves in the plane and in space, NURBS, helices, paths, regions, solids made of triangles, arcs for polygons, exact surfaces of triangles | |
 | `boolean` | Regularised union, intersection, difference; clipping | 2D and 3D with exact arrangements, hatching, plane sections of solids | – |
-| `distance` | Closest point, inside or outside, deviation | Point location in a region, with the winding rule of `topology`; ways around its edge; middle lines of narrow places | Distance fields (11), closest point of a mesh (12) |
-| `morphology` | Offset, Minkowski sum, swept volume, tool compensation, removed material | Offsets of curves, regions and solids; extrusion, revolution, sweeps, threads and lattices; finished edges, changed surfaces and moved faces | Swept volumes of tools (11) |
+| `distance` | Closest point, inside or outside, deviation | Point location in a region, with the winding rule of `topology`; ways around its edge; middle lines of narrow places | Distance fields (11) |
+| `morphology` | Offset, Minkowski sum, swept volume, tool compensation, removed material | Offsets of curves, regions and solids; extrusion, revolution, sweeps, threads and lattices; finished edges, changed surfaces and moved faces; shapes of cutters, where they touch a surface, and what they remove | Adaptive field of removed material (11) |
 | `kinematics` | Rigid motion in time, limits, collisions | Speed along a path, with a certificate | Collisions (12), rotary axes (17) |
 
 `Tolerance` and the notes about lost accuracy are part of the interface: every service that approximates takes the first
@@ -452,7 +452,7 @@ Each process crate exposes its settings and one function:
 pub fn plan(input: &FdmInput, settings: &FdmSettings, monitor: &dyn Monitor) -> Result<Program, PlanError>;
 ```
 
-`engine` will dispatch over an enum of processes when there is a second one. There is no plugin trait: the set is small and known, and an enum
+`engine` dispatches over the enum `Profile` ([0019](decisions/0019-lasers-and-milling-machines.md)). There is no plugin trait: the set is small and known, and an enum
 keeps settings typed. `Monitor` is defined in `cam`. It receives progress, diagnostics and the stages of each layer, and
 answers whether the job was cancelled.
 

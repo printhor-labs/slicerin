@@ -1,7 +1,7 @@
 //! The window with the settings that the user keeps.
 
 use eframe::egui::{self, Id, Modal, RichText, TextEdit, Ui};
-use slicerin_engine::FdmSettings;
+use slicerin_engine::Settings;
 
 use super::help::muted;
 use crate::language::tr;
@@ -81,7 +81,7 @@ impl SavedPage {
                 }
                 let usual = ui.button(tr("Use the default settings"));
                 if usual.clicked() {
-                    studio.use_settings(FdmSettings::default());
+                    studio.use_settings(Settings::default());
                     studio.say("The settings are the default ones.");
                     saved.use_name(None);
                     self.name = None;
@@ -100,7 +100,7 @@ impl SavedPage {
     }
 
     /// The name of the settings in use, and the button that keeps them.
-    fn save(&mut self, ui: &mut Ui, saved: &mut SavedSettings, settings: &FdmSettings) {
+    fn save(&mut self, ui: &mut Ui, saved: &mut SavedSettings, settings: &Settings) {
         let is_saved = saved.is_saved(settings);
         let state = match saved.current() {
             Some(name) if is_saved => format!("In use: “{name}”"),

@@ -10,11 +10,12 @@ use serde_json::Value;
 
 use slicerin_engine::{
     ArrangeObjects, Bytes, CallError, ChangeSettings, CompareAlternatives, CreateObject, Done,
-    EditObject, ExportModel, FdmSettings, FileReference, Form, GetRecipe, ImportModel,
-    InspectObject, InvalidSetting, JobFile, JobKind, LayObject, ListObjects, MachineSettings,
-    MakePhotoSheet, Measurements, ModelFormat, NamedFile, ObjectId, ObjectSummary, OpenJob,
-    Operation, OperationError, PlaceObject, Placement, Point3, Recipe, RecipeResponse, RedoChange,
-    RemoveObject, RenameObject, SaveJob, ScanJob, Session, UndoChange, Vec3, is_photo, is_scan,
+    EditObject, ExportModel, FileReference, Form, GetRecipe, ImportModel, InspectObject,
+    InvalidSetting, JobFile, JobKind, LayObject, ListObjects, MakePhotoSheet, Measurements,
+    ModelFormat, NamedFile, ObjectId, ObjectSummary, OpenJob, Operation, OperationError,
+    PlaceObject, Placement, Point3, Preview, Profile, Recipe, RecipeResponse, RedoChange,
+    RemoveObject, RenameObject, SaveJob, ScanJob, Session, Settings, UndoChange, Vec3, WorkSpace,
+    is_photo, is_scan,
 };
 
 use crate::assistant::{self, Answer};
@@ -35,7 +36,7 @@ pub struct Studio {
     /// The part that the user works with.
     selected: Option<ObjectId>,
     /// The settings as they are being edited. They may be wrong.
-    pub draft: FdmSettings,
+    pub draft: Settings,
     /// What is wrong with `draft`.
     problems: Vec<InvalidSetting>,
     run: Option<Run>,
@@ -62,7 +63,7 @@ pub struct Part {
     /// Its size and defects.
     pub measurements: Measurements,
     /// The machine for which they are.
-    machine: MachineSettings,
+    machine: WorkSpace,
     /// Tells whether its surface changed.
     form: Form,
     /// Its surface, around the point on the bed below its middle.
@@ -163,7 +164,7 @@ pub struct Status {
 
 impl Studio {
     /// Starts with the settings of the last visit.
-    pub fn new(settings: FdmSettings) -> Self {
+    pub fn new(settings: Settings) -> Self {
         let mut studio = Self::default();
         let job = JobFile {
             version: JobFile::VERSION,
@@ -180,7 +181,7 @@ impl Studio {
     }
 
     /// The settings in use, which are always valid.
-    pub fn settings(&self) -> &FdmSettings {
+    pub fn settings(&self) -> &Settings {
         self.session.settings()
     }
 
@@ -233,7 +234,7 @@ impl Studio {
     }
 
     fn models_on_bed(&self) -> Vec<Model> {
-        let machine = self.settings().machine;
+        let machine = self.settings().work_space();
         let models = self.parts.iter().map(|part| {
             let offset = part.summary.placement.offset_mm;
             Model {
@@ -560,7 +561,7 @@ impl Studio {
     }
 
     /// Uses other settings.
-    pub fn use_settings(&mut self, settings: FdmSettings) {
+    pub fn use_settings(&mut self, settings: Settings) {
         self.draft = settings;
         self.commit_draft();
     }
@@ -697,7 +698,7 @@ impl Studio {
         } else if !self.problems.is_empty() {
             Some("Some settings cannot be used.")
         } else if !parts.all(|part| part.measurements.is_inside_machine) {
-            Some("Not all parts are entirely inside the printer.")
+            Some("Not all parts are entirely inside the machine.")
         } else {
             None
         }
@@ -791,7 +792,11 @@ impl Studio {
         if self.obstacle().is_some() {
             return None;
         }
-        self.prepare(Task::Slice, "Slicing…")
+        let news = match self.settings().profile {
+            Profile::Printer => "Slicing…",
+            Profile::Laser | Profile::Mill => "Calculating the path…",
+        };
+        self.prepare(Task::Slice, news)
     }
 
     /// Prepares a run that finds something out for the assistant.
@@ -892,6 +897,11 @@ impl Studio {
                 let (job, models) = (run.job.clone(), std::mem::take(&mut run.models));
                 self.run = None;
                 let sliced = Arc::<Sliced>::from(sliced);
+                let models = match remains(&sliced.preview) {
+                    // What is left of the material tells more than the parts.
+                    Some(remains) => vec![remains],
+                    None => models,
+                };
                 self.result = Some(SlicedJob {
                     job,
                     models,
@@ -967,7 +977,7 @@ impl Studio {
             (summary.object, placement.rotation, placement.scale)
         };
         let old = std::mem::take(&mut self.parts);
-        let machine = self.session.settings().machine;
+        let machine = self.session.settings().work_space();
         for summary in self.session.run(&ListObjects {}, &())?.objects {
             let object = summary.object;
             // Moving it does not change its shape.
@@ -1000,15 +1010,32 @@ impl Studio {
     }
 }
 
+/// What a cutter leaves of the material, in the coordinates of the machine.
+fn remains(preview: &Preview) -> Option<Model> {
+    let (triangles, _) = preview.remains.as_chunks::<9>();
+    let triangles = triangles.iter().map(|numbers| {
+        let corner = |first: usize| {
+            let [x, y, z] = [0, 1, 2].map(|axis| f64::from(numbers[first + axis]));
+            Point3::new(x, y, z)
+        };
+        [corner(0), corner(3), corner(6)]
+    });
+    let triangles = Arc::new(triangles.collect::<Vec<_>>());
+    (!triangles.is_empty()).then_some(Model {
+        triangles,
+        place: Point3::ORIGIN,
+    })
+}
+
 /// The point of the bed that is this far from its middle, in the coordinates of the machine.
-pub fn on_bed(machine: &MachineSettings, [x, y]: [f64; 2]) -> Point3 {
-    let middle = [machine.bed_width_mm / 2.0, machine.bed_depth_mm / 2.0];
+pub fn on_bed(machine: &WorkSpace, [x, y]: [f64; 2]) -> Point3 {
+    let middle = [machine.width / 2.0, machine.depth / 2.0];
     Point3::new(middle[0] + x, middle[1] + y, 0.0)
 }
 
 /// A name that can be that of a file, without the extension of a model.
 fn base(name: &str) -> String {
-    const EXTENSIONS: [&str; 5] = ["stl", "3mf", "ply", "xyz", "json"];
+    const EXTENSIONS: [&str; 7] = ["stl", "3mf", "ply", "xyz", "json", "svg", "dxf"];
     let is_file = EXTENSIONS.iter().any(|end| has_extension(name, end));
     let split = name.rsplit_once('.').filter(|_| is_file);
     let name = split.map_or(name, |(base, _)| base);

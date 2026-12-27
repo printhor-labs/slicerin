@@ -3,8 +3,8 @@
 #![allow(clippy::unwrap_used)] // Also in the helpers, which clippy does not see as tests.
 
 use slicerin_engine::{
-    Bytes, ChangeSettings, DiagnosticCode, FdmSettings, Firmware, Gcode, ImportModel,
-    InfillPattern, InspectObject, ObjectId, OpenJob, PlanObjects, Role, SaveJob, Seam, Session,
+    Bytes, ChangeSettings, DiagnosticCode, Firmware, Gcode, ImportModel, InfillPattern,
+    InspectObject, ObjectId, OpenJob, PlanObjects, Role, SaveJob, Seam, Session, Settings,
     WriteGcode,
 };
 use slicerin_gcode::{Command, Move, parse};
@@ -23,7 +23,7 @@ const THIN: &[u8] = include_bytes!("../fixtures/thin.stl");
 /// Two blocks, one of them turned, and a disc between them.
 const TRIO: &[u8] = include_bytes!("../fixtures/trio.3mf");
 
-fn session(model: &[u8], settings: FdmSettings) -> (Session, ObjectId) {
+fn session(model: &[u8], settings: Settings) -> (Session, ObjectId) {
     let mut session = Session::default();
     session.run(&ChangeSettings { settings }, &()).unwrap();
     let request = ImportModel {
@@ -54,8 +54,8 @@ fn write(session: &mut Session, object: ObjectId) -> Gcode {
     session.run(&WriteGcode { plan }, &()).unwrap()
 }
 
-fn sliced(model: &[u8], change: impl Fn(&mut FdmSettings)) -> Gcode {
-    let mut settings = FdmSettings::default();
+fn sliced(model: &[u8], change: impl Fn(&mut Settings)) -> Gcode {
+    let mut settings = Settings::default();
     change(&mut settings);
     let (mut session, object) = session(model, settings);
     write(&mut session, object)
@@ -70,7 +70,7 @@ fn moves(gcode: &Gcode) -> Vec<Move> {
     moves.collect()
 }
 
-fn coarse(settings: &mut FdmSettings) {
+fn coarse(settings: &mut Settings) {
     settings.process.layer_height_mm = 0.3;
     settings.process.first_layer_height_mm = 0.3;
     settings.process.top_layers = 2;
@@ -204,7 +204,7 @@ fn supports_and_patterns_get_their_volume() {
         (InfillPattern::Gyroid, 0.0),
     ] {
         let gcode = sliced(CUBE, |settings| settings.process.infill_pattern = pattern);
-        let settings = FdmSettings::default().process;
+        let settings = Settings::default().process;
         let side = 20.0 - 2.0 * f64::from(settings.walls) * settings.bead_width_mm;
         let solid = f64::from(settings.top_layers + settings.bottom_layers);
         let height = 20.0 - solid * settings.layer_height_mm;
@@ -260,7 +260,7 @@ fn the_objects_of_a_file_are_printed_together() {
     let objects = session.run(&request, &()).unwrap().objects;
     let names: Vec<_> = objects.iter().map(|object| object.name.as_str()).collect();
     assert_eq!(names, ["Block", "Disc", "Turned block"]);
-    let mut settings = FdmSettings::default();
+    let mut settings = Settings::default();
     coarse(&mut settings);
     settings.process.infill_density = 1.0;
     session.run(&ChangeSettings { settings }, &()).unwrap();
@@ -289,7 +289,7 @@ fn the_objects_of_a_file_are_printed_together() {
 
 #[test]
 fn a_saved_job_gives_the_same_text() {
-    let mut settings = FdmSettings::default();
+    let mut settings = Settings::default();
     coarse(&mut settings);
     let (mut first, object) = session(STEP, settings);
     let expected = write(&mut first, object);
@@ -308,7 +308,7 @@ fn a_saved_job_gives_the_same_text() {
 
 #[test]
 fn inspecting_does_not_change_the_result() {
-    let (mut session, object) = session(CUBE, FdmSettings::default());
+    let (mut session, object) = session(CUBE, Settings::default());
     let found = session.run(&InspectObject { object }, &()).unwrap();
     assert_eq!((found.volume_mm3, found.triangles), (Some(8000.0), 12));
     assert_eq!(session.run(&SaveJob {}, &()).unwrap().objects.len(), 1);

@@ -142,7 +142,7 @@ impl Browser {
             Wanted::Settings => input.set_accept(".json,application/json"),
             Wanted::Files => {
                 input.set_accept(
-                    ".stl,.3mf,.ply,.xyz,.xyzn,.pts,.asc,.txt,.csv,.json,image/jpeg,image/png",
+                    ".stl,.3mf,.svg,.dxf,.ply,.xyz,.xyzn,.pts,.asc,.txt,.csv,.json,image/jpeg,image/png",
                 );
                 input.set_multiple(true);
             }

@@ -319,8 +319,7 @@ impl Alternative {
         trial.history.apply(Command::Place(placements))?;
         let summary = trial.run(&PlanObjects::default(), monitor)?;
         let plan = trial.find_plan(summary.plan)?;
-        let diameter = plan.settings.material.filament_diameter_mm;
-        let report = report(&plan.verify(&trial.tolerance)?, diameter);
+        let report = report(&plan.verify(&trial.tolerance)?, &plan.settings);
         let supports = report.deposits.iter();
         let supports = supports.filter(|deposit| deposit.role == Role::Support);
         Ok(Needs {

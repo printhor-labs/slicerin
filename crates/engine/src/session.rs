@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use slicerin_cam::monitor::Monitor;
-use slicerin_fdm::FdmSettings;
-use slicerin_kernel::Tolerance;
-use slicerin_motion::{Program, Verified, verify};
+use slicerin_kernel::{Tolerance, Vec3};
+use slicerin_motion::{Machine, Program, Verified, verify};
 
 use crate::document::{Document, Form, History, ObjectId};
 use crate::error::OperationError;
@@ -13,6 +12,7 @@ use crate::operations::{Effect, Occurrence, Operation, PlanId, materials};
 use crate::recipe::{
     ReadyFile, ReadyPart, ReadyScan, ReadySurface, Smoothed, pack_scan, pack_smooth,
 };
+use crate::settings::Settings;
 use crate::stages::{StageFile, motion_files};
 
 /// A document, its history and the latest plan. It has no user interface and touches no
@@ -39,9 +39,16 @@ pub struct Session {
 pub(crate) struct Plan {
     pub id: PlanId,
     pub program: Program,
-    pub settings: FdmSettings,
-    /// The top of each layer, in mm.
+    pub settings: Settings,
+    /// What the program is for, with the material in it.
+    pub machine: Machine,
+    /// The height of each layer in the program, in mm, in the order in which they are made: upwards
+    /// for a print, and downwards for a machine that removes material.
     pub tops: Vec<f64>,
+    /// Height of the origin of the program above the bed, in mm.
+    pub lift: f64,
+    /// Where the G-code has its origin, in the coordinates of the program.
+    pub origin: Vec3,
     /// All its diagnostics.
     pub occurrences: Vec<Occurrence>,
 }
@@ -57,8 +64,7 @@ impl Plan {
 
     /// Checks that the program is safe for its machine.
     pub fn verify(&self, tolerance: &Tolerance) -> Result<Verified<'_>, OperationError> {
-        let machine = self.settings.machine();
-        verify(&self.program, &machine, tolerance).map_err(OperationError::Unsafe)
+        verify(&self.program, &self.machine, tolerance).map_err(OperationError::Unsafe)
     }
 }
 
@@ -85,7 +91,7 @@ impl Session {
     }
 
     /// The current settings.
-    pub fn settings(&self) -> &FdmSettings {
+    pub fn settings(&self) -> &Settings {
         &self.document().settings
     }
 

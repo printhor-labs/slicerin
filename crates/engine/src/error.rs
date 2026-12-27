@@ -1,10 +1,13 @@
 //! Why an operation is not possible.
 
 use slicerin_cam::planar::LayerError;
-use slicerin_fdm::{InvalidSetting, PlanError};
+use slicerin_cam::settings::InvalidSetting;
+use slicerin_cut::CutError;
+use slicerin_fdm::PlanError;
 use slicerin_formats::ImportError;
 use slicerin_gcode::WriteError;
 use slicerin_kernel::{RegionError, SolidError};
+use slicerin_mill::MillError;
 use slicerin_motion::Problem;
 use slicerin_reconstruct::ReconstructError;
 use thiserror::Error;
@@ -174,6 +177,9 @@ pub enum OperationError {
     /// The file is a drawing, which has no volume.
     #[error("the model is a drawing, which has no layers")]
     NotSolid,
+    /// A drawing has nothing to cut.
+    #[error("the drawing has no closed outlines and no lines that can be used")]
+    EmptyDrawing,
     /// The object cannot be scaled or turned like this.
     #[error("the object cannot be placed like this: {0}")]
     Placement(#[from] SolidError),
@@ -274,6 +280,12 @@ pub enum OperationError {
     /// The object cannot be printed.
     #[error(transparent)]
     Plan(#[from] PlanError),
+    /// The objects cannot be cut with a laser.
+    #[error(transparent)]
+    Cut(#[from] CutError),
+    /// The objects cannot be milled.
+    #[error(transparent)]
+    Mill(#[from] MillError),
     /// The program is not safe for the machine.
     #[error("the program is not safe: {}", first(.0))]
     Unsafe(Vec<Problem>),

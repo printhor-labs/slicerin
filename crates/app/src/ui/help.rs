@@ -6,11 +6,21 @@ use crate::language::tr;
 use crate::theme;
 
 /// The instructions of a card, by its title.
-const HELP: [(&str, &str); 12] = [
+const HELP: [(&str, &str); 13] = [
+    (
+        "Kind of machine",
+        "1. Choose what you have: a printer, a laser or a milling machine. The next pages then show its \
+         settings. Those of the others are kept.\n\
+         2. A laser follows the lines of an SVG or DXF drawing, or the outline of a flat part.\n\
+         3. A milling machine with three axes only reaches a part from above. The space below \
+         something that hangs over stays full.\n\
+         The program is checked before you get it, and after milling you see what is left of the \
+         material.",
+    ),
     (
         "Choose a model",
-        "1. Choose one or more 3MF, STL or PLY files, or drop them on the window. STL files have no \
-         units, so they are read as millimetres.\n\
+        "1. Choose one or more 3MF, STL or PLY files, or SVG or DXF drawings, or drop them on the \
+         window. STL files have no units, so they are read as millimetres.\n\
          2. Several files, or a 3MF file with several parts, are placed next to each other.\n\
          3. The points of a 3D scanner (PLY or XYZ) become a closed part. Open the scans from \
          several sides together, in the order in which they were taken and with at most 45° between \

@@ -6,7 +6,7 @@ use bytemuck::{Pod, Zeroable, cast_slice};
 use eframe::egui::{Color32, TextureId};
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu::{self, util::DeviceExt as _};
-use slicerin_engine::{MachineSettings, Moment, Point3, Preview, Rotation3, Vec3};
+use slicerin_engine::{Moment, Point3, Preview, Rotation3, Vec3, WorkSpace};
 
 use crate::theme;
 
@@ -78,7 +78,8 @@ pub struct BeadOptions {
     pub speeds: [f32; 2],
     /// Whether movements without material are visible.
     pub travels: bool,
-    /// Whether the parts are there in the place of the layers below the last one.
+    /// Whether the parts are there in the place of the layers below the last one. After milling, it is
+    /// what remains of the material, with all layers.
     pub shows_model: bool,
     /// What is done, if the user follows the path. The last layer ends there, and shows its
     /// movements without material.
@@ -93,7 +94,7 @@ pub struct BeadOptions {
 struct Uniforms {
     projection: [[f32; 4]; 4],
     light: [f32; 4],
-    kinds: [[f32; 4]; 10],
+    kinds: [[f32; 4]; 17],
     speeds: [[f32; 4]; 3],
     options: [f32; 4],
     top: [u32; 4],
@@ -240,7 +241,7 @@ impl Renderer {
         &mut self,
         size: [u32; 2],
         seen: &Seen,
-        machine: &MachineSettings,
+        machine: &WorkSpace,
         content: &Content,
     ) -> TextureId {
         let limit = self.state.device.limits().max_texture_dimension_2d;
@@ -313,7 +314,9 @@ impl Renderer {
                 },
                 Some(loaded),
             ) => {
-                pass.set_pipeline(&self.cut);
+                // What remains of the material is whole, and the path lies on it.
+                let is_whole = !preview.preview.remains.is_empty();
+                pass.set_pipeline(if is_whole { &self.part } else { &self.cut });
                 self.encode_shapes(&mut pass, models);
                 let [start, end] = pieces(&preview.preview, options);
                 if end > start {
@@ -342,13 +345,9 @@ impl Renderer {
     }
 
     /// Copies what changed to the graphics card. Returns whether there was something.
-    fn load(&mut self, machine: &MachineSettings, content: &Content) -> bool {
+    fn load(&mut self, machine: &WorkSpace, content: &Content) -> bool {
         let mut is_new = false;
-        let size = [
-            machine.bed_width_mm,
-            machine.bed_depth_mm,
-            machine.max_height_mm,
-        ];
+        let size = [machine.width, machine.depth, machine.height];
         if self.bed.as_ref().is_none_or(|(old, ..)| *old != size) {
             let lines = bed(size);
             let count = (lines.len() / 7) as u32;
@@ -592,6 +591,9 @@ fn uniforms(seen: &Seen, content: &Content) -> Uniforms {
 
 /// Whether the parts are visible below the last layer. Below the first one there is nothing.
 pub fn has_model(preview: &Preview, options: &BeadOptions) -> bool {
+    if !preview.remains.is_empty() {
+        return options.shows_model;
+    }
     options.shows_model && options.layers[1] > 0 && preview.floor(options.layers[1]) > 0.0
 }
 
@@ -634,8 +636,8 @@ pub const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
 
 /// The length of the arrows at the origin, in mm. It grows with the bed, so that they are as
 /// visible on a large machine as on a small one.
-pub fn axis_length(machine: &MachineSettings) -> f64 {
-    0.14 * machine.bed_width_mm.max(machine.bed_depth_mm)
+pub fn axis_length(machine: &WorkSpace) -> f64 {
+    0.14 * machine.width.max(machine.depth)
 }
 
 /// How many numbers describe a corner of an [`arrow`].

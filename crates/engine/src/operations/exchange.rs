@@ -11,7 +11,9 @@ use slicerin_cam::monitor::Monitor;
 use slicerin_formats::photo;
 use slicerin_formats::ply::{has_faces, is_ply};
 use slicerin_formats::three_mf::{self, Exported};
-use slicerin_formats::{Limits, NamedModel, import_3mf, import_cloud, import_ply, import_stl, stl};
+use slicerin_formats::{
+    Limits, NamedModel, dxf, import_3mf, import_cloud, import_ply, import_stl, stl, svg,
+};
 use slicerin_kernel::{Bounds2, Model, Point2, Point3, Tolerance};
 
 use super::modelling::{make, materials, recipe};
@@ -24,6 +26,7 @@ use crate::recipe::{
     ScanScale, Shape,
 };
 use crate::session::Session;
+use crate::sheet::read_drawing;
 
 /// The content of a file. In JSON, it is text in Base64.
 ///
@@ -52,9 +55,14 @@ const GAP: f64 = 5.0;
 /// How a ZIP archive starts, and so a 3MF file.
 const ZIP: &[u8] = b"PK\x03\x04";
 
-/// Adds the objects of an STL, 3MF or PLY file, the object that was scanned as points in a PLY or
+/// Adds the objects of an STL, 3MF or PLY file, an SVG or DXF drawing, the object that was scanned as points in a PLY or
 /// XYZ file, or the object that several photos show (JPEG or PNG). The unit of STL and PLY models
 /// is taken to be the millimetre.
+///
+/// A drawing in SVG or DXF becomes a plate of 3 mm, whose thickness changes with the scale along Z.
+/// A closed line inside another one is a hole. A laser follows the exact lines of the drawing: it cuts
+/// closed ones, draws open ones on the surface, and can engrave the areas that have a colour. After
+/// other changes than moving, scaling or turning it on the bed, it follows the outline of the part.
 ///
 /// Photos need the sheet of `make_photo_sheet` under the object. Give the first one here and the
 /// rest in `others`. They become an object with one step, `photos`.
@@ -105,8 +113,8 @@ pub struct NamedFile {
 impl Operation for ImportModel {
     type Response = ObjectList;
     const NAME: &'static str = "import_model";
-    const SUMMARY: &'static str = "Adds the objects of an STL, 3MF or PLY file, or an object from a scan (points in PLY or XYZ) \
-         or from photos (JPEG or PNG).";
+    const SUMMARY: &'static str = "Adds the objects of an STL, 3MF or PLY file, a drawing (SVG or DXF), or an object from a scan \
+         (points in PLY or XYZ) or from photos (JPEG or PNG).";
     const EFFECT: Effect = Effect::Undoable;
     const IS_IDEMPOTENT: bool = false;
 
@@ -219,13 +227,12 @@ impl Operation for ExportModel {
         if ids.is_empty() {
             return Err(OperationError::NoObjects);
         }
-        let machine = &document.settings.machine;
+        let room = document.settings.work_space();
         let mut parts = Vec::with_capacity(ids.len());
         for id in &ids {
             let placed = document.object(*id)?;
             let solid = placed.solid(&session.tolerance)?;
-            let (width, depth) = (machine.bed_width_mm, machine.bed_depth_mm);
-            let origin = placed.placement.origin(&solid, width, depth);
+            let origin = placed.placement.origin(&solid, room.width, room.depth);
             parts.push((&placed.object.title, solid, Point3::ORIGIN - origin));
         }
         let triangles = parts
@@ -261,10 +268,17 @@ pub fn is_photo(bytes: &[u8]) -> bool {
     photo::is_photo(bytes)
 }
 
+/// Whether a file has a drawing, as far as its first bytes tell.
+pub fn is_drawing(bytes: &[u8]) -> bool {
+    svg::is_svg(bytes) || dxf::is_dxf(bytes)
+}
+
 /// Whether a file has the points of a scan, and no surface.
 pub fn is_scan(name: &str, bytes: &[u8]) -> bool {
     if is_ply(bytes) {
         !has_faces(bytes)
+    } else if is_drawing(bytes) {
+        false
     } else {
         has_list_name(name)
     }
@@ -488,6 +502,9 @@ pub(crate) fn read_model(
     bytes: &[u8],
     tolerance: &Tolerance,
 ) -> Result<Vec<Object>, OperationError> {
+    if is_drawing(bytes) {
+        return Ok(vec![read_drawing(name, bytes, tolerance)?]);
+    }
     let limits = Limits::default();
     let models = if bytes.starts_with(ZIP) {
         import_3mf(bytes, &limits, tolerance)?
@@ -525,6 +542,7 @@ pub(crate) fn read_model(
                 solid,
                 repairs: imported.repairs,
                 turned: Turned::default(),
+                outlines: None,
             })
         },
     );

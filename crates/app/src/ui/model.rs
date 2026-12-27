@@ -88,10 +88,11 @@ impl ModelPage {
                 .flatten();
             let opens = card(ui, "Choose a model", |ui| {
                 ui.label(tr(if cameras.has_app {
-                    "Open the parts to print: 3MF, STL or PLY files, or the points of a 3D scan."
+                    "Open the parts to make: 3MF, STL or PLY files, SVG or DXF drawings, or the points of a \
+                     3D scan."
                 } else {
-                    "Open the parts to print: 3MF, STL or PLY files, or the points of a 3D scan. You \
-                     can also drop them here."
+                    "Open the parts to make: 3MF, STL or PLY files, SVG or DXF drawings, or the points of a \
+                     3D scan. You can also drop them here."
                 }));
                 muted(
                     ui,
@@ -104,6 +105,7 @@ impl ModelPage {
             } else {
                 self.photos.show(ui, studio, cameras)
             };
+            super::choose_profile(ui, studio);
             shapes::create(ui, studio);
             return opens.then_some(ModelRequest::Open).or(asked);
         };
@@ -380,7 +382,7 @@ fn describe(ui: &mut Ui, part: &Part) {
         }
     }
     if !found.is_inside_machine {
-        let text = "The part is not entirely inside the printer. Move it, turn it or scale it.";
+        let text = "The part is not entirely inside the machine. Move it, turn it or scale it.";
         warning(ui, text);
     }
     for defect in &found.defects {

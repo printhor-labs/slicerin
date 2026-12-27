@@ -5,9 +5,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use slicerin_engine::{
-    ArrangeObjects, Bytes, ChangeSettings, FdmSettings, Gcode, GetSettings, JobFile, Monitor,
-    OpenJob, Operation, PlanObjects, PlanSummary, Report, Role, SaveJob, Session, Stage, StageFile,
-    WriteGcode, catalogue, stage_files,
+    ArrangeObjects, Bytes, ChangeSettings, Gcode, GetSettings, JobFile, Monitor, OpenJob,
+    Operation, PlanObjects, PlanSummary, Profile, Report, Role, SaveJob, Session, Settings, Stage,
+    StageFile, WriteGcode, catalogue, stage_files,
 };
 
 use crate::SliceArgs;
@@ -21,7 +21,7 @@ pub fn slice(args: &SliceArgs, output: &mut impl Write) -> Result<(), CommandErr
         open_job(&mut session, job, &args.files)?;
     } else {
         if let Some(path) = &args.settings {
-            let settings: FdmSettings = read_json(path)?;
+            let settings: Settings = read_json(path)?;
             session.run(&ChangeSettings { settings }, &())?;
         }
         if import_all(&mut session, &args.files)? > 1 {
@@ -164,9 +164,17 @@ fn describe(
 ) -> Result<(), CommandError> {
     let minutes = (report.duration_s / 60.0).round();
     writeln!(output, "layers     {}", planned.layers)?;
-    writeln!(output, "time       about {minutes} min, without heating")?;
-    writeln!(output, "filament   {:.3} m", report.filament_mm / 1000.0)?;
-    writeln!(output, "volume     {:.1} mm³", report.volume_mm3)?;
+    let is_print = planned.profile == Profile::Printer;
+    if is_print {
+        writeln!(output, "time       about {minutes} min, without heating")?;
+        writeln!(output, "filament   {:.3} m", report.filament_mm / 1000.0)?;
+        writeln!(output, "volume     {:.1} mm³", report.volume_mm3)?;
+    } else {
+        writeln!(output, "time       about {:.0} s", report.duration_s)?;
+    }
+    if planned.profile == Profile::Mill {
+        writeln!(output, "removed    {:.1} mm³", report.removed_mm3)?;
+    }
     for deposit in &report.deposits {
         let name = match deposit.role {
             Role::OuterWall => "outer wall",
@@ -178,8 +186,19 @@ fn describe(
             Role::Support => "supports",
             Role::Brim => "brim",
             Role::PrimeLine => "prime line",
+            Role::Cut => "cuts",
+            Role::Engrave => "engraving",
+            Role::Score => "lines",
+            Role::Rough => "roughing",
+            Role::Finish => "finish",
+            Role::Drill => "drilling",
+            Role::Entry => "entries",
         };
-        writeln!(output, "  {name:<13}{:.1} mm³", deposit.volume_mm3)?;
+        if is_print {
+            writeln!(output, "  {name:<13}{:.1} mm³", deposit.volume_mm3)?;
+        } else {
+            writeln!(output, "  {name:<13}{:.2} m", deposit.length_mm / 1000.0)?;
+        }
     }
     writeln!(output, "travel     {:.1} m", report.travel_mm / 1000.0)?;
     Ok(())

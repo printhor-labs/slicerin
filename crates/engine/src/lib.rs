@@ -30,6 +30,8 @@ mod operations;
 mod placement;
 mod recipe;
 mod session;
+mod settings;
+mod sheet;
 mod stages;
 mod view;
 
@@ -51,7 +53,7 @@ pub use operations::{
     RemoveObject, RenameObject, RepairSummary, Report, SaveJob, SectionObject, SectionSummary,
     SettingsResponse, Side, SmallPicture, SplitObject, StepChange, StepSummary,
     SuggestOrientations, Suggestions, TurnObject, UndoChange, VerifyPlan, WriteGcode, catalogue,
-    check_looks, is_photo, is_scan, look_at_frame, look_at_photo,
+    check_looks, is_drawing, is_photo, is_scan, look_at_frame, look_at_photo,
 };
 pub use placement::Placement;
 pub use recipe::{
@@ -61,18 +63,24 @@ pub use recipe::{
     ScanScale, ScanSummary, Shape, Step, TextureName, TextureSide, Turn, scan_surface,
 };
 pub use session::Session;
+pub use settings::{Profile, Settings, WorkSpace};
 pub use slicerin_cam::monitor::{
     Diagnostic, DiagnosticCode, Evidence, FloatingPiece, Monitor, Severity, Stage,
 };
+pub use slicerin_cam::settings::InvalidSetting;
+pub use slicerin_cut::{CutProcess, CutSettings, Filled, LaserMachine, SheetSettings};
 pub use slicerin_fdm::{
-    FdmSettings, Firmware, InfillPattern, InvalidSetting, MachineSettings, MaterialSettings,
-    PrimeLine, ProcessSettings, Seam,
+    Firmware, InfillPattern, MachineSettings, MaterialSettings, PrimeLine, ProcessSettings, Seam,
 };
 // A host carries the bytes between it and the printer.
 pub use slicerin_gcode::{Outcome, RehearsalError, Stream, StreamState};
 // Hosts that draw or let the user point at something need some geometry.
 pub use slicerin_kernel::{
     Affine3, Bounds3, InfiniteLine, Intersection, Plane, Point2, Point3, Rotation3, Vec3,
+};
+pub use slicerin_mill::{
+    CutterSettings, DrillSettings, FinishPattern, FinisherSettings, MillMachine, MillProcess,
+    MillSettings, StockSettings, WorkOrigin,
 };
 pub use slicerin_motion::{Clock, Instant, Role};
 pub use stages::{StageFile, stage_files};

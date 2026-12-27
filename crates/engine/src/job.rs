@@ -2,11 +2,11 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use slicerin_fdm::FdmSettings;
 
 use crate::document::{ObjectId, Origin, Placed};
 use crate::placement::Placement;
 use crate::recipe::{FileReference, ModelReference, Recipe};
+use crate::settings::Settings;
 
 /// Everything needed to repeat a job, except for the files of models, which are only referred to.
 ///
@@ -20,7 +20,7 @@ pub struct JobFile {
     pub objects: Vec<JobObject>,
     /// The settings.
     #[serde(default)]
-    pub settings: FdmSettings,
+    pub settings: Settings,
 }
 
 /// An object of a job: either one of a file, or one with a recipe.

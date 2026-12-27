@@ -6,6 +6,7 @@ use crate::primitives::{Bounds2, Point2};
 const LEAF_SIZE: usize = 8;
 
 /// A group of boxes. Its children, if any, are at `2 i + 1` and `2 i + 2`.
+#[derive(Debug)]
 struct Node {
     bounds: Bounds2,
     first: usize,
@@ -24,6 +25,7 @@ struct Node {
 /// - [Bounding volume hierarchy](https://en.wikipedia.org/wiki/Bounding_volume_hierarchy)
 /// - I. Kamel and C. Faloutsos (1993), *On Packing R-trees*,
 ///   [doi:10.1145/170088.170403](https://doi.org/10.1145/170088.170403)
+#[derive(Debug)]
 struct Hierarchy {
     nodes: Vec<Node>,
     first_leaf: usize,
@@ -91,6 +93,39 @@ impl Hierarchy {
         let Node { first, last, .. } = self.nodes[node];
         let boxes = self.boxes[first..last].iter();
         (node >= self.first_leaf).then(|| boxes.map(|(bounds, i)| (*bounds, *i as usize)))
+    }
+}
+
+/// Boxes, to find those that touch another one.
+#[derive(Debug)]
+pub(crate) struct BoxTree(Hierarchy);
+
+impl BoxTree {
+    /// Returns `None` without boxes.
+    pub fn new(boxes: &[Bounds2]) -> Option<Self> {
+        Hierarchy::new(boxes).map(Self)
+    }
+
+    /// Calls `visit` with the position of each box that overlaps or touches another one.
+    ///
+    /// # References
+    ///
+    /// - [Bounding volume hierarchy](https://en.wikipedia.org/wiki/Bounding_volume_hierarchy)
+    pub fn touching(&self, bounds: Bounds2, mut visit: impl FnMut(usize)) {
+        self.descend(0, bounds, &mut visit);
+    }
+
+    fn descend(&self, node: usize, bounds: Bounds2, visit: &mut impl FnMut(usize)) {
+        if !self.0.nodes[node].bounds.intersects(bounds) {
+            return;
+        }
+        if let Some(leaf) = self.0.leaf(node) {
+            let found = leaf.filter(|(other, _)| other.intersects(bounds));
+            found.for_each(|(_, index)| visit(index));
+        } else {
+            self.descend(2 * node + 1, bounds, visit);
+            self.descend(2 * node + 2, bounds, visit);
+        }
     }
 }
 

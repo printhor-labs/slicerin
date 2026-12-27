@@ -66,7 +66,7 @@ mod solid_tests;
 mod testing;
 
 pub use boolean::{HatchLine, Measured, Note, NoteKind, RegionError, Resolved};
-pub use distance::{MiddleLine, Outline, Stretch};
+pub use distance::{MiddleLine, NearSurface, Outline, Stretch, SurfacePoint};
 pub use geometry::{
     Arc2, Arc3, Assembled, Bezier, Curve, Curve2, Curve3, Defect, FittedPath, InvalidNurbs,
     InvalidPath, Line, Mesh, Model, Nurbs, NurbsSurface, PackedSolid, Part, Path2, PlanarCurve,
@@ -76,8 +76,8 @@ pub use kinematics::{
     Certificate, KinematicsError, Leg, MotionLimits, Phase, SpeedPlan, plan_speed,
 };
 pub use morphology::{
-    Approximated, CurveOffset, Deformation, EdgeKind, FaceSpot, Finish, Join, Lattice, LatticeKind,
-    SharpLine, SolidFace, Sweep, Thread,
+    Approximated, Bite, CurveOffset, Cutter, CutterSurface, Deformation, EdgeKind, FaceSpot,
+    Finish, HeightField, Join, Lattice, LatticeKind, SharpLine, SolidFace, Sweep, Thread,
 };
 pub use numeric::{Exact, Interval, Orientation};
 pub use primitives::{

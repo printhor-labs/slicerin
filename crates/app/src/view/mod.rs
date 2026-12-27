@@ -7,9 +7,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, CursorIcon, PointerButton, Rect, Response, Sense, Ui, pos2, vec2};
 use eframe::egui_wgpu::RenderState;
-use slicerin_engine::{
-    Bounds3, InfiniteLine, Intersection, MachineSettings, Point3, Severity, Vec3,
-};
+use slicerin_engine::{Bounds3, InfiniteLine, Intersection, Point3, Severity, Vec3, WorkSpace};
 
 use crate::job::Sliced;
 use crate::language::tr;
@@ -22,6 +20,8 @@ use render::{AXES, Content, Renderer, Seen, Shape, axis_length, has_model};
 /// The scene and how the user looks at it.
 pub struct View {
     camera: Option<Camera>,
+    /// The machine that the camera looked at.
+    machine: Option<WorkSpace>,
     renderer: Option<Renderer>,
     /// The selected part follows the pointer.
     drag: Option<Drag>,
@@ -87,6 +87,7 @@ impl View {
     pub fn new(state: Option<&RenderState>) -> Self {
         Self {
             camera: None,
+            machine: None,
             renderer: state.map(Renderer::new),
             drag: None,
             is_choosing_face: false,
@@ -127,18 +128,20 @@ impl View {
     ) -> (Response, Option<OccurrenceId>) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Image, true, tr("Scene of the printer"))
+            egui::WidgetInfo::labeled(egui::Role::Image, true, tr("Scene of the machine"))
         });
         let is_drawn = layers.is_some();
         ui.ctx().accesskit_node_builder(response.id, |node| {
             node.set_description(describe(studio, layers));
         });
-        if self.camera.is_none() {
+        let machine = studio.settings().work_space();
+        // The parts are in the middle of the bed, so with another bed they are somewhere else.
+        if self.machine.replace(machine) != Some(machine) {
             self.fit(studio);
         }
         self.use_keys(ui, &response);
         self.interact(ui, &response, studio, !is_drawn);
-        let machine = studio.settings().machine;
+        let machine = studio.settings().work_space();
         let content = match layers {
             Some(Layers {
                 sliced, options, ..
@@ -200,7 +203,7 @@ impl View {
     }
 
     /// Writes the names of the axes next to the tips of their arrows.
-    fn name_axes(&self, ui: &Ui, rect: Rect, machine: &MachineSettings) {
+    fn name_axes(&self, ui: &Ui, rect: Rect, machine: &WorkSpace) {
         let Some(camera) = &self.camera else { return };
         let painter = ui.painter().with_clip_rect(rect);
         let names = ["X", "Y", "Z"].into_iter().zip(theme::AXES);
@@ -283,7 +286,7 @@ impl View {
     }
 
     /// What is drawn of all parts.
-    fn shapes(&self, studio: &Studio, machine: &MachineSettings) -> Vec<Shape> {
+    fn shapes(&self, studio: &Studio, machine: &WorkSpace) -> Vec<Shape> {
         let selected = studio.part().map(|part| part.summary.object);
         let shapes = studio.parts().iter().map(|part| {
             let is_selected = Some(part.summary.object) == selected;
@@ -301,7 +304,7 @@ impl View {
     }
 
     /// Where the origin of a part is, also while it is being moved.
-    fn place(&self, part: &Part, is_selected: bool, machine: &MachineSettings) -> Point3 {
+    fn place(&self, part: &Part, is_selected: bool, machine: &WorkSpace) -> Point3 {
         let drag = self.drag.filter(|_| is_selected);
         let offset = drag.map_or(part.summary.placement.offset_mm, |drag| drag.offset);
         on_bed(machine, offset)
@@ -320,7 +323,7 @@ impl View {
             camera.ray(point, aspect(rect))
         };
         self.is_choosing_face &= can_edit && studio.part().is_some();
-        let machine = studio.settings().machine;
+        let machine = studio.settings().work_space();
         // The nearest part below the pointer.
         let hit = |studio: &Studio, at| {
             let ray = ray(at);
@@ -443,7 +446,7 @@ fn describe(studio: &Studio, layers: Option<Layers>) -> String {
         return tr(&format!("layers {first} to {last} of {count}"));
     }
     if studio.parts().is_empty() {
-        return tr("the empty bed of the printer");
+        return tr("the empty bed of the machine");
     }
     let parts = studio.parts().iter().map(|part| {
         let name = &part.summary.name;
@@ -463,8 +466,8 @@ fn aspect(rect: Rect) -> f64 {
 
 /// A ball around what matters: the parts, or the bed.
 fn room(studio: &Studio) -> (Point3, f64) {
-    let machine = studio.settings().machine;
-    let [x, y] = [machine.bed_width_mm / 2.0, machine.bed_depth_mm / 2.0];
+    let machine = studio.settings().work_space();
+    let [x, y] = [machine.width / 2.0, machine.depth / 2.0];
     let boxes = studio.parts().iter().map(|part| {
         let [dx, dy] = part.summary.placement.offset_mm;
         let [width, depth, height] = part.measurements.size_mm;
@@ -504,4 +507,30 @@ fn pick(part: &Part, place: Point3, ray: InfiniteLine<Point3>) -> Option<Hit> {
         point: ray.point_at(position),
         normal,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use slicerin_engine::{Profile, Settings};
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    use super::*;
+
+    #[test]
+    fn another_machine_stays_in_view() {
+        let context = egui::Context::default();
+        let (mut view, mut studio) = (View::new(None), Studio::new(Settings::default()));
+        for profile in Profile::ALL {
+            studio.draft.profile = profile;
+            studio.commit_draft();
+            let mut output = context.run_ui(egui::RawInput::default(), |ui| {
+                view.show(ui, &mut studio, None);
+            });
+            output.textures_delta.clear(); // Nothing is drawn here.
+            let bed = on_bed(&studio.settings().work_space(), [0.0, 0.0]);
+            let [x, y] = view.camera.unwrap().project(bed, 1.0).unwrap();
+            assert!(x.abs() < 0.01 && y.abs() < 0.01, "{profile:?}: {x} {y}");
+        }
+    }
 }

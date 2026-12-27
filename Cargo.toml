@@ -10,11 +10,13 @@ publish = false
 
 [workspace.dependencies]
 slicerin-cam = { path = "crates/cam" }
+slicerin-cut = { path = "crates/cut" }
 slicerin-engine = { path = "crates/engine" }
 slicerin-fdm = { path = "crates/fdm" }
 slicerin-formats = { path = "crates/formats" }
 slicerin-gcode = { path = "crates/gcode" }
 slicerin-kernel = { path = "crates/kernel" }
+slicerin-mill = { path = "crates/mill" }
 slicerin-motion = { path = "crates/motion" }
 slicerin-reconstruct = { path = "crates/reconstruct" }
 

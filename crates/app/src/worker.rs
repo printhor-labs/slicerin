@@ -430,10 +430,14 @@ fn read_job(message: &Array) -> Option<Job> {
 /// Where the diagnostics are in the message with a result, after what [`read_result`] reads first.
 const OCCURRENCES: u32 = 9;
 
+/// Where what is left of the material is.
+const REMAINS: u32 = 10;
+
 fn read_result(message: &Array) -> Option<Sliced> {
     let gcode: Uint8Array = message.get(3).dyn_into().ok()?;
     let pieces: Float32Array = message.get(4).dyn_into().ok()?;
     let layers: Uint32Array = message.get(5).dyn_into().ok()?;
+    let remains: Float32Array = message.get(REMAINS).dyn_into().ok()?;
     let [movements, changes, instants] = [6, 7, 8].map(|index| message.get(index));
     let movements = read_records(movements, |[pieces, start, end, distance, before, last]| {
         Movement {
@@ -444,12 +448,28 @@ fn read_result(message: &Array) -> Option<Sliced> {
             lines: [before as u32, last as u32],
         }
     });
-    let changes = read_records(changes, |[count, time, fan, nozzle_c, bed_c, retracted]| {
+    let changes = read_records(changes, |record| {
+        let [
+            count,
+            time,
+            fan,
+            nozzle_c,
+            bed_c,
+            retracted,
+            beam,
+            rpm,
+            tool,
+            coolant,
+        ] = record;
         let tools = Tools {
             fan,
             nozzle_c,
             bed_c,
             is_retracted: retracted != 0.0,
+            has_beam: beam != 0.0,
+            spindle_rpm: rpm,
+            tool: tool as u32,
+            has_coolant: coolant != 0.0,
         };
         Change {
             movements: count as u32,
@@ -473,6 +493,7 @@ fn read_result(message: &Array) -> Option<Sliced> {
             clock: Clock {
                 instants: instants?,
             },
+            remains: remains.to_vec(),
         },
         gcode: gcode.to_vec(),
     })
@@ -611,7 +632,7 @@ fn send_result(
                  time,
                  tools,
              }| {
-                let retracted = f64::from(u8::from(tools.is_retracted));
+                let flag = |is_on: bool| f64::from(u8::from(is_on));
                 let count = f64::from(*movements);
                 [
                     count,
@@ -619,7 +640,11 @@ fn send_result(
                     tools.fan,
                     tools.nozzle_c,
                     tools.bed_c,
-                    retracted,
+                    flag(tools.is_retracted),
+                    flag(tools.has_beam),
+                    tools.spindle_rpm,
+                    f64::from(tools.tool),
+                    flag(tools.has_coolant),
                 ]
             },
         ),
@@ -631,6 +656,9 @@ fn send_result(
         message.push(&list);
     }
     message.push(&occurrences.into());
+    let remains = Float32Array::from(&preview.remains[..]);
+    buffers.push(&remains.buffer());
+    message.push(&remains);
     scope.post_message_with_transfer(&message, &buffers)
 }
 

@@ -442,6 +442,7 @@ pub(super) fn make(
         solid,
         repairs: Repairs::default(),
         turned: Turned::default(),
+        outlines: None,
     };
     Ok((object, steps.collect()))
 }
@@ -863,6 +864,7 @@ impl Operation for CopyObject {
             let mut trial = session.clone();
             let standing = Object {
                 solid,
+                outlines: None,
                 ..object.clone()
             };
             let id = add(&mut trial, standing)?;

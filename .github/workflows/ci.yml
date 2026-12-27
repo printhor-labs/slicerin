@@ -48,7 +48,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen@0.2.130
-      - run: cargo test --locked -p slicerin-app -p slicerin-cam -p slicerin-engine -p slicerin-fdm -p slicerin-formats -p slicerin-gcode -p slicerin-kernel -p slicerin-mcp -p slicerin-motion -p slicerin-reconstruct -p slicerin-tests --target wasm32-unknown-unknown
+      - run: cargo test --locked -p slicerin-app -p slicerin-cam -p slicerin-cut -p slicerin-engine -p slicerin-fdm -p slicerin-formats -p slicerin-gcode -p slicerin-kernel -p slicerin-mcp -p slicerin-mill -p slicerin-motion -p slicerin-reconstruct -p slicerin-tests --target wasm32-unknown-unknown
 
   # The time and memory of slicing in wasm must stay within the budgets of
   # docs/decisions/0008-performance.md, and for scans of 0013-point-clouds.md.

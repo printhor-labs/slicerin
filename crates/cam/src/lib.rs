@@ -4,4 +4,6 @@
 //! example, at which heights a solid is cut.
 
 pub mod monitor;
+pub mod outline;
 pub mod planar;
+pub mod settings;

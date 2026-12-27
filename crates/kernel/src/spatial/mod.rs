@@ -5,8 +5,10 @@
 
 mod hierarchy;
 mod nearest;
+mod space_tree;
 mod weld;
 
-pub(crate) use hierarchy::{overlapping_between, overlapping_pairs};
+pub(crate) use hierarchy::{BoxTree, overlapping_between, overlapping_pairs};
 pub use nearest::{Near, PointTree};
+pub(crate) use space_tree::SpaceTree;
 pub(crate) use weld::weld;

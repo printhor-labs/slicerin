@@ -49,6 +49,32 @@ impl<const N: usize> SmoothPart<N> {
         )
     }
 
+    /// A certified bound of the length, in mm: the parameter goes from 0 to 1, so the curve is not longer
+    /// than its largest derivative.
+    ///
+    /// # References
+    ///
+    /// - [Arc length](https://en.wikipedia.org/wiki/Arc_length)
+    pub fn longest(&self) -> f64 {
+        let lightest = self
+            .weight
+            .as_ref()
+            .map_or(1.0, |weight| weight.range().low());
+        if lightest <= 0.0 {
+            return f64::INFINITY;
+        }
+        let lightest = Interval::point(lightest);
+        let square = |x: Interval| x.times(&x);
+        let sides = self.scaled_derivative();
+        let sides = sides.map(|side| square(Interval::point(side.range().magnitude())));
+        let sum = sides
+            .iter()
+            .fold(Interval::point(0.0), |sum, side| sum.plus(side));
+        // The derivative of `x / w` is `(x' w - x w') / w²`.
+        let speed = Interval::point(sum.high().sqrt().next_up());
+        speed.over(&square(lightest)).high()
+    }
+
     /// The control points of a part of a B-spline, from its polar form: the point
     /// `i` of a part of degree `n` is `f(a, …, a, b, …, b)`, with `n - i` times the
     /// start `a` and `i` times the end `b`.

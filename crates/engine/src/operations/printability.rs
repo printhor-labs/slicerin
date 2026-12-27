@@ -4,13 +4,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Monitor;
 use slicerin_cam::planar;
-use slicerin_kernel::{Frame, MiddleLine, Vec3};
+use slicerin_kernel::{Frame, MiddleLine, Solid, Vec3};
 
 use super::advice::Orientation;
 use super::{Effect, InspectObject, Operation};
 use crate::document::ObjectId;
 use crate::error::OperationError;
 use crate::session::Session;
+use crate::settings::Profile;
 
 /// The most layers that are looked at.
 const MOST_LAYERS: usize = 200;
@@ -18,8 +19,8 @@ const MOST_LAYERS: usize = 200;
 /// Share of the box around an object that must touch the bed.
 const SMALL_CONTACT: f64 = 0.02;
 
-/// Looks for what would make the print of an object fail, as it stands now and with the present
-/// settings. Nothing is planned, so it is quick.
+/// Looks for what would make the print of an object fail, or its cut with a laser or a milling cutter,
+/// as it stands now and with the present settings. Nothing is planned, so it is quick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckObject {
@@ -64,6 +65,10 @@ pub enum PrintabilityName {
     Overhang,
     /// It touches the bed with very little area.
     SmallContact,
+    /// Surfaces are neither level nor vertical, which a laser cannot cut.
+    NotFlat,
+    /// Surfaces look down, where a cutter from above cannot go.
+    Undercut,
     /// A part of a scanned surface was not measured, so its form is a guess.
     Guessed,
 }
@@ -87,11 +92,23 @@ fn without_tips<P>(points: &[(P, f64)]) -> &[(P, f64)] {
     &points[..points.len() - last]
 }
 
+/// Area that is neither level nor vertical, in mm².
+fn leaning(solid: &Solid) -> f64 {
+    const LEVEL: f64 = 1e-3;
+    let areas = solid.mesh().corners().map(|[a, b, c]| {
+        let double = (b - a).cross(c - a);
+        let (up, area) = (double.z.abs(), double.norm());
+        let is_square = up <= LEVEL * area || up >= (1.0 - LEVEL) * area;
+        if is_square { 0.0 } else { area / 2.0 }
+    });
+    areas.sum()
+}
+
 impl Operation for CheckObject {
     type Response = Printability;
     const NAME: &'static str = "check_object";
-    const SUMMARY: &'static str = "Checks whether an object can be printed: closed surface, thin walls, overhangs, contact with the \
-         bed and size of the machine.";
+    const SUMMARY: &'static str = "Checks whether an object can be printed, cut or milled with the current profile: closed surface, thin walls, overhangs, \
+         contact with the bed and size of the machine.";
     const EFFECT: Effect = Effect::ReadOnly;
     const IS_IDEMPOTENT: bool = true;
 
@@ -130,70 +147,107 @@ impl Operation for CheckObject {
             );
         }
 
-        // Narrow places of the layers. The width of a line is what the process can make.
-        let width = settings.process.bead_width_mm;
-        let layers = planar::layers(solid, &settings.layer_heights())?;
-        let stride = layers.len().div_ceil(MOST_LAYERS).max(1);
-        let layers: Vec<_> = layers.into_iter().step_by(stride).collect();
-        let mut thinnest: Option<(f64, [f64; 3])> = None;
-        let sections = planar::slice(solid, &Frame::WORLD, &layers, &session.tolerance);
-        for (layer, section) in layers.iter().zip(sections) {
-            let lines = section?
-                .region
-                .middle_lines(width, width, session.tolerance.output);
-            // Shorter ones only come from the chords of curves.
-            let is_long = |line: &&MiddleLine| {
-                let next = line.points.iter().skip(1);
-                let sides = line.points.iter().zip(next).map(|(a, b)| a.0.distance(b.0));
-                sides.sum::<f64>() >= width
-            };
-            let walls = lines.iter().filter(is_long);
-            for (point, narrow) in walls.flat_map(|line| without_tips(&line.points)) {
-                if *narrow < 0.95 * width && thinnest.is_none_or(|(least, _)| *narrow < least) {
-                    thinnest = Some((*narrow, [point.x, point.y, layer.middle()]));
+        match settings.profile {
+            Profile::Printer => {
+                // Narrow places of the layers. The width of a line is what the process can make.
+                let width = settings.process.bead_width_mm;
+                let layers = planar::layers(solid, &settings.printer().layer_heights())?;
+                let stride = layers.len().div_ceil(MOST_LAYERS).max(1);
+                let layers: Vec<_> = layers.into_iter().step_by(stride).collect();
+                let mut thinnest: Option<(f64, [f64; 3])> = None;
+                let sections = planar::slice(solid, &Frame::WORLD, &layers, &session.tolerance);
+                for (layer, section) in layers.iter().zip(sections) {
+                    let lines =
+                        section?
+                            .region
+                            .middle_lines(width, width, session.tolerance.output);
+                    // Shorter ones only come from the chords of curves.
+                    let is_long = |line: &&MiddleLine| {
+                        let next = line.points.iter().skip(1);
+                        let sides = line.points.iter().zip(next).map(|(a, b)| a.0.distance(b.0));
+                        sides.sum::<f64>() >= width
+                    };
+                    let walls = lines.iter().filter(is_long);
+                    for (point, narrow) in walls.flat_map(|line| without_tips(&line.points)) {
+                        if *narrow < 0.95 * width
+                            && thinnest.is_none_or(|(least, _)| *narrow < least)
+                        {
+                            thinnest = Some((*narrow, [point.x, point.y, layer.middle()]));
+                        }
+                    }
+                }
+                if let Some((narrow, place)) = thinnest {
+                    add(
+                        Name::ThinWall,
+                        Some(narrow),
+                        Some(place),
+                        format!(
+                            "A wall is only {narrow:.2} mm thick, less than a line of {width} mm, so it may \
+                     be missing. Make it at least {:.1} mm thick.",
+                            2.0 * width
+                        ),
+                    );
+                }
+
+                let limit = libm::sin(settings.process.support_angle_deg.to_radians());
+                let touching = settings.process.first_layer_height_mm / 2.0;
+                let stand = Orientation::measure(solid, -Vec3::Z, limit, touching);
+                let size = measured.size_mm;
+                // A few overhanging triangles of a small hole do no harm.
+                if !settings.process.supports && stand.overhang > 10.0 * width * width {
+                    add(
+                        Name::Overhang,
+                        Some(stand.overhang),
+                        None,
+                        format!(
+                            "{:.0} mm² hang in the air. Small bridges may work. Otherwise turn it \
+                     (suggest_orientations), switch supports on, or change the form.",
+                            stand.overhang
+                        ),
+                    );
+                }
+                if stand.contact < SMALL_CONTACT * size[0] * size[1] {
+                    add(
+                        Name::SmallContact,
+                        Some(stand.contact),
+                        None,
+                        format!(
+                            "Only {:.1} mm² touch the bed, so it may come loose. Lay it on a flat side.",
+                            stand.contact
+                        ),
+                    );
                 }
             }
-        }
-        if let Some((narrow, place)) = thinnest {
-            add(
-                Name::ThinWall,
-                Some(narrow),
-                Some(place),
-                format!(
-                    "A wall is only {narrow:.2} mm thick, less than a line of {width} mm, so it may \
-                     be missing. Make it at least {:.1} mm thick.",
-                    2.0 * width
-                ),
-            );
-        }
-
-        let limit = libm::sin(settings.process.support_angle_deg.to_radians());
-        let touching = settings.process.first_layer_height_mm / 2.0;
-        let stand = Orientation::measure(solid, -Vec3::Z, limit, touching);
-        let size = measured.size_mm;
-        // A few overhanging triangles of a small hole do no harm.
-        if !settings.process.supports && stand.overhang > 10.0 * width * width {
-            add(
-                Name::Overhang,
-                Some(stand.overhang),
-                None,
-                format!(
-                    "{:.0} mm² hang in the air. Small bridges may work. Otherwise turn it \
-                     (suggest_orientations), switch supports on, or change the form.",
-                    stand.overhang
-                ),
-            );
-        }
-        if stand.contact < SMALL_CONTACT * size[0] * size[1] {
-            add(
-                Name::SmallContact,
-                Some(stand.contact),
-                None,
-                format!(
-                    "Only {:.1} mm² touch the bed, so it may come loose. Lay it on a flat side.",
-                    stand.contact
-                ),
-            );
+            Profile::Laser => {
+                let leaning = leaning(solid);
+                if leaning > 0.01 * solid.surface_area() {
+                    add(
+                        Name::NotFlat,
+                        Some(leaning),
+                        None,
+                        format!(
+                            "{leaning:.0} mm² are neither level nor vertical, but a laser cuts straight \
+                             down. It cuts the outline at half of the height."
+                        ),
+                    );
+                }
+            }
+            Profile::Mill => {
+                let stand = Orientation::measure(solid, -Vec3::Z, 0.01, 0.01);
+                if stand.overhang > 1.0 {
+                    add(
+                        Name::Undercut,
+                        Some(stand.overhang),
+                        None,
+                        format!(
+                            "{:.0} mm² look down, where a cutter from above cannot go, so material \
+                             stays below them. Turn the part, or divide it and mill the pieces from \
+                             both sides.",
+                            stand.overhang
+                        ),
+                    );
+                }
+            }
         }
         for scan in measured.scans.iter().filter(|scan| scan.guessed > 0.01) {
             add(

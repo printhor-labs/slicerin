@@ -10,6 +10,11 @@ use crate::primitives::{Point2, Vec2};
 /// when approximating its offset. Reached only next to a cusp.
 const MIN_PART: f64 = 1e-9;
 
+/// Longest part of a curve that counts as a corner, as a fraction of the tolerance. Next to an almost
+/// cusp the curve turns within much less than that, where rounding hides its direction, so no error
+/// could be proven. A corner instead of the part moves the offset by at most the length of the part.
+const CORNER: f64 = 1e-3;
+
 /// Speed, relative to the size of the curve, below which its direction is taken
 /// from the second derivative.
 const SINGULAR_SPEED: f64 = 1e-9;
@@ -65,7 +70,8 @@ impl Curve2 {
     /// proven to be at most `tolerance`.
     ///
     /// The result is a list because there is a gap where the direction jumps, at a
-    /// cusp or a corner of a NURBS. Where the curve turns more tightly than the
+    /// cusp or a corner of a NURBS. A curve that turns within a thousandth of the
+    /// tolerance has a corner there too. Where the curve turns more tightly than the
     /// distance, `κ d > 1`, the offset runs backwards and is closer to other parts
     /// of the curve. [`Region2::offset`](crate::Region2::offset) solves both.
     ///
@@ -186,8 +192,9 @@ where
             let expected = exact.at(from + u * width, width * 1e-3).point;
             candidate.point(u).is_close(expected, tolerance)
         });
+        let exact_part = part(from, to);
         let error = if seems_accurate {
-            offset_error(&part(from, to), distance, &candidate)
+            offset_error(&exact_part, distance, &candidate)
         } else {
             f64::INFINITY
         };
@@ -198,11 +205,11 @@ where
                 curve: Some(candidate.into()),
                 error,
             });
-        } else if width > MIN_PART {
+        } else if width > MIN_PART && exact_part.longest() > CORNER * tolerance {
             let middle = f64::midpoint(from, to);
             pending.extend([(middle, to), (from, middle)]);
         }
-        // Otherwise the direction jumps here, which leaves a gap.
+        // Otherwise the direction jumps here, or almost, which leaves a gap.
     }
     parts
 }
@@ -302,6 +309,27 @@ mod tests {
     }
 
     #[test]
+    fn an_almost_cusp_takes_few_parts() {
+        let points = [
+            (362.488_373_994_013_35, 46.116_007_043_194_01),
+            (260.852_445_027_530_9, 95.178_149_022_451_58),
+            (670.523_961_310_235_1, 992.865_256_185_005_6),
+            (490.761_943_681_802, 585.079_831_876_35),
+        ];
+        let bezier = Bezier::new(points.map(|(x, y)| Point2::new(x, y)));
+        let curve = Curve2::from(bezier);
+        let distance = -27.933_763_772_922_344;
+        let parts = curve.offset_parts(distance, 1e-3);
+        assert!(parts.len() < 200, "{} parts", parts.len());
+        // Almost everything is covered, and what is missing is too short to matter.
+        let gaps = parts.windows(2).map(|pair| [pair[0].to, pair[1].from]);
+        for [from, to] in gaps.filter(|[from, to]| from < to) {
+            let missing = SmoothPart::of_bezier(&bezier, from, to).longest();
+            assert!(missing < 1e-4, "{missing}");
+        }
+    }
+
+    #[test]
     fn coincident_control_points_still_have_a_direction() {
         let p = Point2::new;
         let start = Bezier::new([p(0.0, 0.0), p(0.0, 0.0), p(5.0, 5.0), p(10.0, 0.0)]);
@@ -327,12 +355,14 @@ mod tests {
 
         #[test]
         fn parts_cover_the_curve(curve in curve2(), distance in -50.0..50.0) {
-            let covered: f64 = curve
-                .offset_parts(distance, 1e-2)
-                .iter()
-                .map(|part| part.to - part.from)
-                .sum();
-            assert_close!(covered, 1.0, 1e-6);
+            let parts = curve.offset_parts(distance, 1e-2);
+            let ends = parts.iter().flat_map(|part| [part.from, part.to]);
+            let ends: Vec<f64> = [0.0].into_iter().chain(ends).chain([1.0]).collect();
+            // What is missing between them is too short to matter.
+            let gaps = ends.as_chunks::<2>().0.iter();
+            let gaps = gaps.filter_map(|[from, to]| curve.trim(*from, *to));
+            let missing: f64 = gaps.map(|gap| gap.length(1e-6)).sum();
+            assert_close!(missing, 0.0, 1e-4);
         }
     }
 }

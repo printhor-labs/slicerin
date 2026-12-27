@@ -6,14 +6,18 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Evidence, Monitor, Severity, Stage};
-use slicerin_fdm::{FdmInput, FdmPart, FdmSettings, LayerPlan, PlanError, Preparation};
-use slicerin_kernel::Point2;
-use slicerin_motion::Program;
+use slicerin_cut::{Sheet, SheetPart};
+use slicerin_fdm::{FdmInput, FdmPart, LayerPlan, PlanError, Preparation};
+use slicerin_kernel::{Affine2, Frame, Point2, Point3, Solid, Tolerance, Vec2, Vec3};
+use slicerin_mill::{MillInput, MillPart};
+use slicerin_motion::{Machine, Program};
 
 use super::{Effect, Operation};
-use crate::document::ObjectId;
+use crate::document::{ObjectId, Placed};
 use crate::error::OperationError;
 use crate::session::{Plan, Session};
+use crate::settings::{Profile, Settings, WorkSpace};
+use crate::sheet::flat;
 
 /// Identifies a plan. Only the latest one is kept, because plans are large.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -25,12 +29,13 @@ impl fmt::Display for PlanId {
     }
 }
 
-/// Plans how to print objects together, where they stand, with the current settings. Where
-/// they overlap, they become one.
+/// Plans how to print objects together, or how to cut or mill them, where they stand, with the
+/// current settings. The profile of the settings decides the machine. Where objects overlap, a
+/// printer and a milling machine make them as one.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanObjects {
-    /// The objects. Without any, all objects of the document are printed.
+    /// The objects. Without any, all objects of the document are used.
     #[serde(default)]
     pub objects: Vec<ObjectId>,
 }
@@ -40,7 +45,9 @@ pub struct PlanObjects {
 pub struct PlanSummary {
     /// Its identifier, for other operations.
     pub plan: PlanId,
-    /// Number of layers.
+    /// The kind of machine that it is for.
+    pub profile: Profile,
+    /// Number of layers of a print, or of levels that a laser or a cutter goes down.
     pub layers: usize,
     /// Number of movements and other steps.
     pub steps: usize,
@@ -235,7 +242,7 @@ impl Operation for PlanObjects {
     type Response = PlanSummary;
     const NAME: &'static str = "plan_objects";
     const SUMMARY: &'static str =
-        "Plans how to print objects where they stand, with the current settings.";
+        "Plans how to print, cut or mill objects where they stand, with the current settings.";
     const EFFECT: Effect = Effect::ReadOnly;
     const IS_IDEMPOTENT: bool = true;
 
@@ -246,9 +253,9 @@ impl Operation for PlanObjects {
     ) -> Result<PlanSummary, OperationError> {
         let collector = Collector::new(monitor);
         let prepared = prepare(self, session, &collector)?;
-        let program = prepared.plan_all(&collector)?;
+        let finished = prepared.plan_all(&collector)?;
         let diagnostics = collector.diagnostics.into_inner();
-        Ok(keep(session, &prepared, program, diagnostics))
+        Ok(keep(session, &prepared, finished, diagnostics))
     }
 }
 
@@ -260,30 +267,121 @@ impl Operation for PlanObjects {
 /// It is not an operation, because it only makes sense in a program that is running.
 #[derive(Debug)]
 pub struct PreparedPlan {
-    preparation: Preparation,
-    settings: FdmSettings,
+    process: Prepared,
+    settings: Settings,
+    tolerance: Tolerance,
     diagnostics: Vec<Diagnostic>,
 }
 
+/// What each kind of machine needs before it can plan.
+#[derive(Debug)]
+enum Prepared {
+    /// The layers can be planned one by one.
+    Print(Box<Preparation>),
+    /// The parts, and how high the highest one is. All is planned in the last step.
+    Cut { parts: Vec<SheetPart>, height: f64 },
+    /// The solids with their origins. All is planned in the last step.
+    Mill(Vec<(Solid, Point3)>),
+}
+
+/// What a planner makes, whatever the machine.
+struct Finished {
+    program: Program,
+    machine: Machine,
+    tops: Vec<f64>,
+    lift: f64,
+    origin: Vec3,
+}
+
 impl PreparedPlan {
-    /// Number of groups of layers.
+    /// Number of groups of layers. Without any, everything happens in
+    /// [`finish_plan`](Session::finish_plan).
     pub fn group_count(&self) -> usize {
-        self.preparation.group_count()
+        match &self.process {
+            Prepared::Print(preparation) => preparation.group_count(),
+            Prepared::Cut { .. } | Prepared::Mill(_) => 0,
+        }
     }
 
     /// Plans a group of layers. The result is only for
     /// [`finish_plan`](Session::finish_plan) of this same version of the program.
     pub fn plan_group(&self, group: usize) -> Result<Vec<u8>, OperationError> {
-        let layers = self.preparation.group(group);
+        let Prepared::Print(preparation) = &self.process else {
+            return Ok(Vec::new());
+        };
+        let layers = preparation.group(group);
         let first = layers.start;
-        let plans = self.preparation.plan_layers(layers, &|| true)?;
+        let plans = preparation.plan_layers(layers, &|| true)?;
         // Writing to memory only fails without memory.
         let written = postcard::to_allocvec(&plans);
         Ok(written.map_err(|_| PlanError::Missing { layer: first })?)
     }
 
-    fn plan_all(&self, monitor: &dyn Monitor) -> Result<Program, PlanError> {
-        slicerin_fdm::plan_prepared(&self.preparation, monitor)
+    fn plan_all(&self, monitor: &dyn Monitor) -> Result<Finished, OperationError> {
+        match &self.process {
+            Prepared::Print(preparation) => {
+                let program = slicerin_fdm::plan_prepared(preparation, monitor)?;
+                Ok(self.printed(preparation, program))
+            }
+            _ => self.plan_whole(monitor),
+        }
+    }
+
+    fn printed(&self, preparation: &Preparation, program: Program) -> Finished {
+        Finished {
+            program,
+            machine: self.settings.printer().machine(),
+            tops: preparation.tops().collect(),
+            lift: 0.0,
+            origin: Vec3::ZERO,
+        }
+    }
+
+    /// Plans what has no groups.
+    fn plan_whole(&self, monitor: &dyn Monitor) -> Result<Finished, OperationError> {
+        let tolerance = &self.tolerance;
+        match &self.process {
+            Prepared::Print(_) => self.plan_all(monitor),
+            Prepared::Cut { parts, height } => {
+                let settings = &self.settings.laser;
+                let program = slicerin_cut::plan(&Sheet { parts, tolerance }, settings, monitor)?;
+                let material = &settings.material;
+                let passes = 0..if material.pass_depth_mm > 0.0 {
+                    material.cut_passes
+                } else {
+                    1
+                };
+                Ok(Finished {
+                    program,
+                    machine: settings.machine(),
+                    tops: passes
+                        .map(|pass| -f64::from(pass) * material.pass_depth_mm)
+                        .collect(),
+                    // The beam is in focus on the surface of the sheet.
+                    lift: *height,
+                    origin: Vec3::ZERO,
+                })
+            }
+            Prepared::Mill(solids) => {
+                let parts = solids.iter().map(|(solid, origin)| MillPart {
+                    solid,
+                    origin: *origin,
+                });
+                let parts: Vec<_> = parts.collect();
+                let input = MillInput {
+                    parts: &parts,
+                    tolerance,
+                };
+                let plan = slicerin_mill::plan(&input, &self.settings.mill, monitor)?;
+                Ok(Finished {
+                    program: plan.program,
+                    machine: plan.machine,
+                    tops: plan.levels,
+                    lift: -plan.stock.min().z,
+                    origin: Vec3::new(plan.origin.x, plan.origin.y, 0.0),
+                })
+            }
+        }
     }
 }
 
@@ -307,28 +405,34 @@ impl Session {
         groups: impl IntoIterator<Item = Vec<u8>>,
         monitor: &dyn Monitor,
     ) -> Result<PlanSummary, OperationError> {
-        let preparation = &prepared.preparation;
-        let plans = groups.into_iter().enumerate().flat_map(|(group, written)| {
-            let layers = preparation.group(group);
-            let plans: Option<Vec<LayerPlan>> = postcard::from_bytes(&written).ok();
-            let plans = plans.filter(|plans| plans.len() == layers.len());
-            let missing = Err(PlanError::Missing {
-                layer: layers.start,
-            });
-            plans.map_or_else(
-                || vec![missing],
-                |plans| plans.into_iter().map(Ok).collect(),
-            )
-        });
         let collector = Collector::new(monitor);
-        let program = preparation.finish(plans, &collector)?;
+        let finished = match &prepared.process {
+            Prepared::Print(preparation) => {
+                let plans = groups.into_iter().enumerate().flat_map(|(group, written)| {
+                    let layers = preparation.group(group);
+                    let plans: Option<Vec<LayerPlan>> = postcard::from_bytes(&written).ok();
+                    let plans = plans.filter(|plans| plans.len() == layers.len());
+                    let missing = Err(PlanError::Missing {
+                        layer: layers.start,
+                    });
+                    plans.map_or_else(
+                        || vec![missing],
+                        |plans| plans.into_iter().map(Ok).collect(),
+                    )
+                });
+                let program = preparation.finish(plans, &collector)?;
+                prepared.printed(preparation, program)
+            }
+            _ => prepared.plan_whole(&collector)?,
+        };
         let mut diagnostics = prepared.diagnostics.clone();
         diagnostics.extend(collector.diagnostics.into_inner());
-        Ok(keep(self, &prepared, program, diagnostics))
+        Ok(keep(self, &prepared, finished, diagnostics))
     }
 }
 
-/// Cuts the objects into layers.
+/// Does what depends on the objects: cuts them into layers for a printer, and finds their outlines
+/// for a laser.
 fn prepare(
     request: &PlanObjects,
     session: &Session,
@@ -345,26 +449,84 @@ fn prepare(
     if objects.is_empty() {
         return Err(OperationError::NoObjects);
     }
+    let settings = *session.settings();
+    let (room, tolerance) = (settings.work_space(), &session.tolerance);
     let mut solids = Vec::new();
     for object in objects {
         let placed = document.object(object)?;
-        solids.push((placed.solid(&session.tolerance)?, placed.placement));
+        let solid = placed.solid(tolerance)?;
+        let origin = placed.placement.origin(&solid, room.width, room.depth);
+        solids.push((placed, solid, origin));
     }
-    let settings = *session.settings();
-    let machine = &settings.machine;
-    let parts = solids.iter().map(|(solid, placement)| FdmPart {
-        solid,
-        origin: placement.origin(solid, machine.bed_width_mm, machine.bed_depth_mm),
-    });
-    let parts: Vec<_> = parts.collect();
-    let input = FdmInput {
-        parts: &parts,
-        tolerance: &session.tolerance,
+    let process = match settings.profile {
+        Profile::Printer => {
+            let parts = solids.iter().map(|(_, solid, origin)| FdmPart {
+                solid,
+                origin: *origin,
+            });
+            let parts: Vec<_> = parts.collect();
+            let input = FdmInput {
+                parts: &parts,
+                tolerance,
+            };
+            let preparation = Preparation::new(&input, &settings.printer(), monitor)?;
+            Prepared::Print(Box::new(preparation))
+        }
+        Profile::Laser => {
+            let mut parts = Vec::new();
+            for (placed, solid, origin) in &solids {
+                parts.push(sheet_part(placed, solid, *origin, &room, tolerance)?);
+            }
+            let heights = solids.iter().map(|(_, solid, _)| solid.bounds().size().z);
+            let height = heights.fold(0.0, f64::max);
+            Prepared::Cut { parts, height }
+        }
+        Profile::Mill => {
+            let solids = solids.iter();
+            Prepared::Mill(
+                solids
+                    .map(|(_, solid, origin)| ((**solid).clone(), *origin))
+                    .collect(),
+            )
+        }
     };
     Ok(PreparedPlan {
-        preparation: Preparation::new(&input, &settings, monitor)?,
+        process,
         settings,
+        tolerance: *tolerance,
         diagnostics: Vec::new(),
+    })
+}
+
+/// What a laser cuts of an object: the lines of its drawing, or else its section at half height.
+fn sheet_part(
+    placed: &Placed,
+    solid: &Solid,
+    origin: Point3,
+    room: &WorkSpace,
+    tolerance: &Tolerance,
+) -> Result<SheetPart, OperationError> {
+    /// Sides of a section become arcs that are at most this far away, in mm.
+    const ARCS: f64 = 0.01;
+    let bounds = solid.bounds();
+    let center = bounds.center();
+    if let Some(outlines) = &placed.object.outlines {
+        let bed = Vec2::new(room.width, room.depth);
+        let place = flat(&placed.placement, Point2::new(center.x, center.y), bed);
+        if let Some(place) = place {
+            return outlines.part(&place, tolerance);
+        }
+    }
+    let middle = Frame {
+        origin: Point3::new(0.0, 0.0, center.z),
+        ..Frame::WORLD
+    };
+    let section = solid.section(&middle, tolerance)?.region;
+    let section = section.with_arcs(ARCS, tolerance)?.region;
+    let shift = Affine2::translation(Vec2::new(-origin.x, -origin.y));
+    Ok(SheetPart {
+        region: section.transformed(&shift).unwrap_or_default(),
+        ..SheetPart::default()
     })
 }
 
@@ -372,17 +534,24 @@ fn prepare(
 fn keep(
     session: &mut Session,
     prepared: &PreparedPlan,
-    program: Program,
+    finished: Finished,
     diagnostics: Vec<Diagnostic>,
 ) -> PlanSummary {
     let previous = session.plan.as_ref().map_or(0, |plan| plan.id.0);
     let id = PlanId(previous.wrapping_add(1));
-    let tops: Vec<f64> = prepared.preparation.tops().collect();
+    let Finished {
+        program,
+        machine,
+        tops,
+        lift,
+        origin,
+    } = finished;
     let (diagnostics, occurrences) = group(diagnostics, |layer| {
-        tops.get(layer).copied().unwrap_or_default()
+        tops.get(layer).copied().unwrap_or_default() + lift
     });
     let summary = PlanSummary {
         plan: id,
+        profile: prepared.settings.profile,
         layers: tops.len(),
         steps: program.steps.len(),
         diagnostics,
@@ -391,7 +560,10 @@ fn keep(
         id,
         program,
         settings: prepared.settings,
+        machine,
         tops,
+        lift,
+        origin,
         occurrences,
     });
     summary

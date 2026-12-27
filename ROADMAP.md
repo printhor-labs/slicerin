@@ -60,7 +60,7 @@ Numbers identify milestones; they are not a strict order. 13 can start once 7 is
 - [x] Pin the toolchain and wasm target in `rust-toolchain.toml`; share lints and dependency versions in the workspace.
 - [x] Minimal `eframe` app that runs natively and through `trunk serve`.
 - [x] Logging and panic hook in both hosts.
-- [ ] CI: format, lint, native tests, wasm tests, web build.
+- [x] CI: format, lint, native tests, wasm tests, web build.
 - [x] README explaining how to run, test and debug.
 
 **Done when** a fresh clone can run, test and debug both hosts using only the README.
@@ -212,10 +212,9 @@ The physical prints are left for the end; see [Printed tests](#printed-tests).
 - [x] Print by USB from the browser, with a dry run and step by step
       ([decision 0018](docs/decisions/0018-printing-by-usb.md)); tested with a simulated printer.
 - [x] Pause, cancel, home and disconnect the printer, clear its alarm, and follow the nozzle in the scene while it prints; tested with a simulated printer.
-- [ ] Parity test and headless browser smoke test in CI. Both exist and pass locally (`tests/browser/smoke.mjs`); CI has not
-      run yet.
-- [ ] Deployment as a static site. The workflow for GitHub Pages is ready (`.github/workflows/pages.yml`), but has not
-      run yet.
+- [x] Parity test and headless browser smoke test in CI (`tests/browser/smoke.mjs`).
+- [x] Deployment as a static site: [GitHub Pages](https://printhor-labs.github.io/slicerin/), after each CI run that passes
+      (`.github/workflows/pages.yml`).
 
 **Done when**
 
@@ -248,7 +247,7 @@ Independent tasks, ordered by expected benefit:
 
 - [x] Benchmarks on small, medium and large models, natively and in wasm (`tests/performance.rs`).
 - [x] Agree time and memory budgets from those measurements ([0008](docs/decisions/0008-performance.md)).
-- [ ] Check them in CI. The job is written and passes locally, but CI has not run yet.
+- [x] Check them in CI.
 - [x] Fewer crossings between the strips of wide offsets, which took seconds.
 - [x] Fix what profiling shows: spatial indexing, allocations, verifying twice.
 - [x] Split layers across several workers.
@@ -258,35 +257,39 @@ Independent tasks, ordered by expected benefit:
 
 ## 10. Cutting
 
-- [ ] Before that, limit the time of `Curve2::offset` next to an almost cusp. The error cannot be proven there, so the curve is
+- [x] Before that, limit the time of `Curve2::offset` next to an almost cusp. The error cannot be proven there, so the curve is
   divided millions of times. One case, offset by -27.933763772922344: the Bézier (362.48837399931335, 46.11600704319401),
   (260.8524450275309, 95.17814902245158), (670.5239613102351, 992.8652561850056), (490.761943681802, 585.07983187635).
-- [ ] SVG and DXF import, preserving arcs, Béziers and splines.
-- [ ] `cut` crate and `Engagement::Beam`.
-- [ ] Kerf compensation to the correct side; inner contours before outer ones.
-- [ ] Lead-ins, lead-outs, holding tabs, multiple passes.
-- [ ] Engraving by hatching.
-- [ ] Nesting of several parts on a sheet, with an R-tree.
-- [ ] GRBL dialect with laser mode.
-- [ ] Safety checks: beam off during travel, work area limits.
+- [x] SVG and DXF import, preserving arcs, Béziers and splines.
+- [x] `cut` crate and `Engagement::Beam`.
+- [x] A profile (printer, laser or milling machine) that the user chooses in the interface and that brings its own settings
+  ([decision 0019](docs/decisions/0019-lasers-and-milling-machines.md)).
+- [x] Kerf compensation to the correct side; inner contours before outer ones.
+- [x] Lead-ins, lead-outs, holding tabs, multiple passes.
+- [x] Engraving by hatching.
+- [ ] Nesting of several parts on a sheet, with an R-tree. Today `arrange_objects` places them by their boxes.
+- [x] GRBL dialect with laser mode.
+- [ ] Sending programs to GRBL by USB. It needs its own protocol, and a way to stop that is tried on a machine.
+- [x] Safety checks: beam off during travel, work area limits.
 
 **Done when**
 
 - Inner and outer test pieces fit each other to the expected clearance after kerf calibration.
-- No change was needed in `fdm`. If one was, the shared design is reviewed before continuing.
+- No change was needed in `fdm`. If one was, the shared design is reviewed before continuing. *Done: only the names of the new roles and
+  the common `InvalidSetting` of `cam` reached it, and its G-code did not change. The test pieces have not been cut yet.*
 
 ## 11. 2.5D milling
 
-- [ ] Stock, work offset, tool library, clearance heights.
-- [ ] `mill` crate and `Engagement::Mill`; feeds and speeds as explicit inputs.
-- [ ] Contours with cutter compensation, climb or conventional.
-- [ ] Pockets by repeated offset; rest areas detected.
-- [ ] Drilling, including peck cycles.
-- [ ] Ramp and helical entry; tabs.
-- [ ] `morphology`: volumes swept by a cutter along a curve.
-- [ ] Simulation of material removal with an adaptive signed distance field.
+- [x] Stock, work offset, clearance heights, and three tools: cutter, finisher and drill.
+- [ ] A library of tools that is kept between projects.
+- [x] `mill` crate and `Engagement::Mill`; feeds and speeds as explicit inputs.
+- [x] Contours with cutter compensation, climb or conventional.
+- [x] Pockets by repeated offset; places where the cutter does not fit are reported.
+- [x] Drilling, including peck cycles.
+- [x] Ramps along the path, also around a circle; tabs.
+- [x] `morphology`: what a cutter removes along a curve, on a field of heights. This is complete for three axes.
 - [ ] Jerk limits in the speed planning.
-- [ ] Verification: no rapid through stock, no gouging, spindle state; export blocked on failure.
+- [x] Verification: no rapid through stock, no gouging, spindle state; export blocked on failure.
 
 **Done when**
 
@@ -296,12 +299,13 @@ Independent tasks, ordered by expected benefit:
 
 ## 12. 3D milling
 
-- [ ] `cam::multiaxis`. Cutter shapes: flat, ball and bull nose.
-- [ ] Drop-cutter against meshes and closest point of a mesh, with a bounding volume hierarchy.
-- [ ] Layered roughing that leaves an allowance.
-- [ ] Finishing: parallel and waterline passes with scallop-height control.
+- [x] Cutter shapes: flat, ball and bull nose (`morphology::cutter`).
+- [x] Drop-cutter against meshes, with a bounding volume hierarchy.
+- [ ] Closest point of a mesh.
+- [x] Layered roughing that leaves an allowance.
+- [x] Finishing: parallel and waterline passes with scallop-height control.
 - [ ] Adaptive clearing with limited cutter engagement.
-- [ ] Collisions of the tool holder with the part and the stock.
+- [x] Collisions of the tool holder with the part and the stock.
 
 **Done when** the simulated surface deviates from the model by no more than the requested scallop height plus tolerance.
 
@@ -368,24 +372,32 @@ Decided in [0013](docs/decisions/0013-point-clouds.md).
 
 ## 16. Stereo vision
 
-- [ ] Camera calibration and image rectification
+Decided in [0014](docs/decisions/0014-photos.md).
+
+- [x] Camera calibration and image rectification
       ([epipolar geometry](https://en.wikipedia.org/wiki/Epipolar_geometry)).
-- [ ] Dense matching, starting from Hirschmüller (2008), *Stereo Processing by Semiglobal Matching and Mutual Information*,
+- [x] Dense matching, starting from Hirschmüller (2008), *Stereo Processing by Semiglobal Matching and Mutual Information*,
       [doi:10.1109/TPAMI.2007.1166](https://doi.org/10.1109/TPAMI.2007.1166), compared with newer methods.
-- [ ] Triangulation to a point cloud with an uncertainty for each point, then the pipeline of milestone 15.
-- [ ] Several views around an object, with camera poses estimated and refined.
-- [ ] Capture from the device's cameras in the browser.
+- [x] Triangulation to a point cloud with an uncertainty for each point, then the pipeline of milestone 15.
+- [x] Several views around an object, with camera poses estimated and refined.
+- [x] Capture from the device's cameras in the browser.
+- [x] Plain and shiny objects from their outlines, in uneven light and with shadows.
 
 **Done when**
 
 - Depth error on a public stereo benchmark is measured and documented.
 - A reference object of known size is photographed, reconstructed and printed, and its measurements recorded.
 
+Neither holds yet: the test `middlebury` measures the benchmark, but its results are not recorded, and the only real photos so far show an
+object of unknown size.
+
 ## 17. 5-axis machining
 
 - [ ] `kinematics`: machines with rotary axes, forward and inverse, with their singular positions.
 - [ ] Tool orientation along the surface: lead, tilt, and smooth changes.
 - [ ] Swept volume of a tool that moves and turns.
+- [ ] Simulation of material removal with an adaptive signed distance field. Three axes use a field of heights, which the project
+  owner accepted on 2026-12-27 ([decision 0019](docs/decisions/0019-lasers-and-milling-machines.md)); a tool that leans needs more.
 - [ ] Collisions of tool, holder and machine, between positions as well as at them.
 - [ ] Speed planning for all axes together, with a certified bound at the tool tip.
 - [ ] Indexed machining (3+2) before continuous motion.
@@ -413,10 +425,9 @@ until they are done, nobody knows how the G-code really prints, and the document
 
 ## Next step
 
-By decision of the project owner (2026-12-23), milestones 13, 14, 15 and 16 come before 10, 11 and 12. The
-main goal is that an AI client can create, edit and manipulate models. 14 is done: created parts
-are meshes within the tolerance `fit` that know their exact faces. 15 is done, and 16 needs photos of a
-real phone and a printed part.
+By decision of the project owner (2026-12-27), milestones 10, 11 and 12 are next, with a profile of the machine that the user chooses:
+printer, laser or CNC. All of them share the same pipeline, and only what a process needs is different.
 
-Milestones 0, 7 and 9 still need the repository to be published, to see the CI workflow pass with its browser test and its
-budgets, and to turn on GitHub Pages.
+Milestones 13, 14, 15 and 16 came before them, because the main goal is that an AI client can create, edit and manipulate models. The
+tasks of 14, 15 and 16 are done. What is left of them needs people: a photographed object of known size and a printed part (16), and the
+chat with a real key (13).

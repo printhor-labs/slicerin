@@ -25,7 +25,7 @@ struct Cli {
 enum Command {
     /// Describes a model and the defects of its surface.
     Inspect {
-        /// A model (STL, 3MF or PLY), a scan with points (PLY or XYZ), or the photos of one object
+        /// A model (STL, 3MF or PLY), a drawing (SVG or DXF), a scan with points (PLY or XYZ), or the photos of one object
         /// (JPEG or PNG).
         #[arg(required = true)]
         files: Vec<PathBuf>,
@@ -105,7 +105,7 @@ struct SectionArgs {
 
 #[derive(Debug, clap::Args)]
 struct SliceArgs {
-    /// Models (STL, 3MF or PLY) scans with points (PLY or XYZ), or photos of one object (JPEG or
+    /// Models (STL, 3MF or PLY), drawings (SVG or DXF), scans with points (PLY or XYZ), or photos of one object (JPEG or
     /// PNG). Several files are placed next to each other. With a job, they are only needed if the
     /// models are not next to the job file.
     #[arg(required_unless_present = "job")]

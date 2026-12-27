@@ -163,10 +163,8 @@ impl Operation for InspectObject {
         let placed = session.document().object(self.object)?;
         let solid = &*placed.solid(&session.tolerance)?;
         let repairs = placed.object.repairs;
-        let machine = session.settings().machine;
-        let origin = placed
-            .placement
-            .origin(solid, machine.bed_width_mm, machine.bed_depth_mm);
+        let machine = session.settings().work_space();
+        let origin = placed.placement.origin(solid, machine.width, machine.depth);
         // The corners of the box, in the coordinates of the machine.
         let corners = [solid.bounds().min(), solid.bounds().max()].map(|corner| corner - origin);
         let (bounds, mesh) = (solid.bounds(), solid.mesh());
@@ -202,10 +200,10 @@ impl Operation for InspectObject {
             volume_mm3: is_closed.then(|| solid.volume()),
             is_closed,
             is_inside_machine: corners.iter().all(|corner| {
-                let room = (0.0..=machine.bed_width_mm, 0.0..=machine.bed_depth_mm);
+                let room = (0.0..=machine.width, 0.0..=machine.depth);
                 room.0.contains(&corner.x)
                     && room.1.contains(&corner.y)
-                    && corner.z <= machine.max_height_mm
+                    && corner.z <= machine.height
             }),
             repairs: RepairSummary {
                 moved_vertices: repairs.moved_vertices,
@@ -233,7 +231,7 @@ impl Operation for SectionObject {
     ) -> Result<SectionSummary, OperationError> {
         let placed = session.document().object(self.object)?;
         let solid = &*placed.solid(&session.tolerance)?;
-        let defaults = session.settings().layer_heights();
+        let defaults = session.settings().printer().layer_heights();
         let heights = LayerHeights {
             first: self.first_layer_height_mm.unwrap_or(defaults.first),
             other: self.layer_height_mm.unwrap_or(defaults.other),

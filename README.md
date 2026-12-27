@@ -8,18 +8,18 @@
   <img src="docs/logo/slicerin-logo.svg" alt="Slicerin" width="400" />
 </p>
 
-<h3>Slicerin: From 3D models, scans and photos to G-code, entirely in your browser</h3>
+<h3>Slicerin: From 3D models, drawings, scans and photos to G-code, entirely in your browser</h3>
 
 <h5><p align="center"><i>If you are using this product or like the project, please <a href="https://github.com/printhor-labs/slicerin/stargazers">★</a> this repository to show your support! 🤩</i></p></h5>
 
 > [!WARNING]
-> **Slicerin is a beta.** It can still fail while it runs, and no part has been printed with it yet. Save your work often,
+> **Slicerin is a beta.** It can still fail while it runs, and no part has been printed, cut or milled with it yet. Save your work often,
 > look at the layers and check the G-code before you print, and never leave the machine alone. It comes without any
 > warranty.
 
 # Overview
 
-Slicerin turns geometry into machine motion: 3D printing first, then cutting and milling. It is written in Rust and is
+Slicerin turns geometry into machine motion: 3D printing, cutting with a laser and milling with three axes. It is written in Rust and is
 meant to run entirely in the browser as WebAssembly. The native builds run the same code and exist mainly for debugging.
 
 Please consider supporting printhor-lab with a donation
@@ -28,7 +28,7 @@ Please consider supporting printhor-lab with a donation
   <img src="https://liberapay.com/assets/widgets/donate.svg" alt="Liberapay">
 </a>
 
-**Status: early development.** The web app and the command line turn STL and 3MF files, and point clouds of scanners, into G-code for printers with Marlin, Klipper or Printhor. See
+**Status: early development.** The web app and the command line turn STL and 3MF files, and point clouds of scanners, into G-code for printers with Marlin, Klipper or Printhor, and these files or SVG and DXF drawings into G-code for lasers and milling machines with GRBL. See
 [ROADMAP.md](ROADMAP.md) for the plan, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and
 [docs/decisions](docs/decisions) for the reasons behind it.
 
@@ -37,12 +37,14 @@ Please consider supporting printhor-lab with a donation
 | Crate | Contents |
 |---|---|
 | `crates/kernel` | Geometry kernel: numbers, topology, geometry, booleans, distances, morphology and kinematics, each in its own module |
-| `crates/formats` | File formats: STL and 3MF, and point clouds in PLY and XYZ |
+| `crates/formats` | File formats: STL and 3MF, drawings in SVG and DXF, and point clouds in PLY and XYZ |
 | `crates/reconstruct` | From the points of a scanner, or from photos, to a closed solid |
 | `crates/cam` | Manufacturing strategy shared by all processes: layers, progress and diagnostics |
 | `crates/motion` | Machine programs of any process: statistics and verification |
-| `crates/gcode` | G-code for Marlin, Klipper and Printhor, and a parser to check it |
+| `crates/gcode` | G-code for Marlin, Klipper, Printhor and GRBL, and a parser to check it |
 | `crates/fdm` | 3D printing: settings, walls, infill, bridges, supports, cooling and the order of the beads |
+| `crates/cut` | Lasers: kerf, leads, bridges, engraving and the order of the cuts |
+| `crates/mill` | Milling with three axes: roughing, contours, drilling, finishes, bridges |
 | `crates/engine` | Services over a document, used by every host: import, inspect, plan, write |
 | `crates/cli` | Command line |
 | `crates/app` | User interface, for the browser and for a native window |
@@ -151,13 +153,34 @@ cargo build --release -p slicerin-app      # target/release/slicerin-app
 
 ## Slice in the browser
 
-Open or drop STL, 3MF, PLY or XYZ files, check the pages of the printer, the filament and the process, and press **Slice**. Nothing leaves
+Open or drop STL, 3MF, SVG, DXF, PLY or XYZ files, check the pages of the printer, the filament and the process, and press **Slice**. Nothing leaves
 the computer, and after the first visit it also works without a network. **Save job** gives a file that the command line
 repeats, next to the model:
 
 ```sh
 slicerin slice --job part.json -o part.gcode
 ```
+
+### Lasers and milling machines
+
+The card **Kind of machine**, on the page of the machine, chooses between **3D printing**, **Laser cutting** and **Milling**. The other pages then show the
+settings of that machine, and those of the others are kept. The last page calculates the path instead of the layers.
+
+- A **laser** follows the lines of an SVG or DXF drawing, or the outline of a flat part. Closed lines are cut, open lines are drawn on the surface, and
+  areas with a colour inside are cut or, with `filled` = `engrave`, filled with lines.
+- A **milling machine** removes everything around the part, level by level, and a second cutter can finish slopes. Z = 0 is the top of the
+  material, and `origin` says where X and Y begin. The whole program is simulated first: it is not written if a tool would hit
+  the part or the material, and the scene shows what remains.
+
+The command line does the same with the setting `profile`:
+
+```sh
+echo '{ "profile": "laser" }' > laser.json
+slicerin slice sign.svg --settings laser.json -o sign.gcode
+```
+
+The G-code is for GRBL. It is downloaded and sent with another program. **No real machine has run it yet**, and the values at first are only
+a start for soft material: use those for your material and your cutter, and try the program with the beam off or in the air.
 
 ### Prime line
 
@@ -354,7 +377,7 @@ The readers are also tested with random files. This needs `cargo install cargo-f
 
 ```sh
 cd crates/formats
-mkdir -p fuzz/corpus/stl && cp ../../fixtures/*.stl fuzz/corpus/stl          # or three_mf, cloud
+mkdir -p fuzz/corpus/stl && cp ../../fixtures/*.stl fuzz/corpus/stl          # or three_mf, cloud, drawing
 RUSTC_BOOTSTRAP=1 cargo fuzz run stl -- -max_total_time=60
 ```
 

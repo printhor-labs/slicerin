@@ -44,7 +44,7 @@ struct ListFiles {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ImportFile {
-    /// Name of a model in STL, 3MF or PLY format, of a scan with points in PLY or XYZ format, or of
+    /// Name of a model in STL, 3MF or PLY format, of a drawing in SVG or DXF format, of a scan with points in PLY or XYZ format, or of
     /// a photo in JPEG or PNG format. See `list_files`.
     file: String,
     /// An object that they take the place of, in the same change.
@@ -183,7 +183,7 @@ fn file_tools() -> [Description; 8] {
     [
         describe::<ListFiles, FileList>(
             LIST_FILES,
-            "Lists the files that can be opened: models in STL, 3MF and PLY, scans in PLY and XYZ, \
+            "Lists the files that can be opened: models in STL, 3MF and PLY, drawings in SVG and DXF, scans in PLY and XYZ, \
              photos in JPEG and PNG, and jobs in JSON.",
             Effect::ReadOnly,
         ),
@@ -191,7 +191,7 @@ fn file_tools() -> [Description; 8] {
             response: object_list(),
             ..describe::<ImportFile, ()>(
                 IMPORT_FILE,
-                "Adds the objects of an STL, 3MF or PLY file to the document, or an object that was \
+                "Adds the objects of an STL, 3MF or PLY file or an SVG or DXF drawing to the document, or an object that was \
                  scanned as points (PLY or XYZ) or photographed on the sheet of `save_photo_sheet` (JPEG or PNG).",
                 Effect::Undoable,
             )

@@ -13,7 +13,7 @@ use slicerin_kernel::{
     Point3, Rotation3, Tolerance, Vec3,
 };
 use slicerin_motion::{
-    Engagement, Event, Heater, Machine, Profile, Program, Role, Step, Travel, Work, verify,
+    Engagement, Event, Head, Heater, Machine, Profile, Program, Role, Step, Travel, Work, verify,
 };
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -29,8 +29,10 @@ fn machine() -> Machine {
             acceleration: Vec3::new(1000.0, 1000.0, 100.0),
             deviation: 0.01,
         },
-        deposit_temperature: 180.0,
-        retraction_time: 0.0,
+        head: Head::Extruder {
+            deposit_temperature: 180.0,
+            retraction_time: 0.0,
+        },
     }
 }
 
@@ -43,6 +45,9 @@ fn settings(arcs: bool) -> Settings {
             length: 1.0,
             speed: 30.0,
         },
+        full_power: 1000.0,
+        has_tool_changer: false,
+        origin: Vec3::ZERO,
     }
 }
 

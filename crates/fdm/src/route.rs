@@ -237,7 +237,7 @@ impl<'a> Route<'a> {
     /// - [Prusa: cooling](https://help.prusa3d.com/article/cooling_127569)
     pub fn finish_layer(&mut self) -> Option<Evidence> {
         let material = &self.settings.material;
-        let retraction = self.settings.machine().retraction_time;
+        let retraction = self.settings.retraction_time();
         let mut beads = Vec::new();
         let mut rest = material.min_layer_time_s;
         for step in &self.steps[self.first_step..] {
@@ -422,6 +422,14 @@ impl<'a> Route<'a> {
             Role::Support => process.support_speed_mm_s,
             Role::PrimeLine => process.prime_line_speed_mm_s,
             Role::Brim | Role::Skirt => process.first_layer_speed_mm_s,
+            // Only machines that remove material have these.
+            Role::Cut
+            | Role::Engrave
+            | Role::Score
+            | Role::Rough
+            | Role::Finish
+            | Role::Drill
+            | Role::Entry => process.first_layer_speed_mm_s,
         };
         let melted = self.settings.material.max_flow_mm3_s / task.bead.area();
         speed.min(self.max_speed).min(melted)

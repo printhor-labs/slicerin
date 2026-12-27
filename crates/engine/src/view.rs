@@ -4,13 +4,19 @@
 use std::ops::Range;
 
 use slicerin_cam::monitor::Diagnostic;
-use slicerin_kernel::{Curve, Line, Point2, Point3, Tolerance};
+use slicerin_kernel::{Curve, HeightField, Line, Point2, Point3, Tolerance};
 use slicerin_motion::{Clock, Engagement, Event, Heater, Role, Step, Verified};
+
+/// The line of a cutter is drawn with this share of its width, or it would hide the others.
+pub(crate) const PATH_SHARE: f64 = 0.12;
+
+/// How thick lines are drawn that lay down no material, in mm.
+const PATH_HEIGHT: f64 = 0.05;
 
 use crate::document::ObjectId;
 use crate::error::OperationError;
 use crate::operations::{Occurrence, PlanId};
-use crate::session::Session;
+use crate::session::{Plan, Session};
 
 /// The movements of a plan as straight pieces, in the coordinates of the machine.
 ///
@@ -30,6 +36,9 @@ pub struct Preview {
     pub changes: Vec<Change>,
     /// Where the nozzle is at each time. Heating and finding the origin take no time.
     pub clock: Clock,
+    /// What is left of the material after milling, as triangles: X, Y and Z of three corners each, in
+    /// mm. There are none for other machines.
+    pub remains: Vec<f32>,
 }
 
 /// One movement: a line, or a curve made of several pieces.
@@ -60,7 +69,7 @@ pub struct Change {
     pub tools: Tools,
 }
 
-/// What the tools of a printer do.
+/// What the tools of a machine do.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Tools {
     /// The fan that cools the layers, from 0 (off) to 1.
@@ -71,6 +80,14 @@ pub struct Tools {
     pub bed_c: f64,
     /// Whether the filament is pulled back, so that nothing leaves the nozzle.
     pub is_retracted: bool,
+    /// Whether the beam is ready. It only burns while it works.
+    pub has_beam: bool,
+    /// Speed of the spindle, in turns per minute. Zero is off.
+    pub spindle_rpm: f64,
+    /// The number of the tool in the spindle, or zero.
+    pub tool: u32,
+    /// Whether coolant or air flows.
+    pub has_coolant: bool,
 }
 
 /// How much of the movements is done.
@@ -90,8 +107,8 @@ impl Preview {
     /// How many numbers describe a piece.
     pub const STRIDE: usize = 10;
 
-    /// The kinds of movement that lay down material. The number of a kind is its position.
-    pub const ROLES: [Role; 9] = [
+    /// The kinds of movement that work: they lay down material, or cut. The number of a kind is its position.
+    pub const ROLES: [Role; 16] = [
         Role::OuterWall,
         Role::InnerWall,
         Role::SolidInfill,
@@ -101,18 +118,28 @@ impl Preview {
         Role::Support,
         Role::Brim,
         Role::PrimeLine,
+        Role::Cut,
+        Role::Engrave,
+        Role::Score,
+        Role::Rough,
+        Role::Finish,
+        Role::Drill,
+        Role::Entry,
     ];
 
-    /// The number of the movements without material.
+    /// The number of the movements without work.
     pub const TRAVEL: usize = Self::ROLES.len();
 
     pub(crate) fn new(
         verified: &Verified,
-        tops: &[f64],
+        plan: &Plan,
         lines: &[u32],
         tolerance: &Tolerance,
     ) -> Self {
         let (program, timeline) = (verified.program(), verified.timeline());
+        let (tops, lift) = (&plan.tops, plan.lift);
+        // A print grows, and a cutter goes down.
+        let is_down = tops.len() > 1 && tops[0] > tops[tops.len() - 1];
         let mut preview = Self {
             clock: timeline.clock.clone(),
             ..Self::default()
@@ -139,7 +166,13 @@ impl Preview {
             // Only material tells the layer, because travels also go above it. They belong to the
             // layer that follows, and the last ones to the last layer.
             if let (Step::Work(_), Some(end)) = (step, samples.last()) {
-                let is_above = |top: &f64| end.point.z > top + tolerance.grid;
+                let is_above = |top: &f64| {
+                    if is_down {
+                        end.point.z < top - tolerance.grid
+                    } else {
+                        end.point.z > top + tolerance.grid
+                    }
+                };
                 while tops.get(preview.layers.len()).is_some_and(is_above) {
                     preview.layers.push(worked);
                 }
@@ -154,10 +187,22 @@ impl Preview {
                     Some(Engagement::Deposit { width, height }) => {
                         (width.at((index as f64 + 0.5) / pieces), height)
                     }
+                    Some(Engagement::Beam { width, .. }) => (width.max(0.1), PATH_HEIGHT),
+                    Some(Engagement::Mill { width, .. }) => (width * PATH_SHARE, PATH_HEIGHT),
                     None => (0.0, 0.0),
                 };
                 let [a, b] = [pair[0].point, pair[1].point];
-                let numbers = [a.x, a.y, a.z, b.x, b.y, b.z, width, height, speed];
+                let numbers = [
+                    a.x,
+                    a.y,
+                    a.z + lift,
+                    b.x,
+                    b.y,
+                    b.z + lift,
+                    width,
+                    height,
+                    speed,
+                ];
                 preview.pieces.extend(numbers.map(|number| number as f32));
                 preview.pieces.push(kind as f32);
             }
@@ -178,6 +223,9 @@ impl Preview {
             });
         }
         preview.layers.resize(tops.len(), preview.len());
+        if let Some(remains) = verified.remains() {
+            preview.remains = surface(remains, lift);
+        }
         preview
     }
 
@@ -425,6 +473,10 @@ impl Tools {
             Event::Fan(speed) => self.fan = speed,
             Event::Retract => self.is_retracted = true,
             Event::Prime => self.is_retracted = false,
+            Event::Beam(is_on) => self.has_beam = is_on,
+            Event::Spindle(speed) => self.spindle_rpm = speed,
+            Event::Coolant(is_on) => self.has_coolant = is_on,
+            Event::Tool(tool) => self.tool = tool.number,
             Event::Dwell(_) | Event::Home => {}
         }
         *self != before
@@ -432,17 +484,46 @@ impl Tools {
 }
 
 fn kind(role: Role) -> usize {
-    match role {
-        Role::OuterWall => 0,
-        Role::InnerWall => 1,
-        Role::SolidInfill => 2,
-        Role::Infill => 3,
-        Role::Skirt => 4,
-        Role::Bridge => 5,
-        Role::Support => 6,
-        Role::Brim => 7,
-        Role::PrimeLine => 8,
+    let mut roles = Preview::ROLES.into_iter();
+    // A test checks that all of them are there.
+    roles.position(|known| known == role).unwrap_or(0)
+}
+
+/// The top of the material as triangles, with fewer points than it has.
+///
+/// # References
+///
+/// - [Triangulated irregular network and grids](https://en.wikipedia.org/wiki/Digital_elevation_model)
+fn surface(field: &HeightField, lift: f64) -> Vec<f32> {
+    /// The most points along each side.
+    const MOST: usize = 280;
+    let [columns, rows] = field.size();
+    if columns < 2 || rows < 2 {
+        return Vec::new();
     }
+    let picks = |count: usize| -> Vec<usize> {
+        let steps = (count - 1).min(MOST);
+        (0..=steps)
+            .map(|index| index * (count - 1) / steps)
+            .collect()
+    };
+    let (columns_used, rows_used) = (picks(columns), picks(rows));
+    let point = |column: usize, row: usize| {
+        let place = field.place(column, row);
+        let height = f64::from(field.heights()[row * columns + column]) + lift;
+        [place.x as f32, place.y as f32, height.max(0.0) as f32]
+    };
+    let mut triangles = Vec::new();
+    for row in rows_used.windows(2) {
+        for column in columns_used.windows(2) {
+            let corner = |i: usize, j: usize| point(column[i], row[j]);
+            let [a, b, c, d] = [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)];
+            for corner in [a, b, c, a, c, d] {
+                triangles.extend(corner);
+            }
+        }
+    }
+    triangles
 }
 
 impl Session {
@@ -456,7 +537,7 @@ impl Session {
     pub fn preview(&self, plan: PlanId) -> Result<Preview, OperationError> {
         let plan = self.find_plan(plan)?;
         let verified = plan.verify(&self.tolerance)?;
-        Ok(Preview::new(&verified, &plan.tops, &[], &self.tolerance))
+        Ok(Preview::new(&verified, plan, &[], &self.tolerance))
     }
 
     /// The triangles of an object, scaled and turned, to draw them. The origin is on the bed,

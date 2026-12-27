@@ -1,29 +1,73 @@
 //! Checks before a program reaches a machine.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use slicerin_kernel::{
-    Bounds3, Certificate, Curve, InvalidTolerance, KinematicsError, Leg, MotionLimits, Point3,
-    Tolerance, plan_speed,
+    Bounds3, Certificate, Curve, Curve3, Cutter, HeightField, InvalidTolerance, KinematicsError,
+    Leg, MotionLimits, Point3, Tolerance, Vec3, plan_speed,
 };
 use thiserror::Error;
 
-use crate::{Engagement, Event, Heater, Instant, Program, Role, Step, Timeline};
+use crate::{Engagement, Event, Heater, Instant, Program, Role, Step, Timeline, Tool};
 
 /// Accuracy of lengths without a closed form, in mm.
 const LENGTH_ACCURACY: f64 = 1e-6;
 
+/// How much a cutter may touch what it must not, in mm. Offsets, arcs and rounded coordinates add up
+/// to less than this.
+pub const CONTACT: f64 = 0.05;
+
 /// What a machine can do.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Machine {
     /// Where the tip of the tool may go.
     pub work_area: Bounds3,
     /// Speeds and accelerations.
     pub motion: MotionLimits,
-    /// The nozzle must have reached this temperature to deposit material, in °C.
-    pub deposit_temperature: f64,
-    /// Time to retract the filament or to prime it again, in seconds.
-    pub retraction_time: f64,
+    /// What it works with.
+    pub head: Head,
+}
+
+/// What a machine works with. Each one has its own rules.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Head {
+    /// Melts filament.
+    Extruder {
+        /// The nozzle must have reached this temperature to deposit material, in °C.
+        deposit_temperature: f64,
+        /// Time to retract the filament or to prime it again, in seconds.
+        retraction_time: f64,
+    },
+    /// Burns with light.
+    Laser,
+    /// Turns a cutter.
+    Spindle {
+        /// Its highest speed, in turns per minute.
+        max_speed: f64,
+        /// The material, to follow what is left of it.
+        blank: Arc<Blank>,
+    },
+}
+
+/// The material before milling, and the part that must not be touched. Both have the same lines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Blank {
+    /// The top of the material.
+    pub stock: HeightField,
+    /// The lowest surface that the cutter may reach.
+    pub part: HeightField,
+}
+
+impl Head {
+    fn retraction_time(&self) -> f64 {
+        match self {
+            Self::Extruder {
+                retraction_time, ..
+            } => *retraction_time,
+            Self::Laser | Self::Spindle { .. } => 0.0,
+        }
+    }
 }
 
 /// A program that is safe for a machine, within what [`verify`] checks.
@@ -33,6 +77,7 @@ pub struct Verified<'a> {
     statistics: Statistics,
     certificate: Certificate,
     timeline: Timeline,
+    remains: Option<HeightField>,
 }
 
 /// Totals of a program.
@@ -42,13 +87,15 @@ pub struct Statistics {
     pub travel: f64,
     /// Material and length for each purpose.
     pub deposited: BTreeMap<Role, Deposited>,
+    /// Volume that a cutter removes, in mm³.
+    pub removed: f64,
     /// Estimated time, in seconds, with the acceleration of the machine. The time to heat
     /// and to find the origin is not known and not included. A controller that plans in another way, such as
     /// that of most printers, takes a somewhat different time.
     pub duration: f64,
 }
 
-/// Material laid down.
+/// Work for one purpose, with the material that it lays down.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Deposited {
     /// Length, in mm.
@@ -147,6 +194,66 @@ pub enum Problem {
         /// The value.
         value: f64,
     },
+    /// The machine has another kind of tool.
+    #[error("step {step}: the machine has no tool for this")]
+    WrongTool {
+        /// The step.
+        step: usize,
+    },
+    /// The beam or the spindle is not on, or there is no tool in it.
+    #[error("step {step}: the beam or the spindle is not ready to work")]
+    NotReady {
+        /// The step.
+        step: usize,
+    },
+    /// The tool is changed while it turns.
+    #[error("step {step}: the spindle must stand still to change the tool")]
+    Turning {
+        /// The step.
+        step: usize,
+    },
+    /// The beam or the spindle is still on at the end.
+    #[error("the beam or the spindle is still on at the end")]
+    StillOn,
+    /// A fast movement goes through material.
+    #[error(
+        "step {step}: a fast movement goes {depth:.2} mm deep into the material at {:.2}, {:.2}, \
+         {:.2}",
+        position.x, position.y, position.z
+    )]
+    Crash {
+        /// The step.
+        step: usize,
+        /// Where.
+        position: Point3,
+        /// How deep, in mm.
+        depth: f64,
+    },
+    /// The cutter removes something of the part.
+    #[error(
+        "step {step}: the cutter goes {depth:.2} mm deep into the part at {:.2}, {:.2}, {:.2}",
+        position.x, position.y, position.z
+    )]
+    Gouge {
+        /// The step.
+        step: usize,
+        /// Where.
+        position: Point3,
+        /// How deep, in mm.
+        depth: f64,
+    },
+    /// The holder of the tool, or its shaft, would touch the material.
+    #[error(
+        "step {step}: what is above the cutting part of the tool touches the material at {:.2}, \
+         {:.2}, {:.2}; use a longer tool or cut less deep",
+        position.x, position.y, position.z
+    )]
+    Holder {
+        /// The step.
+        step: usize,
+        /// Where.
+        position: Point3,
+    },
 }
 
 impl<'a> Verified<'a> {
@@ -168,6 +275,11 @@ impl<'a> Verified<'a> {
     /// The planned motion in time.
     pub fn timeline(&self) -> &Timeline {
         &self.timeline
+    }
+
+    /// What a cutter leaves of the material.
+    pub fn remains(&self) -> Option<&HeightField> {
+        self.remains.as_ref()
     }
 }
 
@@ -191,6 +303,10 @@ impl Statistics {
 ///   closer than that to a polyline, whose corners are all inside. The machine is convex,
 ///   so the whole polyline is.
 /// - The nozzle is hot while it deposits, and the filament is not retracted.
+/// - A beam is ready while it burns, and off at the end.
+/// - The spindle turns while it cuts, and stands still at the end and while the tool changes. On the
+///   lines of the [`Blank`], no fast movement touches material, no movement touches the part, and
+///   neither the shaft nor the holder touches anything, each within [`CONTACT`].
 /// - The speeds and accelerations have a valid certificate; see [`plan_speed`].
 ///
 /// # References
@@ -205,12 +321,20 @@ pub fn verify<'a>(
     tolerance.validate().map_err(|error| vec![error.into()])?;
     let limits = machine.motion.validate();
     limits.map_err(|error| vec![Problem::Machine(error)])?;
-    let seconds = machine.retraction_time;
+    let seconds = machine.head.retraction_time();
     if !(seconds.is_finite() && seconds >= 0.0) {
         return Err(vec![Problem::RetractionTime { seconds }]);
     }
 
-    let problems = find_problems(program, machine, tolerance.output);
+    let (mut problems, milling) = find_problems(program, machine, tolerance.output);
+    // What a damaged program cuts says nothing.
+    let (removed, remains) = match milling.filter(|_| problems.is_empty()) {
+        Some(blank) => {
+            let (removed, remains) = simulate(program, blank, tolerance.output, &mut problems);
+            (removed, Some(remains))
+        }
+        None => (0.0, None),
+    };
     if !problems.is_empty() {
         return Err(problems);
     }
@@ -218,6 +342,7 @@ pub fn verify<'a>(
         plan(program, machine, tolerance.output).map_err(|error| vec![error])?;
     let statistics = Statistics {
         duration: timeline.clock.duration(),
+        removed,
         ..measure(program)
     };
     Ok(Verified {
@@ -225,14 +350,22 @@ pub fn verify<'a>(
         statistics,
         certificate,
         timeline,
+        remains,
     })
 }
 
-fn find_problems(program: &Program, machine: &Machine, tolerance: f64) -> Vec<Problem> {
+/// Also returns the material, if it is milled.
+fn find_problems<'a>(
+    program: &Program,
+    machine: &'a Machine,
+    tolerance: f64,
+) -> (Vec<Problem>, Option<&'a Blank>) {
     let mut problems = Vec::new();
     let mut last: Option<Point3> = None;
     let mut nozzle = Nozzle::default();
     let mut retracted = false;
+    // Whether the beam is ready or the spindle turns, and whether it has a tool.
+    let (mut is_on, mut has_tool) = (false, false);
     for (step, action) in program.steps.iter().enumerate() {
         if let Some((curve, speed)) = action.motion() {
             if !(speed.is_finite() && speed > 0.0) {
@@ -256,32 +389,79 @@ fn find_problems(program: &Program, machine: &Machine, tolerance: f64) -> Vec<Pr
         }
         match action {
             Step::Travel(_) => {}
-            Step::Work(work) => {
-                if retracted {
-                    problems.push(Problem::Filament { step, retracted });
+            Step::Work(work) => match (work.engagement, &machine.head) {
+                (
+                    Engagement::Deposit { width, height },
+                    Head::Extruder {
+                        deposit_temperature,
+                        ..
+                    },
+                ) => {
+                    if retracted {
+                        problems.push(Problem::Filament { step, retracted });
+                    }
+                    let width = width.start.min(width.end);
+                    let is_bead = height > 0.0 && width >= height && width.is_finite();
+                    if !is_bead {
+                        problems.push(Problem::Bead {
+                            step,
+                            width,
+                            height,
+                        });
+                    }
+                    let (celsius, needed) = (nozzle.certain, *deposit_temperature);
+                    if celsius < needed {
+                        problems.push(Problem::Cold {
+                            step,
+                            celsius,
+                            needed,
+                        });
+                    }
                 }
-                let Engagement::Deposit { width, height } = work.engagement;
-                let width = width.start.min(width.end);
-                let is_bead = height > 0.0 && width >= height && width.is_finite();
-                if !is_bead {
-                    problems.push(Problem::Bead {
-                        step,
-                        width,
-                        height,
-                    });
+                (Engagement::Beam { power, .. }, Head::Laser) => {
+                    if !(0.0..=1.0).contains(&power) {
+                        problems.push(Problem::Event { step, value: power });
+                    }
+                    if !is_on {
+                        problems.push(Problem::NotReady { step });
+                    }
                 }
-                let (celsius, needed) = (nozzle.certain, machine.deposit_temperature);
-                if celsius < needed {
-                    problems.push(Problem::Cold {
-                        step,
-                        celsius,
-                        needed,
-                    });
+                (Engagement::Mill { .. }, Head::Spindle { .. }) => {
+                    if !(is_on && has_tool) {
+                        problems.push(Problem::NotReady { step });
+                    }
                 }
-            }
+                _ => problems.push(Problem::WrongTool { step }),
+            },
             Step::Event(event) => {
                 if let Err(value) = check_event(*event) {
                     problems.push(Problem::Event { step, value });
+                }
+                match (event, &machine.head) {
+                    (Event::Beam(on), Head::Laser) => is_on = *on,
+                    (Event::Spindle(speed), Head::Spindle { max_speed, .. }) => {
+                        if speed > max_speed {
+                            problems.push(Problem::Event {
+                                step,
+                                value: *speed,
+                            });
+                        }
+                        is_on = *speed > 0.0;
+                    }
+                    (Event::Tool(_), Head::Spindle { .. }) => {
+                        if is_on {
+                            problems.push(Problem::Turning { step });
+                        }
+                        has_tool = true;
+                    }
+                    (Event::Beam(_) | Event::Spindle(_) | Event::Tool(_), _)
+                    | (
+                        Event::Temperature { .. } | Event::Fan(_) | Event::Retract | Event::Prime,
+                        Head::Laser | Head::Spindle { .. },
+                    ) => {
+                        problems.push(Problem::WrongTool { step });
+                    }
+                    _ => {}
                 }
                 nozzle.update(*event);
                 match event {
@@ -298,7 +478,100 @@ fn find_problems(program: &Program, machine: &Machine, tolerance: f64) -> Vec<Pr
             }
         }
     }
-    problems
+    if is_on {
+        problems.push(Problem::StillOn);
+    }
+    let blank = match &machine.head {
+        Head::Spindle { blank, .. } => Some(&**blank),
+        Head::Extruder { .. } | Head::Laser => None,
+    };
+    (problems, blank)
+}
+
+/// Follows what a cutter leaves of the material, and returns the volume that it removed. Only the
+/// first problem of each kind is reported, because the others usually follow from it.
+///
+/// # References
+///
+/// - [Numerical control: simulation](https://en.wikipedia.org/wiki/Computer-aided_manufacturing)
+/// - T. Van Hook (1986), *Real-time shaded NC milling display*,
+///   [doi:10.1145/15886.15887](https://doi.org/10.1145/15886.15887)
+fn simulate(
+    program: &Program,
+    blank: &Blank,
+    tolerance: f64,
+    problems: &mut Vec<Problem>,
+) -> (f64, HeightField) {
+    let mut left = blank.stock.clone();
+    let mut removed = 0.0;
+    let mut tool: Option<Tool> = None;
+    let mut found = [false; 3];
+    let mut report = |kind: usize, problem: Problem| {
+        if !std::mem::replace(&mut found[kind], true) {
+            problems.push(problem);
+        }
+    };
+    let up = |height: f64| Vec3::new(0.0, 0.0, height);
+    for (step, action) in program.steps.iter().enumerate() {
+        let (curve, is_work): (&Curve3, bool) = match action {
+            Step::Travel(travel) => (&travel.curve, false),
+            Step::Work(work) => (&work.curve, true),
+            Step::Event(Event::Tool(next)) => {
+                tool = Some(*next);
+                continue;
+            }
+            Step::Event(_) => continue,
+        };
+        let Some(tool) = tool else {
+            continue;
+        };
+        let inner = tool.cutter.without_rim(CONTACT);
+        // The shaft is as wide as the cutter, and the holder is above it.
+        let shaft = Cutter::new(tool.cutter.radius() - CONTACT, 0.0);
+        let holder = Cutter::new(tool.holder_radius, 0.0);
+        let samples = curve.flatten(tolerance);
+        for pair in samples.windows(2) {
+            let [from, to] = [pair[0].point, pair[1].point];
+            if let Some(inner) = inner {
+                if let Some(bite) = blank.part.deepest(inner, from, to, CONTACT) {
+                    let (position, depth) = (bite.place, bite.depth);
+                    report(
+                        0,
+                        Problem::Gouge {
+                            step,
+                            position,
+                            depth,
+                        },
+                    );
+                }
+                if !is_work && let Some(bite) = left.deepest(inner, from, to, CONTACT) {
+                    let (position, depth) = (bite.place, bite.depth);
+                    report(
+                        1,
+                        Problem::Crash {
+                            step,
+                            position,
+                            depth,
+                        },
+                    );
+                }
+            }
+            // Before the cut, because only the cutting part makes room.
+            for (shape, height) in [(shaft, tool.cutting_length), (holder, tool.length)] {
+                let bite = shape.and_then(|shape| {
+                    left.deepest(shape, from + up(height), to + up(height), CONTACT)
+                });
+                if let Some(bite) = bite {
+                    let position = bite.place;
+                    report(2, Problem::Holder { step, position });
+                }
+            }
+            if is_work {
+                removed += left.remove(tool.cutter, from, to);
+            }
+        }
+    }
+    (removed, left)
 }
 
 /// Returns the value if it is out of range.
@@ -307,7 +580,11 @@ fn check_event(event: Event) -> Result<(), f64> {
         Event::Temperature { celsius, .. } => (celsius, 1000.0),
         Event::Fan(speed) => (speed, 1.0),
         Event::Dwell(seconds) => (seconds, 86_400.0),
-        Event::Home | Event::Retract | Event::Prime => return Ok(()),
+        Event::Spindle(speed) => (speed, 1e6),
+        Event::Tool(tool) => (tool.length - tool.cutting_length, 1000.0),
+        Event::Home | Event::Retract | Event::Prime | Event::Beam(_) | Event::Coolant(_) => {
+            return Ok(());
+        }
     };
     if (0.0..=largest).contains(&value) {
         Ok(())
@@ -358,8 +635,13 @@ fn plan(
     for (index, step) in steps.iter().enumerate() {
         let wait = match step {
             Step::Event(Event::Dwell(seconds)) => *seconds,
-            Step::Event(Event::Retract | Event::Prime) => machine.retraction_time,
-            Step::Event(Event::Temperature { wait: true, .. } | Event::Home) => 0.0,
+            Step::Event(Event::Retract | Event::Prime) => machine.head.retraction_time(),
+            Step::Event(
+                Event::Temperature { wait: true, .. }
+                | Event::Home
+                | Event::Tool(_)
+                | Event::Spindle(_),
+            ) => 0.0,
             _ => continue,
         };
         planner.run(&steps[first..index], machine, max_gap)?;
@@ -450,8 +732,10 @@ mod tests {
                 acceleration: Vec3::new(1000.0, 1000.0, 100.0),
                 deviation: 0.01,
             },
-            deposit_temperature: 180.0,
-            retraction_time: 0.5,
+            head: Head::Extruder {
+                deposit_temperature: 180.0,
+                retraction_time: 0.5,
+            },
         }
     }
 
@@ -586,7 +870,10 @@ mod tests {
         let verified = verify(&program, &machine(), &Tolerance::default()).unwrap();
         assert_eq!(verified.statistics().duration, 1.0);
         let broken = Machine {
-            retraction_time: f64::NAN,
+            head: Head::Extruder {
+                deposit_temperature: 180.0,
+                retraction_time: f64::NAN,
+            },
             ..machine()
         };
         assert!(verify(&program, &broken, &Tolerance::default()).is_err());
@@ -644,6 +931,147 @@ mod tests {
             speed: 0.0,
         };
         assert_eq!(problems(vec![stopped]), [expected]);
+    }
+
+    fn line(from: [f64; 3], to: [f64; 3]) -> Curve3 {
+        let point = |[x, y, z]: [f64; 3]| Point3::new(x, y, z);
+        Line::new(point(from), point(to)).into()
+    }
+
+    fn cut(curve: Curve3, engagement: Engagement) -> Step {
+        Step::Work(Work {
+            curve,
+            speed: 20.0,
+            engagement,
+            role: Role::Cut,
+        })
+    }
+
+    fn move_to(from: [f64; 3], to: [f64; 3]) -> Step {
+        Step::Travel(Travel {
+            curve: line(from, to),
+            speed: 100.0,
+        })
+    }
+
+    #[test]
+    fn a_beam_must_be_ready_and_end_off() {
+        let beam = |power| {
+            let engagement = Engagement::Beam { power, width: 0.1 };
+            cut(line([0.0; 3], [9.0, 0.0, 0.0]), engagement)
+        };
+        let laser = Machine {
+            head: Head::Laser,
+            ..machine()
+        };
+        let problems = |steps: Vec<Step>| {
+            let program = Program { steps };
+            let result = verify(&program, &laser, &Tolerance::default());
+            result.err().unwrap_or_default()
+        };
+        let [on, off] = [true, false].map(|on| Step::Event(Event::Beam(on)));
+        assert_eq!(problems(vec![on.clone(), beam(0.5), off.clone()]), []);
+        assert_eq!(problems(vec![beam(0.5)]), [Problem::NotReady { step: 0 }]);
+        assert_eq!(problems(vec![on.clone(), beam(0.5)]), [Problem::StillOn]);
+        let wrong = Problem::Event {
+            step: 1,
+            value: 1.5,
+        };
+        assert_eq!(problems(vec![on, beam(1.5), off]), [wrong]);
+        let hot = vec![heat(200.0, true)];
+        assert_eq!(problems(hot), [Problem::WrongTool { step: 0 }]);
+    }
+
+    /// A block of 40 × 40 × 10 mm with its top at zero, and a part of 20 × 40 × 6 mm at its left.
+    fn mill() -> Machine {
+        let corners = [Point2::ORIGIN, Point2::new(40.0, 40.0)];
+        let area = slicerin_kernel::Bounds2::from_points(corners).unwrap();
+        let stock = HeightField::new(area, 0.25, 0.0).unwrap();
+        let mut part = HeightField::new(area, 0.25, -20.0).unwrap();
+        let left = slicerin_kernel::Region2::from_loops(
+            &[slicerin_kernel::Path2::new(
+                [
+                    (0.0, 0.0),
+                    (20.0, 0.0),
+                    (20.0, 40.0),
+                    (0.0, 40.0),
+                    (0.0, 0.0),
+                ]
+                .windows(2)
+                .map(|p| {
+                    let [a, b] = [p[0], p[1]].map(|(x, y)| Point2::new(x, y));
+                    Line::new(a, b).into()
+                })
+                .collect(),
+                0.0,
+            )
+            .unwrap()],
+            slicerin_kernel::FillRule::NonZero,
+            &Tolerance::default(),
+        );
+        let solid =
+            slicerin_kernel::Solid::extrusion(&left.unwrap().region, 6.0, &Tolerance::default());
+        part.cover(&solid.unwrap(), Vec3::new(0.0, 0.0, -6.0));
+        let corners = [
+            Point3::new(-50.0, -50.0, -10.0),
+            Point3::new(200.0, 200.0, 50.0),
+        ];
+        Machine {
+            work_area: Bounds3::from_points(corners).unwrap(),
+            head: Head::Spindle {
+                max_speed: 12_000.0,
+                blank: Arc::new(Blank { stock, part }),
+            },
+            ..machine()
+        }
+    }
+
+    #[test]
+    fn a_cutter_may_not_touch_the_part_nor_travel_through_material() {
+        let tool = Tool {
+            number: 1,
+            cutter: Cutter::new(3.0, 0.0).unwrap(),
+            cutting_length: 8.0,
+            length: 20.0,
+            holder_radius: 15.0,
+        };
+        let machine = mill();
+        let run = |ways: Vec<Step>| {
+            let mut steps = vec![
+                Step::Event(Event::Tool(tool)),
+                Step::Event(Event::Spindle(9000.0)),
+            ];
+            steps.extend(ways);
+            steps.push(Step::Event(Event::Spindle(0.0)));
+            let program = Program { steps };
+            let verified = verify(&program, &machine, &Tolerance::default());
+            verified.map(|verified| verified.statistics().removed)
+        };
+        let mill = |from, to| {
+            let engagement = Engagement::Mill {
+                width: 6.0,
+                depth: 2.0,
+            };
+            cut(line(from, to), engagement)
+        };
+        // Along the side of the part, which it touches but does not cut.
+        let (start, end) = ([23.0, -5.0, -2.0], [23.0, 45.0, -2.0]);
+        let removed = run(vec![mill(start, end), move_to(end, start)]).unwrap();
+        assert!((removed - 6.0 * 40.0 * 2.0).abs() < 25.0, "{removed}");
+        let crash = run(vec![move_to(start, end)]).unwrap_err();
+        assert!(matches!(crash[..], [Problem::Crash { step: 2, depth, .. }] if depth == 2.0));
+        let (start, end) = ([22.0, -5.0, -2.0], [22.0, 45.0, -2.0]);
+        let gouge = run(vec![mill(start, end)]).unwrap_err();
+        assert!(matches!(gouge[..], [Problem::Gouge { step: 2, depth, .. }] if depth == 2.0));
+        let (start, end) = ([30.0, -5.0, -9.0], [30.0, 45.0, -9.0]);
+        let deep = run(vec![mill(start, end)]).unwrap_err();
+        assert!(matches!(deep[..], [Problem::Holder { step: 2, .. }]));
+        let still = [Event::Tool(tool), Event::Spindle(9e3), Event::Tool(tool)];
+        let still = Program {
+            steps: still.map(Step::Event).to_vec(),
+        };
+        let still = verify(&still, &machine, &Tolerance::default()).unwrap_err();
+        assert_eq!(still, [Problem::Turning { step: 2 }, Problem::StillOn]);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use slicerin_app::{
     Access, Answer, Call, Frame, Heard, Host, Job, JobEvent, JobRunner, Message, OpenedFile,
     Outbox, Printer, RequestId, Server, SlicerinApp, Task, Tool, investigate, slice, work,
 };
-use slicerin_engine::{FdmSettings, InfillPattern, JobFile};
+use slicerin_engine::{InfillPattern, JobFile, Settings};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -176,7 +176,7 @@ impl User {
                 let (outbox, inbox) = Outbox::new(ui.ctx().clone());
                 *slot.borrow_mut() = Some(outbox);
                 let host = Box::new(Notes(Rc::clone(&notes)));
-                SlicerinApp::new(ui.ctx(), None, FdmSettings::default(), host, inbox)
+                SlicerinApp::new(ui.ctx(), None, Settings::default(), host, inbox)
             });
             app.show(ui);
         };
@@ -305,6 +305,41 @@ fn shows_name_and_version() {
 }
 
 #[test]
+fn a_profile_brings_its_own_settings_and_result() {
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    user.click("Printer");
+    assert!(user.sees("Nozzle diameter"));
+    user.click("Milling");
+    assert!(user.sees("Max spindle") && !user.sees("Nozzle diameter"));
+    user.click("Tools");
+    assert!(user.sees("Cutter for the finish"));
+    user.click("Path");
+    user.click("Calculate the path");
+    user.finish_job();
+    assert!(user.sees("Removed material") && user.sees("Simulated result"));
+    // Without a print, there is nothing for the printer and no filament.
+    assert!(!user.sees("Print by USB") && !user.sees("Filament"));
+    user.click("Download G-code");
+    assert!(user.saved().1.contains("for GRBL"));
+
+    user.click("Machine");
+    user.click("Laser cutting");
+    assert!(user.sees("Full power"));
+    user.click("Sheet");
+    assert!(user.sees("Kerf width"));
+    user.click("Path");
+    user.click("Calculate the path");
+    user.finish_job();
+    assert!(user.sees("Length of the cuts") && !user.sees("Simulated result"));
+
+    // The settings of the printer are still there.
+    user.click("Laser");
+    user.click("3D printing");
+    assert!(user.sees("Nozzle diameter"));
+}
+
+#[test]
 fn a_model_becomes_gcode() {
     let mut user = User::new();
     user.click("Choose files…");
@@ -404,7 +439,7 @@ fn the_real_model_takes_the_place_of_the_layers_below() {
     user.click("Whole layers");
     user.write("Layer", "7");
     let scene = |user: &User| {
-        let scene = user.harness.get_by_label("Scene of the printer");
+        let scene = user.harness.get_by_label("Scene of the machine");
         scene.accesskit_node().description().unwrap()
     };
     assert_eq!(scene(&user), "layers 1 to 7 of 24");
@@ -609,7 +644,7 @@ fn wrong_settings_are_explained_and_not_used() {
     user.click("Export");
     let (name, text) = user.saved();
     assert_eq!(name, "settings.json");
-    let settings: FdmSettings = serde_json::from_str(&text).unwrap();
+    let settings: Settings = serde_json::from_str(&text).unwrap();
     assert_eq!(settings.process.infill_density, 0.35);
 
     // They can be read again.
@@ -639,7 +674,7 @@ fn settings_are_kept_under_a_name() {
     user.click("Export");
     let (name, text) = user.saved();
     assert_eq!(name, "Strong.json");
-    let settings: FdmSettings = serde_json::from_str(&text).unwrap();
+    let settings: Settings = serde_json::from_str(&text).unwrap();
     assert_eq!(settings.process.walls, 3);
 
     // Nothing is deleted with only one click.
@@ -707,7 +742,7 @@ fn a_choice_is_a_menu() {
     user.click("Gyroid");
     user.click("Settings");
     user.click("Export");
-    let settings: FdmSettings = serde_json::from_str(&user.saved().1).unwrap();
+    let settings: Settings = serde_json::from_str(&user.saved().1).unwrap();
     assert_eq!(settings.process.infill_pattern, InfillPattern::Gyroid);
 }
 
@@ -721,7 +756,7 @@ fn a_part_is_moved_turned_and_scaled() {
     user.write("Scale", "50");
     assert!(user.sees("20.00 × 5.00 × 10.00 mm"));
     user.write("X", "105");
-    assert!(user.sees("not entirely inside the printer"));
+    assert!(user.sees("not entirely inside the machine"));
     for expected in ["20.00 × 5.00", "40.00 × 10.00", "40.00 × 20.00"] {
         user.click("Undo");
         assert!(user.sees(expected), "{expected}");
@@ -798,7 +833,7 @@ fn a_click_selects_a_part() {
 
 /// The middle of the picture of the scene.
 fn middle(user: &User) -> eframe::egui::Pos2 {
-    let scene = user.harness.get_by_label("Scene of the printer");
+    let scene = user.harness.get_by_label("Scene of the machine");
     scene.rect().center()
 }
 
@@ -856,7 +891,7 @@ fn a_narrow_window_has_everything() {
     let mut user = User::new();
     user.harness.set_size(vec2(390.0, 800.0));
     user.open(&[("step.stl", STEP)]);
-    let scene = user.harness.get_by_label("Scene of the printer").rect();
+    let scene = user.harness.get_by_label("Scene of the machine").rect();
     let size = user.harness.get_by_label_contains("12.00 × 8.00").rect();
     assert!(scene.width() > 360.0 && scene.height() > 100.0, "{scene}");
     assert!(size.left() > 0.0 && size.right() < 390.0 && size.top() > scene.bottom());
@@ -896,7 +931,7 @@ fn an_object_is_copied_with_the_camera_of_a_phone() {
         }
         assert!(
             user.harness
-                .query_by_label("Scene of the printer")
+                .query_by_label("Scene of the machine")
                 .is_none()
         );
         user.click("Take a photo");
@@ -946,7 +981,7 @@ fn a_phone_reaches_everything() {
     for (width, height) in [(360.0, 560.0), (390.0, 660.0), (780.0, 340.0)] {
         let mut user = phone(width, height);
         user.open(&[("step.stl", STEP)]);
-        let scene = user.harness.get_by_label("Scene of the printer").rect();
+        let scene = user.harness.get_by_label("Scene of the machine").rect();
         assert!(scene.width() > 300.0 && scene.height() > 120.0, "{scene}");
         for page in ["Printer", "Filament", "Process", "Model"] {
             // The title of a card may have the same name.
@@ -985,7 +1020,7 @@ fn a_phone_reaches_everything() {
             .click();
         user.harness.run();
         user.finish_job();
-        let scene = user.harness.get_by_label("Scene of the printer").rect();
+        let scene = user.harness.get_by_label("Scene of the machine").rect();
         assert!(scene.height() > 90.0, "{scene}");
         let screen = user.harness.ctx.content_rect();
         let slider = user
@@ -1937,7 +1972,7 @@ fn every_page_can_be_read_and_used_without_seeing_it() {
         );
         let scene = found
             .iter()
-            .find(|element| element.text == "Scene of the printer");
+            .find(|element| element.text == "Scene of the machine");
         let scene = &scene.expect("the scene has a description").description;
         assert!(
             scene.contains("step.stl is 12.0 mm wide"),

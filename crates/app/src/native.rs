@@ -93,8 +93,9 @@ impl Host for Desktop {
         let dialog = rfd::FileDialog::new().add_filter(
             tr("Models, scans, photos, settings and jobs"),
             &[
-                "stl", "STL", "3mf", "3MF", "ply", "PLY", "xyz", "xyzn", "pts", "asc", "txt",
-                "csv", "json", "jpg", "JPG", "jpeg", "JPEG", "png", "PNG",
+                "stl", "STL", "3mf", "3MF", "svg", "SVG", "dxf", "DXF", "ply", "PLY", "xyz",
+                "xyzn", "pts", "asc", "txt", "csv", "json", "jpg", "JPG", "jpeg", "JPEG", "png",
+                "PNG",
             ],
         );
         if let Some(paths) = dialog.pick_files() {

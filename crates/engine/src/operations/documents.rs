@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use slicerin_cam::monitor::Monitor;
-use slicerin_fdm::{FdmSettings, InvalidSetting};
+use slicerin_cam::settings::InvalidSetting;
 use slicerin_kernel::{Bounds2, Point2, Rotation3, Vec2, Vec3};
 
 use super::exchange::{Bytes, objects_of};
@@ -18,6 +18,7 @@ use crate::job::{JobFile, JobObject};
 use crate::placement::Placement;
 use crate::recipe::{Cloud, FileReference, Materials};
 use crate::session::Session;
+use crate::settings::Settings;
 
 /// Starts again with an empty document and the default settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -136,7 +137,7 @@ pub struct GetSettings {}
 #[serde(deny_unknown_fields)]
 pub struct ChangeSettings {
     /// The new settings.
-    pub settings: FdmSettings,
+    pub settings: Settings,
 }
 
 /// Changes some settings and keeps the others.
@@ -186,7 +187,7 @@ pub struct ObjectSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
 pub struct SettingsResponse {
     /// The settings.
-    pub settings: FdmSettings,
+    pub settings: Settings,
 }
 
 impl Done {
@@ -493,14 +494,14 @@ impl Operation for ArrangeObjects {
         objects.sort_by(|a, b| b.2.y.total_cmp(&a.2.y));
         let sizes: Vec<Vec2> = objects.iter().map(|(_, _, size)| *size).collect();
         let area: f64 = sizes.iter().map(|size| size.x * size.y).sum();
-        let machine = document.settings.machine;
-        let bed = machine.bed_width_mm + gap;
+        let room = document.settings.work_space();
+        let bed = room.width + gap;
         let mut places = shelves(&sizes, area.sqrt().min(bed));
         let depth = |places: &[Bounds2]| {
             let all = places.iter().copied().reduce(Bounds2::union);
             all.map_or(0.0, |all| all.size().y)
         };
-        if depth(&places) > machine.bed_depth_mm + gap {
+        if depth(&places) > room.depth + gap {
             places = shelves(&sizes, bed);
         }
         let Some(all) = places.iter().copied().reduce(Bounds2::union) else {
@@ -578,7 +579,7 @@ impl Operation for RedoChange {
 impl Operation for GetSettings {
     type Response = SettingsResponse;
     const NAME: &'static str = "get_settings";
-    const SUMMARY: &'static str = "Returns the settings of the machine, material and process.";
+    const SUMMARY: &'static str = "Returns the settings: the profile (printer, laser or mill), and the machine, material and process of each.";
     const EFFECT: Effect = Effect::ReadOnly;
     const IS_IDEMPOTENT: bool = true;
 
@@ -629,9 +630,9 @@ impl Operation for AdjustSettings {
 
 /// Settings with some changes. They are not checked yet.
 pub(super) fn merged(
-    settings: &FdmSettings,
+    settings: &Settings,
     changes: &Map<String, Value>,
-) -> Result<FdmSettings, OperationError> {
+) -> Result<Settings, OperationError> {
     let wrong = |error: serde_json::Error| OperationError::Changes(error.to_string());
     let mut value = serde_json::to_value(settings).map_err(wrong)?;
     merge(&mut value, changes);

@@ -11,6 +11,8 @@ use super::{Effect, Operation, PlanId};
 use crate::drawing::{Canvas, camera, shaded};
 use crate::error::OperationError;
 use crate::session::Session;
+use crate::settings::Profile;
+use crate::view::PATH_SHARE;
 
 /// The smallest and largest size of a picture, in pixels.
 const SIZES: [u32; 2] = [64, 2048];
@@ -123,6 +125,13 @@ fn style(role: Role) -> ([u8; 3], &'static str) {
         Role::Brim => ([120, 210, 220], "brim"),
         Role::Skirt => ([140, 145, 160], "skirt"),
         Role::PrimeLine => ([165, 125, 95], "prime line"),
+        Role::Cut => ([240, 120, 60], "cuts"),
+        Role::Engrave => ([190, 90, 200], "engraved areas"),
+        Role::Score => ([80, 160, 240], "lines on the surface"),
+        Role::Rough => ([245, 200, 80], "clearing"),
+        Role::Finish => ([90, 200, 130], "finishing"),
+        Role::Drill => ([200, 60, 70], "drilling"),
+        Role::Entry => ([120, 210, 220], "ways into the material"),
     }
 }
 
@@ -141,6 +150,8 @@ impl Operation for DrawObjects {
         let settings = session.settings();
         let limit = libm::sin(settings.process.support_angle_deg.to_radians());
         let on_bed = settings.process.first_layer_height_mm / 2.0;
+        // Only a printer needs supports.
+        let is_printer = settings.profile == Profile::Printer;
         let mut triangles = Vec::new();
         let mut legend = Vec::new();
         let mut hangs = false;
@@ -154,7 +165,8 @@ impl Operation for DrawObjects {
                 let Some(normal) = (b - a).cross(c - a).normalized() else {
                     continue;
                 };
-                let is_hanging = -normal.z > limit && [a, b, c].iter().any(|p| p.z > on_bed);
+                let is_hanging =
+                    is_printer && -normal.z > limit && [a, b, c].iter().any(|p| p.z > on_bed);
                 hangs |= is_hanging;
                 let color = if is_hanging { HANGING } else { color };
                 triangles.push(([a, b, c], normal, color));
@@ -179,8 +191,8 @@ impl Operation for DrawObjects {
         for (corners, normal, color) in triangles {
             canvas.triangle(corners.map(seen), shaded(color, normal, light));
         }
-        let machine = session.settings().machine;
-        let (x, y) = (machine.bed_width_mm / 2.0, machine.bed_depth_mm / 2.0);
+        let room = session.settings().work_space();
+        let (x, y) = (room.width / 2.0, room.depth / 2.0);
         let corners = [(-x, -y), (x, -y), (x, y), (-x, y), (-x, -y)];
         let corners = corners.map(|(x, y)| seen(Point3::new(x, y, 0.0)));
         for side in corners.windows(2) {
@@ -212,12 +224,17 @@ impl Operation for DrawLayer {
         let mut lines = Vec::new();
         let mut roles: Vec<Role> = Vec::new();
         for work in works.filter(is_here) {
-            let Engagement::Deposit { width, .. } = work.engagement;
+            // Those of a cutter would hide each other.
+            let width = match work.engagement {
+                Engagement::Deposit { width, .. } => width.start.max(width.end),
+                Engagement::Beam { width, .. } => width.max(0.1),
+                Engagement::Mill { width, .. } => width * PATH_SHARE,
+            };
             let samples = work.curve.flatten(tolerance.output);
             let points = samples.iter();
             let points = points.map(|sample| Point2::new(sample.point.x, sample.point.y));
             let points: Vec<Point2> = points.collect();
-            lines.push((points, width.start.max(width.end), work.role));
+            lines.push((points, width, work.role));
             if !roles.contains(&work.role) {
                 roles.push(work.role);
             }

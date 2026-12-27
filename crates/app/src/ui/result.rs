@@ -5,7 +5,7 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, ProgressBar, RichText, Slider, Ui};
 use slicerin_engine::{
     Diagnostic, DiagnosticCode, DiagnosticGroup, DiagnosticPlace, Evidence, Occurrence, Point3,
-    Preview, Role, Severity, Tools,
+    Preview, Profile, Role, Severity, Tools,
 };
 
 use super::printer::PrinterPage;
@@ -52,6 +52,8 @@ pub enum Focus {
 pub struct ResultPage {
     /// How the layers are shown.
     options: BeadOptions,
+    /// Whether what remains of the material after milling is visible.
+    shows_remains: bool,
     /// Whether only the last layer of the range is visible.
     only_one: bool,
     /// Whether the user follows the path of the nozzle, and not whole layers.
@@ -95,6 +97,7 @@ impl Default for ResultPage {
                 moment: None,
                 nozzle: None,
             },
+            shows_remains: true,
             only_one: false,
             is_path: false,
             walk: Walk::default(),
@@ -173,15 +176,18 @@ impl ResultPage {
             card(ui, "Movement", |ui| {
                 // A dry run does not heat, whatever the program says.
                 let is_cold = self.is_live && self.printer.is_dry();
-                movement(ui, &self.walk, &sliced.preview, is_cold);
+                movement(ui, &self.walk, sliced, is_cold);
             });
         }
         let firmware = studio.settings().machine.firmware;
         let is_printing = self.printer.is_working();
-        let is_near = self.printer.is_connected() || is_current && self.printer.is_possible;
+        // Only printers understand what is sent.
+        let is_printer = studio.settings().profile == Profile::Printer;
+        let is_near =
+            self.printer.is_connected() || is_printer && is_current && self.printer.is_possible;
         if is_printing {
             card(ui, "Print by USB", |ui| {
-                request = self.printer.show(ui, firmware, is_current);
+                request = self.printer.show(ui, firmware, is_current && is_printer);
             });
         }
         card(ui, "G-code", |ui| {
@@ -189,22 +195,24 @@ impl ResultPage {
         });
         if !is_printing && is_near {
             card(ui, "Print by USB", |ui| {
-                request = request.or(self.printer.show(ui, firmware, is_current));
+                let can_print = is_current && is_printer;
+                request = request.or(self.printer.show(ui, firmware, can_print));
             });
         }
         let Some(sliced) = studio.result().map(Arc::clone) else {
             return request;
         };
-        card(ui, "Print", |ui| totals(ui, &sliced));
+        let title = if is_print(&sliced) { "Print" } else { "Work" };
+        card(ui, title, |ui| totals(ui, &sliced));
         self.diagnostics(ui, &sliced);
         card(ui, "Colours", |ui| {
             self.colours(ui, &sliced);
             if room != Room::Wide {
                 // There is no space for it below the scene.
-                self.model_choice(ui);
+                self.model_choice(ui, &sliced);
             }
         });
-        if is_current && !is_near {
+        if is_printer && is_current && !is_near {
             // It only says why this is not possible here.
             card(ui, "Print by USB", |ui| {
                 self.printer.show(ui, firmware, is_current);
@@ -465,16 +473,36 @@ impl ResultPage {
             let deposits = &sliced.summary.report.deposits;
             for (role, color) in Preview::ROLES.into_iter().zip(theme::KINDS) {
                 if let Some(deposit) = deposits.iter().find(|deposit| deposit.role == role) {
-                    let volume = deposit.volume_mm3 / 1000.0;
-                    key(ui, color, &format!("{} · {volume:.2} cm³", tr(name(role))));
+                    let amount = if is_print(sliced) {
+                        format!("{:.2} cm³", deposit.volume_mm3 / 1000.0)
+                    } else {
+                        format!("{:.2} m", deposit.length_mm / 1000.0)
+                    };
+                    key(ui, color, &format!("{} · {amount}", tr(name(role))));
                 }
             }
         }
-        ui.checkbox(&mut options.travels, tr("Movements without printing"));
+        let travels = if is_print(sliced) {
+            "Movements without printing"
+        } else {
+            "Movements without cutting"
+        };
+        ui.checkbox(&mut options.travels, tr(travels));
     }
 
-    /// Whether the scene shows the real parts below the layer.
-    fn model_choice(&mut self, ui: &mut Ui) {
+    /// Whether the scene shows the real parts below the layer, or what remains after milling.
+    fn model_choice(&mut self, ui: &mut Ui, sliced: &Sliced) {
+        match sliced.summary.plan.profile {
+            Profile::Printer => {}
+            Profile::Laser => return, // The path lies on the sheet, and nothing is below.
+            Profile::Mill => {
+                let choice = ui.checkbox(&mut self.shows_remains, tr("Simulated result"));
+                choice.on_hover_text(tr(
+                    "What the cutters leave of the material at the end of the program.",
+                ));
+                return;
+            }
+        }
         let choice = ui.checkbox(&mut self.options.shows_model, tr("Real model below"));
         choice.on_hover_text(tr(
             "Shows the model, cut open where the layer below ends, instead of the filament of the \
@@ -493,7 +521,9 @@ impl ResultPage {
         } else if self.is_live {
             options.nozzle = Some(self.walk.moment(&sliced.preview));
         }
-        if options.shows_model {
+        if !sliced.preview.remains.is_empty() {
+            options.shows_model = self.shows_remains;
+        } else if options.shows_model {
             // The parts take the place of the layers below.
             options.layers[0] = options.layers[1];
         }
@@ -536,7 +566,7 @@ impl ResultPage {
                 ui.checkbox(&mut self.only_one, tr("Only this one"));
             }
             if room == Room::Wide {
-                self.model_choice(ui);
+                self.model_choice(ui, sliced);
             }
             if self.is_path {
                 if !is_upright {
@@ -743,7 +773,13 @@ fn place_of<'a>(one: &Occurrence, sliced: &'a Sliced) -> Option<&'a DiagnosticPl
 /// Where a diagnostic is on the machine.
 fn point(diagnostic: &Diagnostic, preview: &Preview) -> Point3 {
     let position = diagnostic.position;
-    Point3::new(position.x, position.y, preview.top(diagnostic.layer))
+    let height = if preview.remains.is_empty() {
+        preview.top(diagnostic.layer)
+    } else {
+        // A cutter goes down.
+        preview.floor(diagnostic.layer)
+    };
+    Point3::new(position.x, position.y, height)
 }
 
 /// Everything about a diagnostic, for whoever points at it: what happened, the numbers, why it
@@ -890,7 +926,9 @@ fn slider(ui: &mut Ui, name: &str, rest: f32, add: impl FnOnce(&mut Ui) -> egui:
 }
 
 /// What the machine does at a place of the path.
-fn movement(ui: &mut Ui, walk: &Walk, preview: &Preview, is_cold: bool) {
+fn movement(ui: &mut Ui, walk: &Walk, sliced: &Sliced, is_cold: bool) {
+    let preview = &sliced.preview;
+    let profile = sliced.summary.plan.profile;
     let moment = walk.moment(preview);
     let Some(numbers) = preview
         .pieces
@@ -906,10 +944,18 @@ fn movement(ui: &mut Ui, walk: &Walk, preview: &Preview, is_cold: bool) {
     });
     let kind = numbers[9] as usize;
     let (color, text) = if moment.is_waiting {
-        (theme::MUTED, "Waiting for the filament".to_owned())
+        let text = match profile {
+            Profile::Printer => "Waiting for the filament",
+            Profile::Laser | Profile::Mill => "Waiting",
+        };
+        (theme::MUTED, text.to_owned())
     } else {
         let role = Preview::ROLES.get(kind);
-        let text = role.map_or("Travel, without printing", |role| name(*role));
+        let travel = match profile {
+            Profile::Printer => "Travel, without printing",
+            Profile::Laser | Profile::Mill => "Travel, without cutting",
+        };
+        let text = role.map_or(travel, |role| name(*role));
         (theme::KINDS[kind.min(Preview::TRAVEL)], text.to_owned())
     };
     key(ui, color, &tr(&text));
@@ -932,7 +978,7 @@ fn movement(ui: &mut Ui, walk: &Walk, preview: &Preview, is_cold: bool) {
     let number = format!("{} of {}", moment.movement + 1, preview.movements.len());
     fact(ui, "Segment of the print", tr(&number));
     ui.separator();
-    for (tool, value, is_on, is_new) in tools(now, before) {
+    for (tool, value, is_on, is_new) in tools(profile, now, before) {
         ui.horizontal(|ui| {
             // A light that is on or off.
             let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
@@ -953,7 +999,37 @@ fn movement(ui: &mut Ui, walk: &Walk, preview: &Preview, is_cold: bool) {
 }
 
 /// Each tool with its state, whether it is on, and whether it has just changed.
-fn tools(now: Tools, before: Tools) -> [(&'static str, String, bool, bool); 4] {
+fn tools(profile: Profile, now: Tools, before: Tools) -> Vec<(&'static str, String, bool, bool)> {
+    let switch = |name, is_on: bool, was_on: bool| {
+        let state = if is_on { "on" } else { "off" };
+        (name, state.to_owned(), is_on, is_on != was_on)
+    };
+    match profile {
+        Profile::Printer => {}
+        Profile::Laser => {
+            return vec![
+                switch("Beam", now.has_beam, before.has_beam),
+                switch("Air", now.has_coolant, before.has_coolant),
+            ];
+        }
+        Profile::Mill => {
+            let spindle = match now.spindle_rpm {
+                0.0 => "off".to_owned(),
+                speed => format!("{speed:.0} rpm"),
+            };
+            let is_new = now.spindle_rpm != before.spindle_rpm;
+            return vec![
+                (
+                    "Tool",
+                    format!("T{}", now.tool),
+                    now.tool > 0,
+                    now.tool != before.tool,
+                ),
+                ("Spindle", spindle, now.spindle_rpm > 0.0, is_new),
+                switch("Coolant", now.has_coolant, before.has_coolant),
+            ];
+        }
+    }
     let celsius = |value: f64| match value {
         0.0 => "off".to_owned(),
         value => format!("{value:.0} °C"),
@@ -967,7 +1043,7 @@ fn tools(now: Tools, before: Tools) -> [(&'static str, String, bool, bool); 4] {
     } else {
         "ready"
     };
-    [
+    vec![
         ("Layer fan", fan, now.fan > 0.0, now.fan != before.fan),
         (
             "Filament",
@@ -1030,18 +1106,35 @@ fn actions(ui: &mut Ui, studio: &Studio, is_current: bool) -> Option<Request> {
             }
             discard(ui, &mut request);
         });
-        let text = "Check the size of the bed, the temperatures and the retraction before you \
-                    print, and stay near the machine.";
+        let text = match studio.settings().profile {
+            Profile::Printer => {
+                "Check the size of the bed, the temperatures and the retraction before you \
+                 print, and stay near the machine."
+            }
+            Profile::Laser => {
+                "Open it in the program of your laser. Set the origin at the front left of the bed and \
+                 the focus on the sheet, wear the right glasses and stay near the machine."
+            }
+            Profile::Mill => {
+                "Open it in the program of your machine. Set the origin where the settings say and Z = 0 \
+                 on top of the material, keep the clamps out of the way and stay near the machine."
+            }
+        };
         ui.label(RichText::new(tr(text)).small().color(theme::MUTED));
     } else {
         if studio.result().is_some() {
-            warning(
-                ui,
-                "Something changed after this result. Slice again to use it.",
-            );
+            let text = match studio.settings().profile {
+                Profile::Printer => "Something changed after this result. Slice again to use it.",
+                _ => "Something changed after this result. Calculate it again to use it.",
+            };
+            warning(ui, text);
         }
         ui.horizontal_wrapped(|ui| {
-            let button = ui.add_enabled(obstacle.is_none(), theme::primary(&tr("Slice")));
+            let name = match studio.settings().profile {
+                Profile::Printer => "Slice",
+                Profile::Laser | Profile::Mill => "Calculate the path",
+            };
+            let button = ui.add_enabled(obstacle.is_none(), theme::primary(&tr(name)));
             if button.clicked() {
                 request = Some(Request::Slice);
             }
@@ -1070,13 +1163,30 @@ fn discard(ui: &mut Ui, request: &mut Option<Request>) {
     }
 }
 
+/// Whether it is for a printer.
+fn is_print(sliced: &Sliced) -> bool {
+    sliced.summary.plan.profile == Profile::Printer
+}
+
 fn totals(ui: &mut Ui, sliced: &Sliced) {
     let (plan, report) = (&sliced.summary.plan, &sliced.summary.report);
     let minutes = (report.duration_s / 60.0).round() as u64;
     let time = match (minutes / 60, minutes % 60) {
+        (0, 0) => format!("about {:.0} s", report.duration_s),
         (0, minutes) => format!("about {minutes} min"),
         (hours, minutes) => format!("about {hours} h {minutes} min"),
     };
+    if !is_print(sliced) {
+        fact(ui, "Time", tr(&time));
+        let work: f64 = report.deposits.iter().map(|one| one.length_mm).sum();
+        fact(ui, "Length of the cuts", format!("{:.2} m", work / 1000.0));
+        if plan.profile == Profile::Mill {
+            let volume = format!("{:.2} cm³", report.removed_mm3 / 1000.0);
+            fact(ui, "Removed material", volume);
+        }
+        fact(ui, "Levels", plan.layers.to_string());
+        return;
+    }
     fact(ui, "Time without heating", tr(&time));
     fact(
         ui,
@@ -1112,6 +1222,13 @@ fn name(role: Role) -> &'static str {
         Role::Support => "Supports",
         Role::Brim => "Brim",
         Role::PrimeLine => "Prime line",
+        Role::Cut => "Cut",
+        Role::Engrave => "Engraving",
+        Role::Score => "Scored line",
+        Role::Rough => "Roughing",
+        Role::Finish => "Finish",
+        Role::Drill => "Drilling",
+        Role::Entry => "Way into the material",
     }
 }
 

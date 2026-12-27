@@ -27,7 +27,7 @@ use std::sync::mpsc::Receiver;
 
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use eframe::egui_wgpu::RenderState;
-use slicerin_engine::{FdmSettings, ObjectId, Vec3};
+use slicerin_engine::{ObjectId, Profile, Settings, Vec3};
 
 pub use assistant::{Answer, RequestId, Tool};
 pub use claude::{Access, Call, CallId, Caller, Heard, Server, listen};
@@ -145,7 +145,7 @@ impl SlicerinApp {
     pub fn new(
         context: &egui::Context,
         graphics: Option<&RenderState>,
-        settings: FdmSettings,
+        settings: Settings,
         mut host: Box<dyn Host>,
         inbox: Receiver<Message>,
     ) -> Self {
@@ -351,6 +351,9 @@ impl SlicerinApp {
         let Some(sliced) = self.studio.result().filter(|_| is_current) else {
             return self.studio.complain("Slice the parts first.");
         };
+        if sliced.summary.plan.profile != Profile::Printer {
+            return self.studio.complain("Only prints can be sent by USB.");
+        }
         match self.result_page.printer.print(sliced) {
             Ok(()) => self.host.wake_printer(),
             Err(error) => self.studio.complain(error.to_string()),
@@ -435,7 +438,12 @@ impl SlicerinApp {
 
     /// The page or, if there is no room next to it, the chat.
     fn main(&mut self, ui: &mut Ui, is_chat: bool) {
-        let title = if is_chat { "Chat" } else { self.page.title() };
+        let profile = self.studio.settings().profile;
+        let title = if is_chat {
+            "Chat"
+        } else {
+            self.page.title(profile)
+        };
         ui::landmark(ui, egui::Role::Main, &tr(title));
         if is_chat {
             return self.show_chat(ui);
@@ -444,13 +452,15 @@ impl SlicerinApp {
         // The keyboard of a phone leaves less space, and must not hide the field.
         let is_smaller = height < self.page_height;
         self.page_height = height;
-        theme::scroll(ui).id_salt(self.page.title()).show(ui, |ui| {
-            self.page(ui);
-            let focused = ui.memory(|memory| memory.focused()).filter(|_| is_smaller);
-            if let Some(field) = focused.and_then(|id| ui.ctx().read_response(id)) {
-                ui.scroll_to_rect(field.rect, Some(egui::Align::Center));
-            }
-        });
+        theme::scroll(ui)
+            .id_salt(self.page.title(Profile::Printer))
+            .show(ui, |ui| {
+                self.page(ui);
+                let focused = ui.memory(|memory| memory.focused()).filter(|_| is_smaller);
+                if let Some(field) = focused.and_then(|id| ui.ctx().read_response(id)) {
+                    ui.scroll_to_rect(field.rect, Some(egui::Align::Center));
+                }
+            });
     }
 
     fn receive(&mut self, ui: &Ui) {
@@ -931,7 +941,8 @@ impl SlicerinApp {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui::landmark(ui, egui::Role::Navigation, &tr("Steps"));
             for (index, page) in Page::ALL.into_iter().enumerate() {
-                if ui::step(ui, index + 1, page, self.page == page, self.is_done(page)) {
+                let title = page.title(self.studio.settings().profile);
+                if ui::step(ui, index + 1, title, self.page == page, self.is_done(page)) {
                     self.go_to(page, Room::of(ui.ctx().content_rect().size()) != Room::Wide);
                 }
             }
@@ -947,7 +958,8 @@ impl SlicerinApp {
             for (index, page) in Page::ALL.into_iter().enumerate() {
                 let is_current = self.page == page && !self.is_chat_open;
                 let is_done = self.is_done(page);
-                if ui::tab(ui, width, index + 1, page, is_current, is_done) {
+                let title = page.title(self.studio.settings().profile);
+                if ui::tab(ui, width, index + 1, title, is_current, is_done) {
                     self.go_to(page, true);
                 }
             }
@@ -985,7 +997,7 @@ impl SlicerinApp {
     }
 
     fn page(&mut self, ui: &mut Ui) {
-        let section = match self.page {
+        match self.page {
             Page::Model => {
                 let cameras = Cameras {
                     has_app: self.host.has_camera(),
@@ -1016,11 +1028,10 @@ impl SlicerinApp {
                 }
                 return;
             }
-            Page::Machine => "machine",
-            Page::Material => "material",
-            Page::Process => "process",
-        };
-        if self.editor.show(ui, section, &mut self.studio) {
+            Page::Machine => ui::choose_profile(ui, &mut self.studio),
+            Page::Material | Page::Process => {}
+        }
+        if self.editor.show(ui, self.page, &mut self.studio) {
             self.studio.commit_draft();
         }
     }

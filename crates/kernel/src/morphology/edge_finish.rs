@@ -23,6 +23,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::distance::closest_of_triangle;
 use crate::geometry::{Solid, SolidError};
 use crate::primitives::{Point3, Tolerance, Vec3};
 use crate::topology::ends;
@@ -320,46 +321,6 @@ impl<'a> Surface<'a> {
         }
         found
     }
-}
-
-/// The point of a triangle that is closest to another point.
-///
-/// It is the foot of the perpendicular if that lies inside, and otherwise on one of the sides.
-///
-/// # References
-///
-/// - [Distance from a point to a plane](https://en.wikipedia.org/wiki/Distance_from_a_point_to_a_plane)
-/// - [Distance from a point to a line](https://en.wikipedia.org/wiki/Distance_from_a_point_to_a_line)
-fn closest_of_triangle(point: Point3, corners: [Point3; 3]) -> Point3 {
-    let [a, b, c] = corners;
-    let sides = [[a, b], [b, c], [c, a]];
-    if let Some(normal) = (b - a).cross(c - a).normalized() {
-        let foot = point - normal * (point - a).dot(normal);
-        let is_inside =
-            |[start, end]: [Point3; 2]| (end - start).cross(foot - start).dot(normal) >= 0.0;
-        if sides.into_iter().all(is_inside) {
-            return foot;
-        }
-    }
-    let on_sides = sides.map(|[start, end]| {
-        let along = end - start;
-        let share = (point - start).dot(along) / along.norm_squared();
-        start.lerp(
-            end,
-            if share.is_nan() {
-                0.0
-            } else {
-                share.clamp(0.0, 1.0)
-            },
-        )
-    });
-    let mut best = on_sides[0];
-    for other in on_sides {
-        if other.distance(point) < best.distance(point) {
-            best = other;
-        }
-    }
-    best
 }
 
 /// A cross section of the tool: the arc from the left face to the right one, and three points

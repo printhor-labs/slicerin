@@ -1,0 +1,22 @@
+[package]
+name = "slicerin-mill"
+description = "Plans milling on three axes for Slicerin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+libm.workspace = true
+schemars.workspace = true
+serde.workspace = true
+slicerin-cam.workspace = true
+slicerin-kernel.workspace = true
+slicerin-motion.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
+[lints]
+workspace = true

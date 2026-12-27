@@ -18,8 +18,10 @@ pub use result::ResultPage;
 pub use settings::Editor;
 
 use eframe::egui::{self, RichText, Sense, Stroke, Ui, vec2};
+use slicerin_engine::Profile;
 
 use crate::language::tr;
+use crate::studio::Studio;
 use crate::theme;
 
 /// The steps from a model to a print, in order. Each one is a page.
@@ -48,15 +50,60 @@ impl Page {
         Self::Result,
     ];
 
-    /// Its name for the user.
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Model => "Model",
-            Self::Machine => "Printer",
-            Self::Material => "Filament",
-            Self::Process => "Process",
-            Self::Result => "Slice",
+    /// Its name for the user, which depends on the machine.
+    pub fn title(self, profile: Profile) -> &'static str {
+        match (self, profile) {
+            (Self::Model, _) => "Model",
+            (Self::Machine, Profile::Printer) => "Printer",
+            (Self::Machine, Profile::Laser) => "Laser",
+            (Self::Machine, Profile::Mill) => "Machine",
+            (Self::Material, Profile::Printer) => "Filament",
+            (Self::Material, Profile::Laser) => "Sheet",
+            (Self::Material, Profile::Mill) => "Tools",
+            (Self::Process, _) => "Process",
+            (Self::Result, Profile::Printer) => "Slice",
+            (Self::Result, _) => "Path",
         }
+    }
+}
+
+/// The card with the kinds of machine. Each one has its own settings, and they are all kept.
+pub fn choose_profile(ui: &mut Ui, studio: &mut Studio) {
+    let current = studio.settings().profile;
+    let mut chosen = current;
+    card(ui, "Kind of machine", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for profile in Profile::ALL {
+                let (name, help) = match profile {
+                    Profile::Printer => ("3D printing", "Builds the part in layers of filament"),
+                    Profile::Laser => ("Laser cutting", "Cuts and engraves flat sheets"),
+                    Profile::Mill => (
+                        "Milling",
+                        "Removes material from a block or a board with a turning cutter",
+                    ),
+                };
+                let button = ui.add(theme::choice(&tr(name), profile == current));
+                if button.on_hover_text(tr(help)).clicked() {
+                    chosen = profile;
+                }
+            }
+        });
+        let text = match current {
+            Profile::Printer => return,
+            Profile::Laser => {
+                "The values are only a start for plywood of 3 mm. Try yours on a piece of the same sheet, \
+                 and never leave a laser alone."
+            }
+            Profile::Mill => {
+                "The values are only a start for soft wood and plastic. Take yours from the maker of the \
+                 cutter, and try the program in the air first."
+            }
+        };
+        help::muted(ui, text);
+    });
+    if chosen != current {
+        studio.draft.profile = chosen;
+        studio.commit_draft();
     }
 }
 
@@ -89,14 +136,14 @@ pub fn tab(
     ui: &mut Ui,
     width: f32,
     number: usize,
-    page: Page,
+    title: &str,
     is_current: bool,
     is_done: bool,
 ) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(width, 50.0), Sense::click());
     response.widget_info(|| {
         let kind = egui::Role::Button;
-        egui::WidgetInfo::selected(kind, true, is_current, tr(page.title()))
+        egui::WidgetInfo::selected(kind, true, is_current, tr(title))
     });
     let painter = ui.painter();
     if is_current || response.has_focus() {
@@ -117,7 +164,7 @@ pub fn tab(
     let place = rect.center_bottom() - vec2(0.0, 12.0);
     let font = egui::FontId::proportional(12.5);
     let center = egui::Align2::CENTER_CENTER;
-    painter.text(place, center, tr(page.title()), font, color);
+    painter.text(place, center, tr(title), font, color);
     response.clicked()
 }
 
@@ -141,7 +188,7 @@ fn number_in_circle(
 }
 
 /// The step of a page: a number and a name inside a pill.
-pub fn step(ui: &mut Ui, number: usize, page: Page, is_current: bool, is_done: bool) -> bool {
+pub fn step(ui: &mut Ui, number: usize, title: &str, is_current: bool, is_done: bool) -> bool {
     let (color, fill, border) = if is_current {
         (theme::ACCENT_STRONG, theme::ACCENT_SOFT, theme::ACCENT)
     } else {
@@ -149,13 +196,13 @@ pub fn step(ui: &mut Ui, number: usize, page: Page, is_current: bool, is_done: b
         (theme::MUTED, none, none)
     };
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let title = ui.painter().layout_no_wrap(tr(page.title()), font, color);
+    let text = ui.painter().layout_no_wrap(tr(title), font, color);
     const HEIGHT: f32 = 32.0;
-    let size = vec2(title.size().x + 48.0, HEIGHT);
+    let size = vec2(text.size().x + 48.0, HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| {
         let kind = egui::Role::Button;
-        egui::WidgetInfo::selected(kind, true, is_current, tr(page.title()))
+        egui::WidgetInfo::selected(kind, true, is_current, tr(title))
     });
     let fill = if response.hovered() && !is_current {
         theme::SURFACE_2
@@ -172,8 +219,8 @@ pub fn step(ui: &mut Ui, number: usize, page: Page, is_current: bool, is_done: b
     painter.rect(rect, HEIGHT / 2.0, fill, stroke, middle);
     let center = rect.left_center() + vec2(HEIGHT / 2.0, 0.0);
     number_in_circle(painter, center, number, is_current, is_done);
-    let place = egui::pos2(rect.left() + 34.0, center.y - title.size().y / 2.0);
-    painter.galley(place, title, color);
+    let place = egui::pos2(rect.left() + 34.0, center.y - text.size().y / 2.0);
+    painter.galley(place, text, color);
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()

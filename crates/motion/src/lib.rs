@@ -8,8 +8,10 @@
 
 mod clock;
 mod program;
+mod route;
 mod verify;
 
 pub use clock::{Clock, Instant, Timeline};
-pub use program::{Engagement, Event, Heater, Profile, Program, Role, Step, Travel, Work};
-pub use verify::{Deposited, Machine, Problem, Statistics, Verified, verify};
+pub use program::{Engagement, Event, Heater, Profile, Program, Role, Step, Tool, Travel, Work};
+pub use route::Route;
+pub use verify::{Blank, CONTACT, Deposited, Head, Machine, Problem, Statistics, Verified, verify};

@@ -4,7 +4,7 @@ use std::f64::consts::FRAC_PI_4;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use slicerin_kernel::Curve3;
+use slicerin_kernel::{Curve3, Cutter};
 
 /// Everything that a machine does, in order.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
@@ -58,6 +58,20 @@ pub enum Engagement {
         /// Height of the bead, in mm. Its top is at the height of the curve.
         height: f64,
     },
+    /// Burns a line with a beam.
+    Beam {
+        /// Part of the full power, from 0 to 1.
+        power: f64,
+        /// Width of the line, in mm.
+        width: f64,
+    },
+    /// Removes material with a cutter that turns.
+    Mill {
+        /// Diameter of the cutter, in mm.
+        width: f64,
+        /// How much the pass removes along Z, at most, in mm.
+        depth: f64,
+    },
 }
 
 /// The purpose of a movement, for previews and statistics.
@@ -85,6 +99,20 @@ pub enum Role {
     /// Thick lines at a side of the bed before everything else, which clean and fill the nozzle.
     /// They are removed afterwards.
     PrimeLine,
+    /// Cuts through the sheet, or along the final outline of a milled part.
+    Cut,
+    /// Fills an area with lines to change its look.
+    Engrave,
+    /// Draws a line on the surface without cutting through.
+    Score,
+    /// Removes most of the material quickly and leaves a little.
+    Rough,
+    /// Removes the last material down to the final surface.
+    Finish,
+    /// Makes a hole with a drill.
+    Drill,
+    /// Goes down into the material, usually slowly.
+    Entry,
 }
 
 /// A value that changes linearly with the length along a curve.
@@ -119,6 +147,29 @@ pub enum Event {
     Retract,
     /// Pushes the filament forward again after [`Retract`](Self::Retract).
     Prime,
+    /// Makes the beam ready, or turns it off. While it is ready, it only burns during work.
+    Beam(bool),
+    /// Turns air or another coolant on or off.
+    Coolant(bool),
+    /// Turns the spindle clockwise, in turns per minute. Zero stops it.
+    Spindle(f64),
+    /// Puts another tool into the spindle.
+    Tool(Tool),
+}
+
+/// A tool of a milling machine.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Tool {
+    /// Its number.
+    pub number: u32,
+    /// The shape of the part that cuts.
+    pub cutter: Cutter,
+    /// How far up it cuts, in mm.
+    pub cutting_length: f64,
+    /// How far it sticks out of its holder, in mm.
+    pub length: f64,
+    /// Radius of the holder, in mm.
+    pub holder_radius: f64,
 }
 
 /// Something that a printer heats.
@@ -167,7 +218,7 @@ impl Profile {
 }
 
 impl Engagement {
-    /// Material added between two fractions of a curve's length, in mm³.
+    /// Material added between two fractions of a curve's length, in mm³. Nothing if it is removed.
     ///
     /// The section of a bead is a rectangle with two half circles at its sides, with the
     /// area `h (w - h) + π h² / 4`. It is linear in the width `w`, so the integral is the
@@ -183,6 +234,7 @@ impl Engagement {
                 let area = height * (width - height) + FRAC_PI_4 * height * height;
                 area * length * (to - from)
             }
+            Self::Beam { .. } | Self::Mill { .. } => 0.0,
         }
     }
 }

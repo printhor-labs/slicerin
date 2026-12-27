@@ -3,9 +3,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::planar::LayerHeights;
+use slicerin_cam::settings::InvalidSetting;
 use slicerin_kernel::{Bounds3, MotionLimits, Point3, Vec3};
-use slicerin_motion::Machine;
-use thiserror::Error;
+use slicerin_motion::{Head, Machine};
 
 /// Everything that a print depends on, apart from the part.
 ///
@@ -305,20 +305,6 @@ impl Default for ProcessSettings {
     }
 }
 
-/// A setting with a value that cannot be used.
-#[derive(Debug, Clone, Copy, PartialEq, Error)]
-#[error("`{name}` must be from {min} to {max}, but it is {value}")]
-pub struct InvalidSetting {
-    /// Where the setting is, such as `process.walls`.
-    pub name: &'static str,
-    /// Its value.
-    pub value: f64,
-    /// The smallest value accepted.
-    pub min: f64,
-    /// The largest value accepted.
-    pub max: f64,
-}
-
 impl FdmSettings {
     /// Checks all values and returns all problems.
     ///
@@ -603,18 +589,7 @@ impl FdmSettings {
                 LARGE,
             ),
         ];
-        let wrong = checks.into_iter().filter_map(|(name, value, min, max)| {
-            // Written so that NaN is rejected too.
-            let is_valid = value >= min && value <= max;
-            (!is_valid).then_some(InvalidSetting {
-                name,
-                value,
-                min,
-                max,
-            })
-        });
-        let wrong: Vec<_> = wrong.collect();
-        if wrong.is_empty() { Ok(()) } else { Err(wrong) }
+        slicerin_cam::settings::check(checks)
     }
 
     /// The heights of the layers.
@@ -646,9 +621,16 @@ impl FdmSettings {
                 ),
                 deviation: machine.corner_deviation_mm,
             },
-            deposit_temperature: self.material.min_nozzle_temperature_c,
-            retraction_time: machine.retraction_length_mm / machine.retraction_speed_mm_s,
+            head: Head::Extruder {
+                deposit_temperature: self.material.min_nozzle_temperature_c,
+                retraction_time: self.retraction_time(),
+            },
         }
+    }
+
+    /// Time to retract the filament or to prime it again, in seconds.
+    pub fn retraction_time(&self) -> f64 {
+        self.machine.retraction_length_mm / self.machine.retraction_speed_mm_s
     }
 }
 

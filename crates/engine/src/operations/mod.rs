@@ -23,7 +23,7 @@ pub use documents::{
 pub(crate) use exchange::read_model;
 pub use exchange::{
     Bytes, ExportModel, ExportedModel, ImportModel, MakePhotoSheet, ModelFormat, NamedFile,
-    PHOTO_ADVICE, PhotoSheet, is_photo, is_scan,
+    PHOTO_ADVICE, PhotoSheet, is_drawing, is_photo, is_scan,
 };
 pub use inspection::{
     DefectGroup, DefectName, InspectObject, Measurements, RepairSummary, SectionObject,
@@ -178,10 +178,15 @@ const OPERATIONS: &[Entry] = &[
 /// What an AI model should know before it uses the operations. Each host adds what it does in its
 /// own way, such as files.
 pub const GUIDE: &str = "\
-Slicerin prepares 3D models for printing. There is one document with objects and settings. Lengths \
+Slicerin prepares 3D models for printing, and for cutting with a laser or milling. There is one document with objects and settings. Lengths \
 are in millimetres, angles in radians unless a name ends in `_deg`, X is to the right, Y to the \
 back and Z up; the origin of a placement is the middle of the bed.
 You can make parts, change them and prepare their print.
+The setting `profile` chooses the machine: `printer`, `laser` (settings in `laser`) or `mill` (settings in \
+`mill`). Change it with `adjust_settings`, for example {\"changes\": {\"profile\": \"laser\"}}. A laser cuts flat \
+parts out of a sheet, best from an SVG or DXF drawing. A mill removes material from above only, and the \
+part must be reachable from there. Power, speeds and depths depend on the material and the machine: \
+never present the defaults as safe, and tell the user to try them on waste.
 To make a part, describe it to yourself with its main dimensions first, and ask the user about those \
 that are missing and matter. Then use `create_object` with a recipe: named parameters for the \
 dimensions that may change, and one step for each feature, with a name that the user would \

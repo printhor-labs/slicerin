@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 image.workspace = true
 kamadak-exif.workspace = true
+libm.workspace = true
 quick-xml.workspace = true
 slicerin-kernel.workspace = true
 thiserror.workspace = true

@@ -7,12 +7,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use slicerin_fdm::FdmSettings;
 use slicerin_kernel::{Repairs, Solid, SolidError, Tolerance};
 
 use crate::error::OperationError;
 use crate::placement::Placement;
 use crate::recipe::{Materials, ModelReference, Recipe};
+use crate::settings::Settings;
+use crate::sheet::Outlines;
 
 /// Identifies an object of a document. It never changes and is never used again for
 /// another one.
@@ -36,6 +37,8 @@ pub struct Object {
     pub solid: Solid,
     pub repairs: Repairs,
     pub turned: Turned,
+    /// The exact lines, if it is a drawing that was not changed.
+    pub outlines: Option<Arc<Outlines>>,
 }
 
 /// The latest forms of an object that is scaled or turned, because one operation needs them several
@@ -161,7 +164,7 @@ impl From<Object> for Placed {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
     pub objects: BTreeMap<ObjectId, Placed>,
-    pub settings: FdmSettings,
+    pub settings: Settings,
     /// The identifier of the next object.
     pub next: ObjectId,
 }
@@ -170,7 +173,7 @@ impl Default for Document {
     fn default() -> Self {
         Self {
             objects: BTreeMap::new(),
-            settings: FdmSettings::default(),
+            settings: Settings::default(),
             next: ObjectId(1),
         }
     }
@@ -193,7 +196,7 @@ pub enum Command {
     /// Gives an object another form or name, in the same place.
     Reshape(ObjectId, Arc<Object>),
     Place(Vec<(ObjectId, Placement)>),
-    ChangeSettings(Box<FdmSettings>),
+    ChangeSettings(Box<Settings>),
 }
 
 impl Document {

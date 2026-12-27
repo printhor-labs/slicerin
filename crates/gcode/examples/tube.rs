@@ -15,7 +15,7 @@ use slicerin_kernel::{
     Arc2, Arc3, Bounds3, Curve3, Frame, MotionLimits, Point2, Point3, Tolerance, Vec3,
 };
 use slicerin_motion::{
-    Engagement, Event, Heater, Machine, Profile, Program, Role, Step, Work, verify,
+    Engagement, Event, Head, Heater, Machine, Profile, Program, Role, Step, Work, verify,
 };
 
 const RADIUS: f64 = 20.0;
@@ -55,8 +55,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             acceleration: Vec3::new(1000.0, 1000.0, 100.0),
             deviation: 0.01,
         },
-        deposit_temperature: 180.0,
-        retraction_time: 0.0,
+        head: Head::Extruder {
+            deposit_temperature: 180.0,
+            retraction_time: 0.0,
+        },
     };
     let tolerance = Tolerance::default();
     let verified = verify(&program, &machine, &tolerance).map_err(|problems| {
@@ -71,6 +73,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             length: 1.0,
             speed: 30.0,
         },
+        full_power: 1000.0,
+        has_tool_changer: false,
+        origin: Vec3::ZERO,
     };
     let text = write(&verified, &settings, &tolerance)?;
     io::stdout().write_all(text.as_bytes())?;

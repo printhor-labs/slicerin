@@ -2,7 +2,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use slicerin_fdm::InvalidSetting;
+use slicerin_cam::settings::InvalidSetting;
 use slicerin_kernel::{
     Affine3, Bounds2, Point2, Point3, Rotation3, Solid, SolidError, Tolerance, Vec2, Vec3,
 };

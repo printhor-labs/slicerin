@@ -183,7 +183,9 @@ impl Diagnostic {
             | DiagnosticCode::ThinFeature
             | DiagnosticCode::Floating
             | DiagnosticCode::ShortLayer
-            | DiagnosticCode::NoRoomToPrime => Severity::Warning,
+            | DiagnosticCode::NoRoomToPrime
+            | DiagnosticCode::PartsTooClose
+            | DiagnosticCode::CutterTooLarge => Severity::Warning,
         }
     }
 }
@@ -215,6 +217,10 @@ pub enum DiagnosticCode {
     ShortLayer,
     /// Something else is where the prime line would be.
     NoRoomToPrime,
+    /// Two parts are so close that the cut around one goes into the other.
+    PartsTooClose,
+    /// The cutter does not fit between two walls, so material is left there.
+    CutterTooLarge,
 }
 
 impl DiagnosticCode {
@@ -270,6 +276,14 @@ impl DiagnosticCode {
                 "Something of the first layer is in the way of the prime line, or the bed is too \
                  small for it. The nozzle is not cleaned before the print."
             }
+            Self::PartsTooClose => {
+                "The cut around one part goes through the edge of another one, because there is less \
+                 room between them than the cut is wide."
+            }
+            Self::CutterTooLarge => {
+                "The cutter does not fit between the walls here, so some material that is not part of \
+                 the model remains."
+            }
         }
     }
 
@@ -300,6 +314,10 @@ impl DiagnosticCode {
                 "Choose another side of the bed for the prime line, make it shorter, or move the \
                  parts.",
             ),
+            Self::PartsTooClose => Some("Move the parts apart, or arrange them with a larger gap."),
+            Self::CutterTooLarge => {
+                Some("Use a thinner cutter, or make this place of the model wider.")
+            }
         }
     }
 }
@@ -330,6 +348,8 @@ impl fmt::Display for DiagnosticCode {
             Self::Floating => "a part of the layer starts in the air",
             Self::ShortLayer => "the layer has less time to cool than requested",
             Self::NoRoomToPrime => "the prime line has no room, so it was left out",
+            Self::PartsTooClose => "the cut around a part goes into another one",
+            Self::CutterTooLarge => "the cutter does not fit here, so material is left",
         })
     }
 }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use slicerin_engine::FdmSettings;
+use slicerin_engine::Settings;
 
 /// All settings that have a name. The host keeps them between visits.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -33,14 +33,14 @@ impl SavedSettings {
     }
 
     /// Whether these are the same as when they were saved. Settings without a name are not.
-    pub fn is_saved(&self, settings: &FdmSettings) -> bool {
+    pub fn is_saved(&self, settings: &Settings) -> bool {
         let current = self.current.as_ref();
         let saved = current.and_then(|name| self.get(name)?.ok());
         saved.as_ref() == Some(settings)
     }
 
     /// Keeps settings under a name, in the place of those that had it. They are in use now.
-    pub fn save(&mut self, name: &str, settings: &FdmSettings) {
+    pub fn save(&mut self, name: &str, settings: &Settings) {
         if let Ok(value) = serde_json::to_value(settings) {
             self.all.insert(name.to_owned(), value);
             self.current = Some(name.to_owned());
@@ -48,7 +48,7 @@ impl SavedSettings {
     }
 
     /// The settings with this name, or why they cannot be read any more.
-    pub fn get(&self, name: &str) -> Option<Result<FdmSettings, String>> {
+    pub fn get(&self, name: &str) -> Option<Result<Settings, String>> {
         let value = self.all.get(name)?;
         let settings = serde_json::from_value(value.clone());
         Some(settings.map_err(|error| error.to_string()))
@@ -83,7 +83,7 @@ mod tests {
     #[test]
     fn settings_are_kept_under_names() {
         let mut saved = SavedSettings::default();
-        let mut settings = FdmSettings::default();
+        let mut settings = Settings::default();
         assert!(!saved.is_saved(&settings));
         saved.save("PLA", &settings);
         assert!(saved.is_saved(&settings));
@@ -107,7 +107,7 @@ mod tests {
         let text = r#"{ "current": "old", "all": { "old": { "process": { "colour": 3 } } } }"#;
         let saved: SavedSettings = serde_json::from_str(text).unwrap();
         assert!(saved.get("old").unwrap().unwrap_err().contains("colour"));
-        assert!(!saved.is_saved(&FdmSettings::default()));
+        assert!(!saved.is_saved(&Settings::default()));
         let file = String::from_utf8(saved.file("old").unwrap()).unwrap();
         assert!(file.contains("colour"));
     }

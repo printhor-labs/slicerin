@@ -6,11 +6,11 @@ use std::collections::BTreeSet;
 
 use slicerin_engine::{
     AdjustSettings, Alternative, ArrangeObjects, Bytes, ChangeSettings, CompareAlternatives,
-    CreateDocument, DrawLayer, DrawObjects, Effect, FdmSettings, ImportModel, InspectObject,
-    LayObject, ListObjects, Measurements, Monitor, NewPlacement, ObjectId, OpenJob, OperationError,
+    CreateDocument, DrawLayer, DrawObjects, Effect, ImportModel, InspectObject, LayObject,
+    ListObjects, Measurements, Monitor, NewPlacement, ObjectId, OpenJob, OperationError,
     PlaceObject, Placement, PlanId, PlanObjects, Point2, Preview, RedoChange, RemoveObject,
-    SaveJob, SectionObject, Session, SuggestOrientations, TurnObject, UndoChange, VerifyPlan,
-    WriteGcode, catalogue,
+    SaveJob, SectionObject, Session, Settings, SuggestOrientations, TurnObject, UndoChange,
+    VerifyPlan, WriteGcode, catalogue,
 };
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -34,7 +34,7 @@ fn objects(session: &mut Session) -> Vec<(u32, String)> {
 }
 
 fn with_walls(walls: u32) -> ChangeSettings {
-    let mut settings = FdmSettings::default();
+    let mut settings = Settings::default();
     settings.process.walls = walls;
     ChangeSettings { settings }
 }
@@ -140,7 +140,7 @@ fn errors_tell_what_would_be_accepted() {
     assert_eq!(message(error), "there is no object 9; the document has 1");
 
     let before = session.clone();
-    let mut settings = FdmSettings::default();
+    let mut settings = Settings::default();
     settings.process.infill_density = 20.0;
     let error = session.run(&ChangeSettings { settings }, &()).unwrap_err();
     let expected = "`process.infill_density` must be from 0 to 1, but it is 20";
@@ -197,7 +197,7 @@ fn a_wrong_job_is_rejected() {
 fn an_unsafe_plan_is_not_written() {
     let mut session = Session::default();
     import(&mut session, "a.stl");
-    let mut settings = FdmSettings::default();
+    let mut settings = Settings::default();
     // The part fits, but not the skirt.
     settings.machine.bed_width_mm = 15.0;
     settings.machine.bed_depth_mm = 15.0;

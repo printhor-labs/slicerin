@@ -560,6 +560,42 @@ async function main(browser, server) {
   execFileSync(cli, ["slice", join(FIXTURES, "trio.3mf"), "--settings", settings, "-o", expected]);
   check(together.equals(readFileSync(expected)), "several parts of a 3MF file give the same G-code too");
 
+  // The other machines, with the same parts. Each one has its own pages.
+  for (const [profile, choice, before, page, fact] of [
+    ["laser", "Laser cutting", "Printer", "Sheet", "Length of the cuts"],
+    ["mill", "Milling", "Laser", "Tools", "Removed material"],
+  ]) {
+    await pressNamed(before);
+    await pressNamed(choice);
+    await showText(true);
+    await useNamed(page);
+    await examine(`the page "${page}"`);
+    await showText(false);
+    await picture(`${profile}-settings`);
+    await run("document.getElementById('app').focus()");
+    await press("Enter", "Enter", 13);
+    // It may be too quick to see that it calculates.
+    await showText(true);
+    await until(() => run(`document.getElementById("text").innerText.includes("${fact}")`), `the result for "${profile}"`);
+    await examine(`the result for "${profile}"`);
+    await showText(false);
+    await picture(`${profile}-path`);
+    await press("s", "KeyS", 83);
+    const made = await downloaded("trio.gcode");
+    const own = join(folder, `${profile}.json`);
+    writeFileSync(own, JSON.stringify({ ...JSON.parse(readFileSync(settings)), profile }));
+    execFileSync(cli, ["slice", join(FIXTURES, "trio.3mf"), "--settings", own, "-o", expected]);
+    check(made.equals(readFileSync(expected)), `the G-code for the profile "${profile}" is that of the command line`);
+  }
+  // Undoing both choices leads back to the printer.
+  await showText(true);
+  await useNamed("Undo");
+  await until(() => run(`Boolean(${named("Sheet")})`), "the laser is back");
+  await useNamed("Undo");
+  await until(() => run(`Boolean(${named("Filament")})`), "the printer is back");
+  await showText(false);
+  await run("document.getElementById('app').focus()");
+
   await press("z", "KeyZ", 90);
   await drop("ring.xyz", scan(20000));
   await says("Calculating the surface of the scan");

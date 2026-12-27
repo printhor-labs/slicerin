@@ -4279,6 +4279,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "slicerin-cut"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "slicerin-cam",
+ "slicerin-kernel",
+ "slicerin-motion",
+ "thiserror 2.0.21",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "slicerin-engine"
 version = "0.1.0"
 dependencies = [
@@ -4291,10 +4304,12 @@ dependencies = [
  "serde",
  "serde_json",
  "slicerin-cam",
+ "slicerin-cut",
  "slicerin-fdm",
  "slicerin-formats",
  "slicerin-gcode",
  "slicerin-kernel",
+ "slicerin-mill",
  "slicerin-motion",
  "slicerin-reconstruct",
  "thiserror 2.0.21",
@@ -4322,6 +4337,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "kamadak-exif",
+ "libm",
  "proptest",
  "quick-xml 0.43.0",
  "slicerin-kernel",
@@ -4369,6 +4385,20 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wasm-bindgen-test",
+]
+
+[[package]]
+name = "slicerin-mill"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "schemars",
+ "serde",
+ "slicerin-cam",
+ "slicerin-kernel",
+ "slicerin-motion",
+ "thiserror 2.0.21",
  "wasm-bindgen-test",
 ]
 
