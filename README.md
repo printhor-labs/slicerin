@@ -90,7 +90,7 @@ cargo build --release -p slicerin-app      # target/release/slicerin-app
 
    ```console
    $ cargo run -q -p slicerin-cli -- --version
-   slicerin 0.1.0
+   slicerin 0.1.1
    ```
 
 2. Logs go to standard error, separate from results. This discards the results and shows only the log:
@@ -107,7 +107,7 @@ cargo build --release -p slicerin-app      # target/release/slicerin-app
    cargo test -p slicerin-app --test ui --target wasm32-unknown-unknown
    ```
 
-4. With `trunk serve` running, <http://127.0.0.1:8080> shows "Slicerin", "Version 0.1.0" and an empty bed. It needs a browser with WebGPU or WebGL 2.
+4. With `trunk serve` running, <http://127.0.0.1:8080> shows "Slicerin", "Version 0.1.1" and an empty bed. It needs a browser with WebGPU or WebGL 2.
 
 5. A model is read and cut. The plate measures 40 x 20 x 10 mm and has a square hole of 10 mm, so its volume is
    7000 mm³ and each section has 700 mm²:
@@ -301,12 +301,31 @@ The base becomes flat, and the photos never leave your device unless you share t
 
 ## Use with an AI client
 
+### Claude Desktop
+
+Open `slicerin.mcpb` with Claude Desktop, or drag it to Settings > Extensions, and choose the folder of your models. Then ask for a part. It
+appears in 3D inside the conversation, where you can turn it, and after slicing you can go through the layers or follow the path of the tool.
+
+The CI builds the file for macOS and Windows (artifact `slicerin.mcpb`). To build it for your own computer, with Node.js and the version of
+`wasm-bindgen-cli` in `Cargo.toml`:
+
+```sh
+node extension/build.mjs        # target/extension/slicerin.mcpb
+```
+
+This is new, and has [not been tried in all systems](docs/decisions/0020-extension-for-claude-desktop.md).
+
+### Other clients
+
 `slicerin-mcp` is a server for clients of the [Model Context Protocol](https://modelcontextprotocol.io). Build it with
 `cargo build --release -p slicerin-mcp`, and let the client start it with the folder of your models:
 
 ```json
 { "mcpServers": { "slicerin": { "command": "/path/to/slicerin-mcp", "args": ["--folder", "/path/to/models"] } } }
 ```
+
+A client that can show pages in the conversation ([MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)) also gets the view in
+3D with `--viewer target/extension/viewer.html`.
 
 Then describe the part that you need: "a bracket 40 mm wide with two holes for M4 screws in each arm". The assistant makes it from
 named dimensions and steps, looks at it, checks whether it can be printed, and changes it when you ask. It can round and chamfer edges, make threads and
@@ -396,8 +415,26 @@ The tests of `kernel` also check that each of its modules only uses those below 
 
 ## Publish
 
+### Web app
+
 `dist/` is a static site that works in any folder of any server. `.github/workflows/pages.yml` publishes it to GitHub Pages
 after CI passes on the main branch; first choose "GitHub Actions" as the source in the settings of the repository.
+
+### Crates
+
+Five crates are useful without Slicerin and are ready for [crates.io](https://crates.io), each with its own README:
+[`slicerin-kernel`](crates/kernel/README.md), [`slicerin-motion`](crates/motion/README.md), [`slicerin-gcode`](crates/gcode/README.md),
+[`slicerin-formats`](crates/formats/README.md) and [`slicerin-reconstruct`](crates/reconstruct/README.md). The others belong to the
+program. This checks the packages without publishing anything:
+
+```sh
+cargo publish --dry-run --locked -p slicerin-kernel -p slicerin-motion -p slicerin-gcode -p slicerin-formats -p slicerin-reconstruct
+```
+
+After `cargo login`, the same command without `--dry-run` publishes them in the right order. A published version cannot be replaced or
+deleted, only withdrawn with `cargo yank`. For a new version, change it in `[workspace.package]` and in the five entries of
+`[workspace.dependencies]` in `Cargo.toml`, in `crates/app/web/viewer.html` and in the examples of this file. The page and the
+extension have the same version.
 
 ## Debug
 
@@ -405,3 +442,10 @@ after CI passes on the main branch; first choose "GitHub Actions" as the source 
   own crates are not optimised in debug builds, so they are easy to step through.
 - Set `RUST_LOG` to change what native builds log, for example `RUST_LOG=slicerin_app=debug`.
 - In the browser, logs and panics appear in the developer console.
+
+## Licence
+
+Copyright (c) 2026 Printhor Labs community. Distributed under the MIT License; see [LICENSE](LICENSE).
+
+The project is founded on published research, which is cited next to the code that uses it. All rights in those works belong to
+their respective authors, publishers or other rights holders; see [NOTICE](NOTICE).

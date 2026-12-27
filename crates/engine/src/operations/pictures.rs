@@ -131,7 +131,7 @@ fn style(role: Role) -> ([u8; 3], &'static str) {
         Role::Rough => ([245, 200, 80], "clearing"),
         Role::Finish => ([90, 200, 130], "finishing"),
         Role::Drill => ([200, 60, 70], "drilling"),
-        Role::Entry => ([120, 210, 220], "ways into the material"),
+        Role::Entry => ([120, 210, 220], "ways into and out of the material"),
     }
 }
 

@@ -24,3 +24,8 @@ pub use write::{Dialect, Retraction, Settings, WriteError, write, write_with_lin
 fn filament_area(diameter: f64) -> f64 {
     std::f64::consts::FRAC_PI_4 * diameter * diameter
 }
+
+/// The examples of the README are tests too.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

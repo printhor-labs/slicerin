@@ -1,10 +1,15 @@
 [package]
 name = "slicerin-formats"
-description = "Reads and writes the file formats of Slicerin"
+description = "Robust readers and writers of manufacturing file formats: STL, 3MF, PLY, XYZ, SVG, DXF and photographs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["stl", "3mf", "dxf", "ply", "mesh"]
+categories = ["parser-implementations", "encoding", "rendering::data-formats"]
+publish = true
 
 [dependencies]
 image.workspace = true

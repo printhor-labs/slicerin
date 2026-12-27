@@ -5,6 +5,7 @@ mod curve;
 mod fit;
 mod path;
 pub(crate) mod region;
+mod sliver;
 mod solid;
 mod surface;
 mod svg;

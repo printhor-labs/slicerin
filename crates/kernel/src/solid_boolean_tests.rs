@@ -141,7 +141,7 @@ fn results_are_identical_on_every_platform() {
         hash(&numbers)
     });
     let expected = [
-        84_915_632_046_889_092,
+        16_149_578_732_203_607_574,
         4_818_239_594_277_035_661,
         10_275_778_936_244_457_525,
     ];
@@ -215,5 +215,62 @@ proptest! {
             prop_assert!((left + common - a.volume()).abs() < 1e-3);
             prop_assert!((right + common - other.volume()).abs() < 1e-3);
         }
+    }
+}
+
+/// Balls that are stretched and turned, one after another along a line, as in the body of an animal.
+fn chain(count: usize, radius: f64) -> Vec<Solid> {
+    let ball = Solid::ball(radius, &tolerance()).unwrap();
+    let links = (0..count).map(|index| {
+        let n = index as f64;
+        let axis = Vec3::new(0.3, 1.0, 0.2 * (n % 3.0));
+        let turn = Affine3::rotation(Rotation3::from_axis_angle(axis, 0.35 + 0.4 * n).unwrap());
+        let scale = Affine3::scale(Vec3::new(1.0 + 0.1 * (n % 4.0), 0.8, 0.9));
+        let shift = Vec3::new(0.45 * n, 0.0, 0.1 * (n % 2.0)) * radius;
+        let place = Affine3::translation(shift) * turn * scale;
+        ball.transformed(place, &tolerance()).unwrap()
+    });
+    links.collect()
+}
+
+/// Triangles whose height is at most the grid. The next boolean would divide them again.
+fn slivers(solid: &Solid) -> usize {
+    let is_thin = |[a, b, c]: &[Point3; 3]| {
+        let sides = [*b - *a, *c - *b, *a - *c].map(Vec3::norm);
+        let longest = sides.into_iter().fold(0.0, f64::max);
+        (*b - *a).cross(*c - *a).norm() <= tolerance().grid * longest
+    };
+    solid.mesh().corners().filter(is_thin).count()
+}
+
+#[test]
+fn a_chain_of_unions_leaves_no_slivers() {
+    let links = chain(6, 3.0);
+    let mut all = links[0].clone();
+    for link in &links[1..] {
+        all = all.union(link, &tolerance()).unwrap();
+        assert!(all.is_closed());
+        assert_eq!(slivers(&all), 0);
+    }
+    let at_once = Solid::united(&links, &tolerance()).unwrap();
+    assert_close!(all.volume(), at_once.volume(), 1e-4);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "measures the speed"]
+fn speed_of_a_chain_of_unions() {
+    let links = chain(12, 15.0);
+    let mut all = links[0].clone();
+    for (index, link) in links.iter().enumerate().skip(1) {
+        let start = std::time::Instant::now();
+        all = all.union(link, &tolerance()).unwrap();
+        let report = format!(
+            "union {index}: {:.2} s, {} triangles, {} slivers\n",
+            start.elapsed().as_secs_f64(),
+            all.mesh().triangles().len(),
+            slivers(&all)
+        );
+        std::io::Write::write_all(&mut std::io::stdout(), report.as_bytes()).unwrap();
     }
 }

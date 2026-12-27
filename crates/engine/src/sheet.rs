@@ -7,7 +7,8 @@ use slicerin_cut::SheetPart;
 use slicerin_formats::drawing::{Drawing, is_closed};
 use slicerin_formats::import_drawing;
 use slicerin_kernel::{
-    Affine2, FillRule, Line, Path2, Point2, Region2, Rotation3, Solid, Tolerance, Vec2, Vec3,
+    Affine2, Bounds2, FillRule, Line, Location, Outline, Path2, Point2, Region2, Rotation3, Solid,
+    Tolerance, Vec2, Vec3,
 };
 
 use crate::document::{Object, Origin, Turned};
@@ -156,6 +157,49 @@ pub(crate) fn flat(placement: &Placement, center: Point2, bed: Vec2) -> Option<A
     })
 }
 
+/// The box around the places where a solid does not have the outline of its section, or nothing if it
+/// has the same one at all heights.
+///
+/// A solid with the same outline everywhere only has a flat top, a flat bottom and upright sides. So
+/// each triangle between the top and the bottom must lie on the outline, seen from above: its corners
+/// are at most `EVEN` mm away from it, and it is not wider than that.
+///
+/// # References
+///
+/// - [Prism](https://en.wikipedia.org/wiki/Prism_(geometry))
+pub(crate) fn uneven(solid: &Solid, section: &Region2) -> Option<Bounds2> {
+    /// Smaller differences are not wider than a usual cut, in mm.
+    const EVEN: f64 = 0.1;
+    let outline = Outline::new(section, EVEN);
+    if outline.is_empty() {
+        return None;
+    }
+    let (bottom, top) = (solid.bounds().min().z, solid.bounds().max().z);
+    let mesh = solid.mesh();
+    // Each corner belongs to several triangles.
+    let mut known: Vec<Option<bool>> = vec![None; mesh.vertices().len()];
+    let mut places = Vec::new();
+    for triangle in mesh.triangles() {
+        let corners = triangle.map(|vertex| mesh.vertices()[vertex as usize]);
+        let is_at = |height: f64| corners.iter().all(|c| (c.z - height).abs() <= EVEN);
+        if is_at(bottom) || is_at(top) {
+            continue;
+        }
+        let seen = corners.map(|corner| Point2::new(corner.x, corner.y));
+        let [a, b, c] = seen;
+        let longest = a.distance(b).max(b.distance(c)).max(c.distance(a));
+        let is_wide = (b - a).cross(c - a).abs() > EVEN * longest;
+        let mut is_away = |index: usize| {
+            *known[triangle[index] as usize]
+                .get_or_insert_with(|| outline.locate(seen[index]) != Location::Boundary)
+        };
+        if is_wide || (0..3).any(&mut is_away) {
+            places.extend(seen);
+        }
+    }
+    Bounds2::from_points(places)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_arch = "wasm32")]
@@ -180,6 +224,34 @@ mod tests {
         assert!((part.filled.area(1e-6) - 50.0).abs() < 1e-6);
         assert_eq!(part.lines.len(), 1);
         assert!(part.lines[0].length(1e-6) - 10.0 < 1e-6);
+    }
+
+    #[test]
+    fn steps_slopes_and_pockets_are_not_even() {
+        let tolerance = Tolerance::default();
+        let rectangle = |x: f64, width: f64| {
+            let corners = [(x, 0.0), (x + width, 0.0), (x + width, 10.0), (x, 10.0)];
+            let corners = corners.map(|(x, y)| Point2::new(x, y));
+            let sides = (0..4).map(|i| Line::new(corners[i], corners[(i + 1) % 4]).into());
+            let path = Path2::new(sides.collect(), 0.0).unwrap();
+            let region = Region2::from_loops(&[path], FillRule::NonZero, &tolerance);
+            region.unwrap().region
+        };
+        let block = |x: f64, width: f64, height: f64| {
+            Solid::extrusion(&rectangle(x, width), height, &tolerance).unwrap()
+        };
+        let found = |solid: &Solid, x: f64, width: f64| uneven(solid, &rectangle(x, width));
+        let whole = block(0.0, 30.0, 3.0);
+        assert_eq!(found(&whole, 0.0, 30.0), None);
+        // The corners of this step are all on the outline of the section at half height.
+        let step = block(0.0, 20.0, 3.0).union(&block(0.0, 30.0, 2.0), &tolerance);
+        let place = found(&step.unwrap(), 0.0, 30.0).unwrap();
+        assert!((place.max().x - 30.0).abs() < 1e-6 && (place.min().x - 20.0).abs() < 1e-6);
+        let step = block(0.0, 20.0, 3.0).union(&block(0.0, 30.0, 1.0), &tolerance);
+        assert!(found(&step.unwrap(), 0.0, 20.0).is_some());
+        // A step that is thinner than a cut does not matter.
+        let step = block(0.0, 30.0, 3.0).union(&block(0.0, 30.05, 1.0), &tolerance);
+        assert_eq!(found(&step.unwrap(), 0.0, 30.0), None);
     }
 
     #[test]

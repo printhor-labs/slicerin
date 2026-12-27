@@ -1,0 +1,34 @@
+{
+  "manifest_version": "0.3",
+  "name": "slicerin",
+  "display_name": "Slicerin",
+  "version": "0.0.0",
+  "description": "Make and change 3D parts by talking, see them in 3D, and prepare them for a 3D printer, a laser or a milling machine.",
+  "long_description": "Claude designs parts, opens models (STL, 3MF, PLY, SVG, DXF), scans and photos, changes them, plans the work of the machine and saves verified G-code. The parts, the layers and the path of the tool appear in 3D inside the conversation.\n\nEverything is calculated on your computer. Slicerin only reads and writes in the folder that you choose, and never replaces a file. What Claude sees of a part, such as its measurements and pictures, is part of your conversation.\n\nThis is a beta: check the G-code before you use it, and stay near the machine.",
+  "author": { "name": "Printhor Labs", "url": "https://github.com/printhor-labs" },
+  "repository": { "type": "git", "url": "https://github.com/printhor-labs/slicerin.git" },
+  "homepage": "https://github.com/printhor-labs/slicerin",
+  "support": "https://github.com/printhor-labs/slicerin/issues",
+  "icon": "icon.png",
+  "server": {
+    "type": "binary",
+    "entry_point": "server/slicerin-mcp",
+    "mcp_config": {
+      "command": "${__dirname}/server/slicerin-mcp",
+      "args": ["--create-folder", "--folder", "${user_config.folder}", "--viewer", "${__dirname}/viewer.html"],
+      "env": {}
+    }
+  },
+  "tools_generated": true,
+  "keywords": ["3d printing", "cad", "cnc", "laser", "g-code", "stl"],
+  "compatibility": { "platforms": [] },
+  "user_config": {
+    "folder": {
+      "type": "directory",
+      "title": "Folder of your models",
+      "description": "Slicerin opens models from this folder and saves new files in it. It cannot use any other folder.",
+      "required": true,
+      "default": "${DOCUMENTS}/Slicerin"
+    }
+  }
+}

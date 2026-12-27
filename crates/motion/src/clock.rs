@@ -1,7 +1,9 @@
 //! When the tool is where.
 
+use serde::{Deserialize, Serialize};
+
 /// The tool at one time.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Instant {
     /// Time since the start, in seconds.
     pub time: f64,

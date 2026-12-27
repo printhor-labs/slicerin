@@ -184,3 +184,8 @@ pub fn import_drawing(bytes: &[u8]) -> Result<drawing::Drawing, ImportError> {
         Ok(dxf::read(bytes)?)
     }
 }
+
+/// The examples of the README are tests too.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

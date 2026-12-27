@@ -155,6 +155,30 @@ impl Exact {
         }
     }
 
+    /// The same number, whose interval is at most a few roundings wide if it was wider than `width`.
+    ///
+    /// This computes the exact value once. It is worth it for a number that is compared many times,
+    /// because the comparisons then rarely need fractions.
+    pub(crate) fn narrowed(self, width: f64) -> Self {
+        // An interval without limits has an infinite width.
+        if self.interval().width() <= width {
+            return self;
+        }
+        let value = self.rational().reduced();
+        let near = value.to_f64();
+        if !near.is_finite() {
+            return self;
+        }
+        if Rational::exactly(near).minus(&value).sign() == Ordering::Equal {
+            return Self::new(near);
+        }
+        Self(Repr::Pending {
+            interval: Interval::between(near.next_down(), near.next_up()),
+            source: Arc::new(Known([value])),
+            index: 0,
+        })
+    }
+
     fn depth(&self) -> u32 {
         match &self.0 {
             Repr::Float(_) => 0,
@@ -296,6 +320,18 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
     use super::*;
+
+    #[test]
+    fn narrowing_keeps_the_value() {
+        let [one, three] = [1.0, 3.0].map(Exact::new);
+        let third = one.divided_by(&three).unwrap();
+        // The difference is exactly zero, but its interval only says that it is small.
+        let nothing = &(&third * &three) - &one;
+        assert_eq!(nothing.clone().narrowed(0.0).interval().single(), Some(0.0));
+        let narrow = third.clone().narrowed(0.0);
+        assert!(narrow == third);
+        assert!(narrow.interval().width() <= 4.0 * f64::EPSILON);
+    }
 
     #[test]
     fn thirds_add_up_to_one() {

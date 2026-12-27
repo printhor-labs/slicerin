@@ -459,3 +459,94 @@ fn photos_need_the_sheet() {
     assert_eq!(found["photos"][0]["verdict"], "good");
     assert_eq!(found["next"], "go_around");
 }
+
+/// What a client says that can show pages in the conversation.
+fn with_pages() -> Value {
+    let page = json!({ "mimeTypes": ["text/html;profile=mcp-app"] });
+    json!({ "extensions": { "io.modelcontextprotocol/ui": page } })
+}
+
+/// The names of the tools that a client gets.
+fn tool_names(client: &mut Client) -> Vec<String> {
+    let tools = client.request("tools/list", json!({}))["result"]["tools"].take();
+    let names = tools.as_array().unwrap().iter();
+    names
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_client_with_pages_shows_the_scene() {
+    use base64::Engine as _;
+    use std::io::Read as _;
+
+    let mut client = Client::new();
+    client.server = client.server.with_viewer("<!DOCTYPE html>".to_owned());
+    // A client that says nothing about pages does not hear of them.
+    assert!(!tool_names(&mut client).contains(&"show_model".to_owned()));
+    client.capabilities = with_pages();
+    let tools = client.request("tools/list", json!({}))["result"]["tools"].take();
+    let tool = |name: &str| {
+        let mut tools = tools.as_array().unwrap().iter();
+        tools.find(|tool| tool["name"] == name).unwrap()["_meta"]["ui"].clone()
+    };
+    let uri = tool("show_model")["resourceUri"].clone();
+    assert_eq!(tool("read_view")["visibility"], json!(["app"]));
+    let page = client.request("resources/read", json!({ "uri": uri }));
+    let page = &page["result"]["contents"][0];
+    assert_eq!(page["mimeType"], "text/html;profile=mcp-app");
+    assert_eq!(page["text"], "<!DOCTYPE html>");
+
+    let error = client.refusal("show_model", json!({}));
+    assert!(error.contains("import"), "{error}");
+    client.use_tool("import_file", json!({ "file": "gate.stl" }));
+    let parts = client.use_tool("show_model", json!({}));
+    assert!(parts.get("layers").is_none());
+    client.use_tool("plan_objects", json!({}));
+    let shown = client.use_tool("show_model", json!({ "plan": 1 }));
+    assert_eq!(shown["objects"], json!(["gate.stl"]));
+    // The earlier view further up in the conversation still shows what it did.
+    for view in [parts, shown] {
+        let mut packed = Vec::new();
+        for part in 0..view["parts"].as_u64().unwrap() {
+            let request = json!({ "view": view["view"], "part": part });
+            let answer = client.call("read_view", request);
+            let text = answer["content"][0]["text"].as_str().unwrap();
+            assert!(text.len() < 150_000, "Claude would put it somewhere else");
+            packed.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(text)
+                    .unwrap(),
+            );
+        }
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(&packed[..])
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let scene = slicerin_engine::Scene::from_bytes(&bytes).unwrap();
+        assert_eq!(scene.parts.len(), 1);
+        let layers = scene.plan.map(|plan| json!(plan.summary.layers));
+        assert_eq!(layers.as_ref(), view.get("layers"));
+    }
+    let request = json!({ "view": "0123456789abcdef", "part": 0 });
+    let error = client.refusal("read_view", request);
+    assert!(error.contains("not kept"), "{error}");
+}
+
+#[test]
+fn an_older_client_says_in_the_handshake_that_it_shows_pages() {
+    for (capabilities, expected) in [(with_pages(), true), (json!({}), false)] {
+        let mut server = Server::new(None, Approval::Ask).with_viewer("<!DOCTYPE html>".to_owned());
+        let mut ask = |method: &str, params: Value| {
+            let message = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+            server.answer(&message.to_string(), &()).unwrap()["result"].take()
+        };
+        let hello = json!({ "protocolVersion": "2025-06-18", "capabilities": capabilities });
+        let hello = ask("initialize", hello);
+        let instructions = hello["instructions"].as_str().unwrap();
+        assert_eq!(instructions.contains("show_model"), expected);
+        let tools = ask("tools/list", json!({})).to_string();
+        assert_eq!(tools.contains("show_model"), expected);
+        assert_eq!(tools.contains("read_view"), expected);
+    }
+}

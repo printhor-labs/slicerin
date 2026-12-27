@@ -17,7 +17,7 @@ use crate::document::{ObjectId, Placed};
 use crate::error::OperationError;
 use crate::session::{Plan, Session};
 use crate::settings::{Profile, Settings, WorkSpace};
-use crate::sheet::flat;
+use crate::sheet::{flat, uneven};
 
 /// Identifies a plan. Only the latest one is kept, because plans are large.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -475,7 +475,9 @@ fn prepare(
         Profile::Laser => {
             let mut parts = Vec::new();
             for (placed, solid, origin) in &solids {
-                parts.push(sheet_part(placed, solid, *origin, &room, tolerance)?);
+                parts.push(sheet_part(
+                    placed, solid, *origin, &room, tolerance, monitor,
+                )?);
             }
             let heights = solids.iter().map(|(_, solid, _)| solid.bounds().size().z);
             let height = heights.fold(0.0, f64::max);
@@ -505,6 +507,7 @@ fn sheet_part(
     origin: Point3,
     room: &WorkSpace,
     tolerance: &Tolerance,
+    monitor: &dyn Monitor,
 ) -> Result<SheetPart, OperationError> {
     /// Sides of a section become arcs that are at most this far away, in mm.
     const ARCS: f64 = 0.01;
@@ -523,7 +526,15 @@ fn sheet_part(
     };
     let section = solid.section(&middle, tolerance)?.region;
     let section = section.with_arcs(ARCS, tolerance)?.region;
-    let shift = Affine2::translation(Vec2::new(-origin.x, -origin.y));
+    let shift = Vec2::new(-origin.x, -origin.y);
+    if let Some(place) = uneven(solid, &section) {
+        let size = place.size();
+        monitor.diagnostic(Diagnostic {
+            size: Some([size.x, size.y]),
+            ..Diagnostic::new(DiagnosticCode::UnevenPart, 0, place.center() + shift)
+        });
+    }
+    let shift = Affine2::translation(shift);
     Ok(SheetPart {
         region: section.transformed(&shift).unwrap_or_default(),
         ..SheetPart::default()
@@ -558,6 +569,7 @@ fn keep(
     };
     session.plan = Some(Plan {
         id,
+        summary: summary.clone(),
         program,
         settings: prepared.settings,
         machine,
@@ -565,6 +577,7 @@ fn keep(
         lift,
         origin,
         occurrences,
+        document: session.document().clone(),
     });
     summary
 }

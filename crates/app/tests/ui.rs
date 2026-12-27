@@ -16,7 +16,7 @@ use egui_kittest::{
 use slicerin_app::accessible::{Act, Element, Entry, Mirror};
 use slicerin_app::{
     Access, Answer, Call, Frame, Heard, Host, Job, JobEvent, JobRunner, Message, OpenedFile,
-    Outbox, Printer, RequestId, Server, SlicerinApp, Task, Tool, investigate, slice, work,
+    Outbox, Printer, RequestId, Server, SlicerinApp, Task, Tool, Viewer, investigate, slice, work,
 };
 use slicerin_engine::{InfillPattern, JobFile, Settings};
 #[cfg(target_arch = "wasm32")]
@@ -2543,5 +2543,52 @@ fn the_stop_buttons_are_visible_on_every_page() {
         user.click("Cancel print");
         user.printer_obeys();
         assert!(!user.sees("Emergency stop"));
+    }
+}
+
+#[test]
+fn the_view_in_a_conversation_shows_the_layers() {
+    use slicerin_engine::{Bytes, ImportModel, PlanObjects, Session};
+
+    let mut session = Session::default();
+    let model = ImportModel {
+        content: Bytes(STEP.to_vec()),
+        ..serde_json::from_value(serde_json::json!({ "name": "step.stl", "content": "" })).unwrap()
+    };
+    session.run(&model, &()).unwrap();
+    let parts = session.scene(None).unwrap().to_bytes();
+    let plan = session.run(&PlanObjects::default(), &()).unwrap().plan;
+    let layers = session.scene(Some(plan)).unwrap().to_bytes();
+    // As wide as a conversation, and as narrow as on a phone.
+    for size in [vec2(720.0, 480.0), vec2(340.0, 480.0)] {
+        let mut harness = Harness::builder().with_size(size).build_ui_state(
+            |ui, viewer: &mut Option<Viewer>| {
+                viewer
+                    .get_or_insert_with(|| Viewer::new(ui.ctx(), None))
+                    .show(ui);
+            },
+            None,
+        );
+        assert!(
+            !harness
+                .state_mut()
+                .as_mut()
+                .unwrap()
+                .load(b"something else")
+        );
+        assert!(harness.state_mut().as_mut().unwrap().load(&parts));
+        harness.run();
+        harness.get_by_label("Fit");
+        assert!(harness.query_by_label("Whole layers").is_none());
+        assert!(harness.state_mut().as_mut().unwrap().load(&layers));
+        harness.run();
+        harness.get_by_label("Real model below").click();
+        harness.get_by_label("Path").click();
+        harness.run();
+        harness.get_by_label("Play");
+        harness.state_mut().as_mut().unwrap().speak("es-ES");
+        harness.run();
+        harness.get_by_label("Reproducir");
+        harness.state_mut().as_mut().unwrap().speak("en");
     }
 }

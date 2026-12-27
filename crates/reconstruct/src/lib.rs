@@ -1,11 +1,11 @@
 //! Reconstruction: point clouds in, an ordinary [`Solid`] out.
 //!
-//! 1. [`samples`]: the points are thinned, those that belong to nothing are left out, and each one
+//! 1. `samples`: the points are thinned, those that belong to nothing are left out, and each one
 //!    gets a direction and an area.
-//! 2. [`align`]: the scans after the first one are moved onto the others.
-//! 3. [`orient`]: the directions are turned outwards.
-//! 4. [`field`]: a function is calculated that is positive inside.
-//! 5. [`surface`]: its middle value is the surface, which is always closed.
+//! 2. `align`: the scans after the first one are moved onto the others.
+//! 3. `orient`: the directions are turned outwards.
+//! 4. `field`: a function is calculated that is positive inside.
+//! 5. `surface`: its middle value is the surface, which is always closed.
 //!
 //! What no point measured is closed with the smoothest surface. This is a guess, so each result
 //! says which areas it concerns.
@@ -163,7 +163,8 @@ impl From<Stopped> for ReconstructError {
 /// result only depends on the scans and the options.
 ///
 /// Screened Poisson reconstruction was chosen because it closes gaps smoothly and averages noise;
-/// `docs/decisions/0013-point-clouds.md` compares it with newer methods.
+/// [a decision record](https://github.com/printhor-labs/slicerin/blob/main/docs/decisions/0013-point-clouds.md)
+/// compares it with newer methods.
 ///
 /// # References
 ///
@@ -650,3 +651,8 @@ fn gaps(surface: &Surface, tree: &PointTree, reach: f64) -> (f64, Vec<Gap>) {
 
 #[cfg(test)]
 mod tests;
+
+/// The examples of the README are tests too.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

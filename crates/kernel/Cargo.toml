@@ -1,10 +1,16 @@
 [package]
 name = "slicerin-kernel"
-description = "Geometry kernel shared by every Slicerin process"
+description = "Geometry kernel for computer-aided manufacturing: exact predicates, curves, regions, solids, boolean operations, offsets and speed planning"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["geometry", "cad", "mesh", "nurbs", "csg"]
+categories = ["mathematics", "algorithms", "graphics"]
+publish = true
+exclude = ["proptest-regressions/"]
 
 [dependencies]
 dashu-ratio.workspace = true

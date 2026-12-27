@@ -21,6 +21,7 @@ mod theme;
 mod thread;
 mod ui;
 mod view;
+mod viewer;
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -40,6 +41,7 @@ pub use language::{Language, tr};
 pub use printer::Printer;
 #[cfg(not(target_arch = "wasm32"))]
 pub use thread::ThreadRunner;
+pub use viewer::Viewer;
 
 use chat::Chat;
 use saved::SavedSettings;

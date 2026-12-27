@@ -34,6 +34,12 @@ struct Options {
     /// Let the client replace the whole document without asking the user.
     #[arg(long)]
     allow_replace: bool,
+    /// Make the folder if it is not there yet. The one that it is in must exist.
+    #[arg(long)]
+    create_folder: bool,
+    /// The page with the view in 3D, for clients that can show it in the conversation.
+    #[arg(long, value_name = "FILE")]
+    viewer: Option<PathBuf>,
 }
 
 pub fn main() -> ExitCode {
@@ -45,7 +51,19 @@ pub fn main() -> ExitCode {
     let Options {
         folder,
         allow_replace,
+        create_folder,
+        viewer,
     } = Options::parse();
+    if create_folder
+        && !folder.exists()
+        && let Err(error) = std::fs::create_dir(&folder)
+    {
+        eprintln!(
+            "error: cannot make the folder {}: {error}",
+            folder.display()
+        );
+        return ExitCode::FAILURE;
+    }
     let files = match Folder::new(&folder) {
         Ok(files) => files,
         Err(error) => {
@@ -58,7 +76,19 @@ pub fn main() -> ExitCode {
     } else {
         Approval::Ask
     };
-    match serve(Server::new(Some(Box::new(files)), approval)) {
+    let mut server = Server::new(Some(Box::new(files)), approval);
+    // Everything else works without it.
+    match viewer.map(|page| std::fs::read_to_string(&page).map_err(|error| (page, error))) {
+        Some(Ok(page)) => server = server.with_viewer(page),
+        Some(Err((page, error))) => {
+            tracing::warn!(
+                "no view in 3D, because {} cannot be read: {error}",
+                page.display()
+            );
+        }
+        None => {}
+    }
+    match serve(server) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");

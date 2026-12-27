@@ -8,6 +8,9 @@
 //! What needs a file goes through [`Files`], because the content of a model is too long for a
 //! conversation. The host decides which files there are.
 //!
+//! A client that can show pages in the conversation also gets a view in 3D, if the host has its page: see
+//! [`Server::with_viewer`].
+//!
 //! # References
 //!
 //! - [Model Context Protocol, revision 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28)
@@ -18,6 +21,7 @@ mod protocol;
 mod resources;
 mod server;
 mod tools;
+mod viewer;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use files::Folder;

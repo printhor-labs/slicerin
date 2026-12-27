@@ -68,7 +68,7 @@ pub const KINDS: [Color32; 17] = [
     Color32::from_rgb(0xff, 0x6b, 0x4a),
     Color32::from_rgb(0xa9, 0x8b, 0xff),
     Color32::from_rgb(0x4b, 0xb8, 0xf7),
-    // Milling: rough, finish, drilling and the way into the material.
+    // Milling: rough, finish and drilling. Then the ways in and out, also of a laser.
     Color32::from_rgb(0xf7, 0xb5, 0x4b),
     Color32::from_rgb(0x61, 0xd8, 0x8e),
     Color32::from_rgb(0xd9, 0x8c, 0xf1),

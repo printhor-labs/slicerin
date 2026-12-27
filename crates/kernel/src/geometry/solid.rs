@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::sliver::without_slivers;
 use super::surface::{Surface, Surfaces};
 use crate::geometry::Path2;
 use crate::primitives::{Affine3, Bounds3, InvalidTolerance, Point, Point3, Tolerance};
@@ -286,6 +287,23 @@ impl Solid {
         };
         let solid = Self { mesh };
         Ok(Assembled { solid, repairs })
+    }
+
+    /// The same without triangles that are only a line, where a corner lies at most `limit` mm from the
+    /// opposite side. No vertex moves.
+    pub(crate) fn without_slivers(self, limit: f64) -> Self {
+        let Mesh {
+            vertices,
+            triangles,
+            surfaces,
+            ..
+        } = &self.mesh;
+        let Some((triangles, sources)) = without_slivers(vertices, triangles, limit) else {
+            return self;
+        };
+        let surfaces = surfaces.chosen(sources.into_iter());
+        let mesh = Mesh::new(vertices, &triangles, &surfaces);
+        Self { mesh }
     }
 
     /// The solid after a transform, which may also mirror it.

@@ -15,3 +15,8 @@ pub use clock::{Clock, Instant, Timeline};
 pub use program::{Engagement, Event, Heater, Profile, Program, Role, Step, Tool, Travel, Work};
 pub use route::Route;
 pub use verify::{Blank, CONTACT, Deposited, Head, Machine, Problem, Statistics, Verified, verify};
+
+/// The examples of the README are tests too.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

@@ -80,7 +80,7 @@ pub struct Gcode {
     pub report: Report,
 }
 
-pub(super) fn report(verified: &Verified, plan: &Plan) -> Report {
+pub(crate) fn report(verified: &Verified, plan: &Plan) -> Report {
     let settings = &plan.settings;
     let filament_diameter = settings.material.filament_diameter_mm;
     let (statistics, certificate) = (verified.statistics(), verified.certificate());

@@ -1,10 +1,15 @@
 [package]
 name = "slicerin-gcode"
-description = "G-code for the machines that Slicerin drives"
+description = "Generation, interpretation and serial transmission of verified G-code for Marlin, Klipper, Printhor and GRBL controllers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["gcode", "cnc", "3d-printing", "marlin", "grbl"]
+categories = ["encoding", "parser-implementations", "hardware-support"]
+publish = true
 
 [dependencies]
 slicerin-kernel.workspace = true

@@ -209,7 +209,7 @@ fn describe(
             Role::Rough => "roughing",
             Role::Finish => "finish",
             Role::Drill => "drilling",
-            Role::Entry => "entries",
+            Role::Entry => "ways in, out",
         };
         if is_print {
             writeln!(output, "  {name:<13}{:.1} mm³", deposit.volume_mm3)?;

@@ -20,8 +20,9 @@ use crate::studio::{Part, Studio, on_bed};
 use crate::theme;
 use camera::Camera;
 use milling::Milling;
+pub use render::Shape;
 pub use render::{BeadOptions, MUCH};
-use render::{Content, Material, Renderer, Seen, Shape, has_model};
+use render::{Content, Material, Renderer, Seen, has_model};
 use turn::{Rings, Turning, stand};
 
 /// The scene and how the user looks at it.
@@ -63,6 +64,15 @@ pub struct Layers<'a> {
     pub options: BeadOptions,
     /// Places that the user should look at.
     pub marks: &'a [Mark],
+}
+
+/// A scene that nobody can change here.
+#[derive(Debug, Clone)]
+pub struct Fixed {
+    /// The machine.
+    pub machine: WorkSpace,
+    /// The parts on it.
+    pub parts: Vec<Shape>,
 }
 
 /// Which diagnostic of a result: its position in [`Sliced::occurrences`].
@@ -161,27 +171,100 @@ impl View {
         self.use_keys(ui, &response);
         self.interact(ui, &response, studio, !is_drawn);
         let machine = studio.settings().work_space();
+        let (content, has_tool) = match layers {
+            Some(layers) => self.layers(ui, layers, || models(studio)),
+            None => (Content::Parts(self.shapes(studio, &machine)), false),
+        };
+        self.paint(ui, rect, &machine, &content);
+        if let Some(camera) = &self.camera {
+            let painter = ui.painter().with_clip_rect(rect);
+            if let Some(turning) = &self.turning {
+                turning.draw(&painter, camera, rect);
+            } else if let Some(rings) = self.rings(studio, !is_drawn, rect) {
+                rings.draw(&painter, camera, rect, self.pointed_ring);
+            }
+        }
+        let marks = layers.map_or(&[][..], |layers| layers.marks);
+        let pointed = self.show_marks(ui, &response, marks);
+        if let Some(layers) = layers.filter(|_| !has_tool) {
+            self.show_nozzle(ui, rect, layers);
+        }
+        show_focus(ui, &response);
+        (response, pointed)
+    }
+
+    /// Draws a scene that nobody can change, in all the space there is. Returns the scene and the mark
+    /// below the pointer.
+    pub fn show_fixed(
+        &mut self,
+        ui: &mut Ui,
+        fixed: &Fixed,
+        layers: Option<Layers>,
+    ) -> (Response, Option<OccurrenceId>) {
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Image, true, tr("Scene of the machine"))
+        });
+        self.use_keys(ui, &response);
+        if let Some(mut camera) = self.camera {
+            if !with_fingers(&mut camera, ui, rect) {
+                with_pointer(&mut camera, ui, &response, true);
+            }
+            self.camera = Some(camera);
+        }
+        let (content, has_tool) = match layers {
+            Some(layers) => self.layers(ui, layers, || fixed.parts.clone()),
+            None => {
+                let colored = |shape: &Shape| Shape {
+                    color: theme::ACCENT,
+                    ..shape.clone()
+                };
+                (
+                    Content::Parts(fixed.parts.iter().map(colored).collect()),
+                    false,
+                )
+            }
+        };
+        self.paint(ui, rect, &fixed.machine, &content);
+        let marks = layers.map_or(&[][..], |layers| layers.marks);
+        let pointed = self.show_marks(ui, &response, marks);
+        if let Some(layers) = layers.filter(|_| !has_tool) {
+            self.show_nozzle(ui, rect, layers);
+        }
+        show_focus(ui, &response);
+        (response, pointed)
+    }
+
+    /// What is drawn of a result, and whether a tool is among it. `models` are the parts that it was made
+    /// from.
+    fn layers(
+        &mut self,
+        ui: &Ui,
+        layers: Layers,
+        models: impl FnOnce() -> Vec<Shape>,
+    ) -> (Content, bool) {
         let milling = self.follow_milling(ui, layers);
         let has_tool = milling.as_ref().is_some_and(|(tool, _)| !tool.is_empty());
-        let content = match layers {
-            Some(Layers {
-                sliced, options, ..
-            }) => {
-                let is_visible = has_model(&sliced.preview, &options);
-                let (models, material) = match milling {
-                    Some((tool, material)) => (tool, is_visible.then_some(material)),
-                    None if is_visible => (models(studio), None),
-                    None => (Vec::new(), None),
-                };
-                Content::Beads {
-                    preview: Arc::clone(sliced),
-                    options,
-                    models,
-                    material,
-                }
-            }
-            None => Content::Parts(self.shapes(studio, &machine)),
+        let Layers {
+            sliced, options, ..
+        } = layers;
+        let is_visible = has_model(&sliced.preview, &options);
+        let (models, material) = match milling {
+            Some((tool, material)) => (tool, is_visible.then_some(material)),
+            None if is_visible => (models(), None),
+            None => (Vec::new(), None),
         };
+        let content = Content::Beads {
+            preview: Arc::clone(sliced),
+            options,
+            models,
+            material,
+        };
+        (content, has_tool)
+    }
+
+    /// Draws the scene with the graphics card, if there is one.
+    fn paint(&mut self, ui: &Ui, rect: Rect, machine: &WorkSpace, content: &Content) {
         if let (Some(renderer), Some(camera)) = (&mut self.renderer, &self.camera) {
             let scale = ui.pixels_per_point();
             let size = [rect.width(), rect.height()].map(|side| (side * scale).round() as u32);
@@ -195,57 +278,35 @@ impl View {
                     * Camera::point_size(f64::from(rect.height())),
                 point: Camera::point_size(f64::from(rect.height())),
             };
-            let picture = renderer.draw(size, &seen, &machine, &content);
+            let picture = renderer.draw(size, &seen, machine, content);
             let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             let white = egui::Color32::WHITE;
             ui.painter().image(picture, rect, whole, white);
         }
-        if let Some(camera) = &self.camera {
-            let painter = ui.painter().with_clip_rect(rect);
-            if let Some(turning) = &self.turning {
-                turning.draw(&painter, camera, rect);
-            } else if let Some(rings) = self.rings(studio, !is_drawn, rect) {
-                rings.draw(&painter, camera, rect, self.pointed_ring);
-            }
-        }
-        let marks = layers.map_or(&[][..], |layers| layers.marks);
-        let pointed = self.show_marks(ui, &response, marks);
-        if let (
-            Some(Layers {
-                sliced, options, ..
-            }),
-            Some(camera),
-            false,
-        ) = (layers, &self.camera, has_tool)
-            && let Some(point) = options
-                .moment
-                .or(options.nozzle)
-                .and_then(|at| sliced.preview.position(at))
+    }
+
+    /// Draws the tip of the nozzle where the user follows it, always of the same size.
+    fn show_nozzle(&self, ui: &Ui, rect: Rect, layers: Layers) {
+        let Layers {
+            sliced, options, ..
+        } = layers;
+        let moment = options.moment.or(options.nozzle);
+        let point = moment.and_then(|at| sliced.preview.position(at));
+        if let (Some(point), Some(camera)) = (point, &self.camera)
             && let Some([x, y]) = camera.project(point, aspect(rect))
         {
-            // The tip of the nozzle, always of the same size.
             let from_center = vec2(x as f32, -y as f32) * rect.size() / 2.0;
             let tip = rect.center() + from_center;
             let painter = ui.painter().with_clip_rect(rect);
             painter.circle(tip, 5.0, theme::ACCENT_SOFT, (2.0, theme::TEXT));
         }
-        if response.has_focus() {
-            let stroke = egui::Stroke::new(2.0, theme::ACCENT);
-            let inside = egui::StrokeKind::Inside;
-            ui.painter().rect_stroke(rect, 0.0, stroke, inside);
-        }
-        (response, pointed)
     }
 
     /// The tool and the material of a milling program at the moment that is visible.
-    fn follow_milling(
-        &mut self,
-        ui: &Ui,
-        layers: Option<Layers>,
-    ) -> Option<(Vec<Shape>, Material)> {
+    fn follow_milling(&mut self, ui: &Ui, layers: Layers) -> Option<(Vec<Shape>, Material)> {
         let Layers {
             sliced, options, ..
-        } = layers?;
+        } = layers;
         if self.milling.as_ref().is_none_or(|old| !old.is_of(sliced)) {
             self.milling = Milling::new(sliced);
         }
@@ -483,36 +544,59 @@ impl View {
             self.turning = None;
         }
 
-        // Two fingers move and zoom the scene, and never turn it or take a part.
-        let touch = ui.input(|input| input.multi_touch());
-        if let Some(touch) = touch.filter(|touch| rect.contains(touch.center_pos)) {
+        if with_fingers(&mut camera, ui, rect) {
             self.drag = None;
             self.turning = None;
-            let (right, down) = (touch.translation_delta.x, touch.translation_delta.y);
-            camera.pan(f64::from(right), f64::from(down), f64::from(rect.height()));
-            camera.zoom(f64::from(touch.zoom_delta));
             self.camera = Some(camera);
             return;
         }
-
-        let moved = response.drag_delta();
-        let (right, down) = (f64::from(moved.x), f64::from(moved.y));
-        if moved != vec2(0.0, 0.0) && self.drag.is_none() && self.turning.is_none() {
-            let shift = ui.input(|input| input.modifiers.shift);
-            if response.dragged_by(PointerButton::Primary) && !shift {
-                camera.orbit(right, down);
-            } else {
-                camera.pan(right, down, f64::from(rect.height()));
-            }
-        }
-        if response.hovered() {
-            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
-            camera.zoom(f64::from((scroll * 0.003).exp() * pinch));
-        }
+        let is_free = self.drag.is_none() && self.turning.is_none();
+        with_pointer(&mut camera, ui, response, is_free);
         self.camera = Some(camera);
         if response.double_clicked() {
             self.fit(studio);
         }
+    }
+}
+
+/// Two fingers move and zoom the scene, and never turn it or take a part. Returns whether they do.
+fn with_fingers(camera: &mut Camera, ui: &Ui, rect: Rect) -> bool {
+    let touch = ui.input(|input| input.multi_touch());
+    let Some(touch) = touch.filter(|touch| rect.contains(touch.center_pos)) else {
+        return false;
+    };
+    let (right, down) = (touch.translation_delta.x, touch.translation_delta.y);
+    camera.pan(f64::from(right), f64::from(down), f64::from(rect.height()));
+    camera.zoom(f64::from(touch.zoom_delta));
+    true
+}
+
+/// Turns, moves and zooms the scene with the pointer. It only turns or moves if nothing else follows the
+/// pointer.
+fn with_pointer(camera: &mut Camera, ui: &Ui, response: &Response, is_free: bool) {
+    let moved = response.drag_delta();
+    let (right, down) = (f64::from(moved.x), f64::from(moved.y));
+    if moved != vec2(0.0, 0.0) && is_free {
+        let shift = ui.input(|input| input.modifiers.shift);
+        if response.dragged_by(PointerButton::Primary) && !shift {
+            camera.orbit(right, down);
+        } else {
+            camera.pan(right, down, f64::from(response.rect.height()));
+        }
+    }
+    if response.hovered() {
+        let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
+        camera.zoom(f64::from((scroll * 0.003).exp() * pinch));
+    }
+}
+
+/// Draws a frame around the scene while the keys go to it.
+fn show_focus(ui: &Ui, response: &Response) {
+    if response.has_focus() {
+        let stroke = egui::Stroke::new(2.0, theme::ACCENT);
+        let inside = egui::StrokeKind::Inside;
+        let rect = response.rect;
+        ui.painter().rect_stroke(rect, 0.0, stroke, inside);
     }
 }
 

@@ -9,6 +9,7 @@ use slicerin_engine::{Effect, GUIDE, Monitor, Session};
 use crate::files::Files;
 use crate::protocol::{LEGACY_VERSIONS, Message, Problem, VERSION, identity, response};
 use crate::tools::Content;
+use crate::viewer::{self, Viewer};
 use crate::{resources, tools};
 
 /// What a model should know about files and printing with this server, after [`GUIDE`].
@@ -20,9 +21,20 @@ from real plans; then `place_object`, `lay_object` or `adjust_settings` to chang
 and tell the user about them. Every change can be undone with `undo_change`. `save_job_file` keeps \
 the result, so that it can be repeated without AI.";
 
+/// What a model should know if the client can show the view in 3D.
+const SHOWING: &str = "\
+The user sees nothing of the document by itself. After you made or changed an object, call `show_model` \
+once, when it is ready for the user, and not after each step. After a plan, call it with the plan, so that the \
+user can look at the layers or at the path. You do not see that view: check your work with \
+`draw_objects` and `draw_layer` before.";
+
 /// What a model should know before it uses the tools.
-fn instructions() -> String {
-    format!("{GUIDE}\n{PRINTING}")
+fn instructions(has_viewer: bool) -> String {
+    if has_viewer {
+        format!("{GUIDE}\n{PRINTING}\n{SHOWING}")
+    } else {
+        format!("{GUIDE}\n{PRINTING}")
+    }
 }
 
 /// How long a client may keep the lists, in milliseconds. Those of tools never change while the
@@ -67,6 +79,10 @@ pub struct Server {
     approval: Approval,
     /// Whether the client started with the handshake of older revisions.
     is_legacy: bool,
+    /// The view in 3D, if the host has its page.
+    viewer: Option<Viewer>,
+    /// Whether the client said in the handshake that it can show it.
+    can_show: bool,
 }
 
 impl fmt::Debug for Server {
@@ -86,7 +102,22 @@ impl Server {
             files,
             approval,
             is_legacy: false,
+            viewer: None,
+            can_show: false,
         }
+    }
+
+    /// Also offers a view in 3D to clients that can show pages in the conversation. `page` is the HTML of
+    /// the viewer, which has everything in one file.
+    #[must_use]
+    pub fn with_viewer(mut self, page: String) -> Self {
+        self.viewer = Some(Viewer::new(page));
+        self
+    }
+
+    /// Whether the client that sent a message gets the view in 3D.
+    fn shows(&self, message: &Message) -> bool {
+        self.viewer.is_some() && (self.can_show || viewer::is_possible(message.capabilities()))
     }
 
     /// Answers a message, or returns nothing if it needs no answer.
@@ -111,16 +142,17 @@ impl Server {
         if message.has_version() || !self.is_legacy {
             message.check_version()?;
         }
+        let shows = self.shows(&message);
         match message.method.as_str() {
             "server/discover" => Ok(json!({
                 "supportedVersions": [VERSION],
                 "capabilities": capabilities(),
-                "instructions": instructions(),
+                "instructions": instructions(shows),
                 "ttlMs": TOOLS_LAST_MS,
                 "cacheScope": "public",
             })),
             "tools/list" => Ok(json!({
-                "tools": tools::list(self.files.is_some()),
+                "tools": tools::list(self.files.is_some(), shows),
                 "ttlMs": TOOLS_LAST_MS,
                 "cacheScope": "public",
             })),
@@ -136,7 +168,10 @@ impl Server {
                 "cacheScope": "public",
             })),
             "resources/read" => Ok(json!({
-                "contents": resources::read(&mut self.session, message.text("uri")?)?,
+                "contents": match (message.text("uri")?, &self.viewer) {
+                    (viewer::URI, Some(viewer)) => viewer.read(),
+                    (uri, _) => resources::read(&mut self.session, uri)?,
+                },
                 "ttlMs": 0,
                 "cacheScope": "private",
             })),
@@ -151,17 +186,19 @@ impl Server {
         let requested = message.text("protocolVersion")?;
         let known = LEGACY_VERSIONS.iter().find(|known| **known == requested);
         self.is_legacy = true;
+        self.can_show = viewer::is_possible(message.params.get("capabilities"));
         Ok(json!({
             "protocolVersion": known.unwrap_or(&LEGACY_VERSIONS[0]),
             "capabilities": capabilities(),
             "serverInfo": identity(),
-            "instructions": instructions(),
+            "instructions": instructions(self.shows(message)),
         }))
     }
 
     fn call(&mut self, mut message: Message, link: &dyn Link) -> Result<Value, Problem> {
         let name = message.text("name")?.to_owned();
-        let effect = tools::effect(&name, self.files.is_some());
+        let shows = self.shows(&message);
+        let effect = tools::effect(&name, self.files.is_some(), shows);
         let effect = effect.ok_or_else(|| Problem::params(format!("Unknown tool: {name}")))?;
         let arguments = match message.params.remove("arguments") {
             None => serde_json::Map::new(),
@@ -189,6 +226,11 @@ impl Server {
             token: message.progress_token(),
             sent: Cell::new(0.0),
         };
+        if let Some(viewer) = self.viewer.as_mut().filter(|_| shows)
+            && let Some(done) = tools::view(&self.session, viewer, &name, &arguments)
+        {
+            return Ok(done.map_or_else(|error| failed(&error), succeeded));
+        }
         let files = self.files.as_deref_mut();
         let done = tools::call(&mut self.session, files, &name, arguments, &progress);
         Ok(done.map_or_else(|error| failed(&error), succeeded))
@@ -196,7 +238,8 @@ impl Server {
 }
 
 fn capabilities() -> Value {
-    json!({ "tools": {}, "resources": {} })
+    let page = json!({ "mimeTypes": [viewer::PAGE] });
+    json!({ "tools": {}, "resources": {}, "extensions": { viewer::EXTENSION: page } })
 }
 
 fn failed(problem: &str) -> Value {

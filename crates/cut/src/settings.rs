@@ -85,7 +85,8 @@ pub struct CutProcess {
     /// What happens with areas of a drawing that have a colour inside.
     pub filled: Filled,
     /// Radius of the arc on which the beam arrives at an outline and leaves it, in mm. So the hole
-    /// where it begins is in the waste. Zero for none.
+    /// where it begins is in the waste. It is smaller at outlines of less than twenty times its size.
+    /// Zero for none.
     pub lead_radius_mm: f64,
     /// Number of bridges that hold each part in the sheet.
     pub tabs: u32,

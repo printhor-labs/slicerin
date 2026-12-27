@@ -324,6 +324,9 @@ Independent tasks, ordered by expected benefit:
       ([0012](docs/decisions/0012-chat-with-claude.md)).
 - [x] A server of the user with the same API in the place of Claude, with simpler tools for a small model
       ([0016](docs/decisions/0016-own-ai-server.md)).
+- [x] An extension for Claude Desktop in one file, and a view in 3D inside the conversation
+      ([0020](docs/decisions/0020-extension-for-claude-desktop.md)).
+- [ ] Try the extension inside Claude Desktop on macOS and on Windows.
 - [ ] Try the chat with a real key: make a part, change it and slice it.
 - [ ] Try the page with the assistant of a real browser, when one offers WebMCP without a trial.
 
@@ -339,6 +342,7 @@ Independent tasks, ordered by expected benefit:
 - [x] Implicit surfaces, for shapes such as lattices.
 - [x] Primitives; extrusion and revolution of `Region2`.
 - [x] Union, difference and intersection of solids, and offsets as Minkowski sums.
+- [x] Long chains of unions take a time proportional to the triangles.
 - [x] Round edges and chamfers, chosen by their place; metric threads; letters; outlines along a path.
 - [x] Changes of surfaces: flatten, erase details, refine, simplify, smooth, textures, bend, twist and taper.
 - [x] Shapes that stand on a face or are cut into it, chosen by its direction, and objects cut into pieces.
@@ -406,6 +410,11 @@ object of unknown size.
 
 - Simulated parts match their targets within tolerance, and all deliberate collisions are detected.
 - A 3+2 part, then a continuous one, have been machined on a real machine.
+
+## Libraries
+
+- [x] `kernel`, `motion`, `gcode`, `formats` and `reconstruct` as packages for crates.io, with their own READMEs and tested examples.
+- [x] Publish them.
 
 ## Interface for everybody
 

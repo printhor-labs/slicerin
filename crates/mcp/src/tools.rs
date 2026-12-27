@@ -11,6 +11,7 @@ use slicerin_engine::{
 };
 
 use crate::files::{FileError, Files};
+use crate::viewer::{READ_VIEW, ReadView, SHOW_MODEL, ShowModel, Shown, URI, Viewer};
 
 /// Operations with the content of files, which is too long for a conversation. There are tools
 /// that take the name of a file instead.
@@ -23,8 +24,8 @@ const WITH_CONTENT: [&str; 6] = [
     WriteGcode::NAME,
 ];
 
-/// Operations whose answer is a picture.
-const PICTURES: [&str; 2] = [DrawObjects::NAME, DrawLayer::NAME];
+/// Tools whose answer is a picture or only a text, so it has no structure.
+const WITHOUT_FORM: [&str; 3] = [DrawObjects::NAME, DrawLayer::NAME, READ_VIEW];
 
 const LIST_FILES: &str = "list_files";
 const IMPORT_FILE: &str = "import_file";
@@ -151,31 +152,85 @@ struct Saved {
 }
 
 /// Describes all tools, always in the same order.
-pub fn list(has_files: bool) -> Vec<Value> {
+pub fn list(has_files: bool, has_viewer: bool) -> Vec<Value> {
     let operations = catalogue().into_iter();
     let operations = operations.filter(|entry| !WITH_CONTENT.contains(&entry.name));
     let mut tools: Vec<Value> = operations.map(|entry| tool(&entry)).collect();
     if has_files {
         tools.extend(file_tools().iter().map(tool));
     }
+    if has_viewer {
+        let [show, read] = view_tools().map(|entry| tool(&entry));
+        tools.push(for_page(show, &["model", "app"], true));
+        // The model gains nothing from the data, so only the page sees it.
+        tools.push(for_page(read, &["app"], false));
+    }
     tools
 }
 
-fn file_tools() -> [Description; 8] {
-    fn describe<Q: JsonSchema, A: JsonSchema>(
-        name: &'static str,
-        summary: &'static str,
-        effect: Effect,
-    ) -> Description {
-        Description {
-            name,
-            summary,
-            effect,
-            is_idempotent: effect != Effect::Undoable,
-            request: schema_for!(Q),
-            response: schema_for!(A),
-        }
+/// Says who can use a tool, and whether its answer is shown in the page.
+fn for_page(mut tool: Value, visibility: &[&str], opens: bool) -> Value {
+    let mut ui = json!({ "visibility": visibility });
+    if opens {
+        ui["resourceUri"] = json!(URI);
     }
+    tool["_meta"] = json!({ "ui": ui });
+    tool
+}
+
+fn describe<Q: JsonSchema, A: JsonSchema>(
+    name: &'static str,
+    summary: &'static str,
+    effect: Effect,
+) -> Description {
+    Description {
+        name,
+        summary,
+        effect,
+        is_idempotent: effect != Effect::Undoable,
+        request: schema_for!(Q),
+        response: schema_for!(A),
+    }
+}
+
+fn view_tools() -> [Description; 2] {
+    [
+        describe::<ShowModel, Shown>(
+            SHOW_MODEL,
+            "Shows the objects, or the layers or the path of a plan, to the user in the conversation, in 3D: \
+             they can turn it, zoom and go through the layers. You do not see it.",
+            Effect::ReadOnly,
+        ),
+        describe::<ReadView, ()>(
+            READ_VIEW,
+            "Gives the view in 3D its data, in Base64.",
+            Effect::ReadOnly,
+        ),
+    ]
+}
+
+/// Uses a tool of the view, or returns nothing if it is another one.
+pub fn view(
+    session: &Session,
+    viewer: &mut Viewer,
+    name: &str,
+    arguments: &Map<String, Value>,
+) -> Option<Result<Vec<Content>, String>> {
+    let arguments = Value::Object(arguments.clone());
+    match name {
+        SHOW_MODEL => {
+            let shown = request(arguments).and_then(|request| viewer.show(session, &request));
+            Some(shown.and_then(|shown| Ok(vec![Content::Structured(answer(&shown)?)])))
+        }
+        READ_VIEW => {
+            let part = request(arguments).and_then(|request| viewer.part(&request));
+            Some(part.map(|part| vec![Content::Text(part)]))
+        }
+        _ => None,
+    }
+}
+
+fn file_tools() -> [Description; 8] {
     let object_list = catalogue().into_iter();
     let mut object_list = object_list.filter(|entry| entry.name == ImportModel::NAME);
     let object_list = object_list.next().map(|entry| entry.response);
@@ -246,8 +301,7 @@ fn tool(entry: &Description) -> Value {
             "openWorldHint": false,
         },
     });
-    // Pictures are not structured content.
-    if let (false, Value::Object(fields)) = (PICTURES.contains(&entry.name), &mut tool) {
+    if let (false, Value::Object(fields)) = (WITHOUT_FORM.contains(&entry.name), &mut tool) {
         fields.insert("outputSchema".to_owned(), plain(&entry.response));
     }
     tool
@@ -263,11 +317,12 @@ fn plain(schema: &Schema) -> Value {
 }
 
 /// What a tool may change, or nothing if there is no such tool.
-pub fn effect(name: &str, has_files: bool) -> Option<Effect> {
+pub fn effect(name: &str, has_files: bool, has_viewer: bool) -> Option<Effect> {
     let operations = catalogue().into_iter();
     let operations = operations.filter(|entry| !WITH_CONTENT.contains(&entry.name));
     let files = file_tools().into_iter().filter(|_| has_files);
-    let mut all = operations.chain(files);
+    let views = view_tools().into_iter().filter(|_| has_viewer);
+    let mut all = operations.chain(files).chain(views);
     all.find(|entry| entry.name == name)
         .map(|entry| entry.effect)
 }

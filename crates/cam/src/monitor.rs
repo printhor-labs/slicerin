@@ -185,7 +185,8 @@ impl Diagnostic {
             | DiagnosticCode::ShortLayer
             | DiagnosticCode::NoRoomToPrime
             | DiagnosticCode::PartsTooClose
-            | DiagnosticCode::CutterTooLarge => Severity::Warning,
+            | DiagnosticCode::CutterTooLarge
+            | DiagnosticCode::UnevenPart => Severity::Warning,
         }
     }
 }
@@ -221,6 +222,8 @@ pub enum DiagnosticCode {
     PartsTooClose,
     /// The cutter does not fit between two walls, so material is left there.
     CutterTooLarge,
+    /// The outline of a part changes with the height, but a beam cuts the same one at all heights.
+    UnevenPart,
 }
 
 impl DiagnosticCode {
@@ -284,6 +287,11 @@ impl DiagnosticCode {
                 "The cutter does not fit between the walls here, so some material that is not part of \
                  the model remains."
             }
+            Self::UnevenPart => {
+                "The part does not have the same outline at all heights, because of a step, a slope or \
+                 a pocket. The beam cuts straight down, so everything gets the outline at half the \
+                 height of the part."
+            }
         }
     }
 
@@ -318,6 +326,9 @@ impl DiagnosticCode {
             Self::CutterTooLarge => {
                 Some("Use a thinner cutter, or make this place of the model wider.")
             }
+            Self::UnevenPart => {
+                Some("Print or mill the part, or cut it from several sheets with one outline each.")
+            }
         }
     }
 }
@@ -350,6 +361,7 @@ impl fmt::Display for DiagnosticCode {
             Self::NoRoomToPrime => "the prime line has no room, so it was left out",
             Self::PartsTooClose => "the cut around a part goes into another one",
             Self::CutterTooLarge => "the cutter does not fit here, so material is left",
+            Self::UnevenPart => "the part has other outlines above or below the cut",
         })
     }
 }

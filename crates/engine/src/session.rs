@@ -8,7 +8,7 @@ use slicerin_motion::{Machine, Program, Verified, verify};
 
 use crate::document::{Document, Form, History, ObjectId};
 use crate::error::OperationError;
-use crate::operations::{Effect, Occurrence, Operation, PlanId, materials};
+use crate::operations::{Effect, Occurrence, Operation, PlanId, PlanSummary, materials};
 use crate::recipe::{
     ReadyFile, ReadyPart, ReadyScan, ReadySurface, Smoothed, pack_scan, pack_smooth,
 };
@@ -38,6 +38,7 @@ pub struct Session {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Plan {
     pub id: PlanId,
+    pub summary: PlanSummary,
     pub program: Program,
     pub settings: Settings,
     /// What the program is for, with the material in it.
@@ -51,6 +52,8 @@ pub(crate) struct Plan {
     pub origin: Vec3,
     /// All its diagnostics.
     pub occurrences: Vec<Occurrence>,
+    /// The document that it was made from. It shares its objects, so it is cheap.
+    pub document: Document,
 }
 
 impl Plan {

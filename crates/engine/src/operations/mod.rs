@@ -35,6 +35,7 @@ pub use modelling::{
     ExactFace, FaceList, FaceName, FaceSummary, GetRecipe, ListEdges, ListFaces, MadeObject,
     RecipeResponse, Side, SplitObject, StepChange, StepSummary,
 };
+pub(crate) use output::report;
 pub use output::{Deposit, Gcode, Report, VerifyPlan, WriteGcode};
 pub use photos::{
     CheckPhotos, CheckedPhoto, PhotoCheck, PhotoGap, PhotoHint, PhotoLook, PhotoPlace, PhotoStep,

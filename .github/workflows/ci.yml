@@ -27,6 +27,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked --workspace --all-targets --target wasm32-unknown-unknown -- -D warnings
+      # The documentation of the crates for crates.io must have no broken links on docs.rs.
+      - run: cargo doc --locked --no-deps -p slicerin-kernel -p slicerin-motion -p slicerin-gcode -p slicerin-formats -p slicerin-reconstruct
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # The crates for crates.io must build from their packages alone.
+      - run: cargo publish --dry-run --locked -p slicerin-kernel -p slicerin-motion -p slicerin-gcode -p slicerin-formats -p slicerin-reconstruct
 
   test-native:
     runs-on: ubuntu-latest
@@ -149,5 +155,53 @@ jobs:
         if: always()
         with:
           name: screenshots
+          path: screenshots
+          if-no-files-found: ignore
+
+  extension-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p slicerin-mcp
+      - uses: actions/upload-artifact@v7
+        with:
+          name: slicerin-mcp-windows
+          path: target/release/slicerin-mcp.exe
+
+  # The extension for Claude Desktop, with the server for macOS and Windows and the view in 3D.
+  extension:
+    needs: extension-windows
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      # Must match the wasm-bindgen version in Cargo.toml.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - run: cargo build --release --locked -p slicerin-mcp --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - run: lipo -create -output slicerin-mcp target/aarch64-apple-darwin/release/slicerin-mcp target/x86_64-apple-darwin/release/slicerin-mcp
+      - run: node extension/build.mjs page
+      # With the rules that Claude Desktop has for such pages.
+      - run: node tests/browser/viewer.mjs target/extension/viewer.html slicerin-mcp screenshots
+      - uses: actions/download-artifact@v7
+        with:
+          name: slicerin-mcp-windows
+          path: windows
+      - run: node extension/build.mjs pack darwin=./slicerin-mcp win32=windows/slicerin-mcp.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: slicerin.mcpb
+          path: target/extension/slicerin.mcpb
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots-extension
           path: screenshots
           if-no-files-found: ignore

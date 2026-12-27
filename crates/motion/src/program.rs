@@ -111,7 +111,7 @@ pub enum Role {
     Finish,
     /// Makes a hole with a drill.
     Drill,
-    /// Goes down into the material, usually slowly.
+    /// Goes into the material, usually slowly, or out of it beside the part.
     Entry,
 }
 

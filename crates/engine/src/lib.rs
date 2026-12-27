@@ -30,6 +30,7 @@ mod milled;
 mod operations;
 mod placement;
 mod recipe;
+mod scene;
 mod session;
 mod settings;
 mod sheet;
@@ -63,6 +64,7 @@ pub use recipe::{
     Photos, Piece, Range, Recipe, Repeat, Scan, ScanAlignment, ScanFile, ScanGap, ScanJob,
     ScanScale, ScanSummary, Shape, Step, TextureName, TextureSide, Turn, scan_surface,
 };
+pub use scene::{Scene, ScenePart, ScenePlan};
 pub use session::Session;
 pub use settings::{Profile, Settings, WorkSpace};
 pub use slicerin_cam::monitor::{

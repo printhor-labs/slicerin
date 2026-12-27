@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Slicerin</title>
+    <!-- Everything is in this file, because the frame of the client has no network. `extension/build.mjs` puts the
+         program into the two scripts that are empty here. -->
+    <style>
+      html, body { margin: 0; background: transparent; color: #e6ebf3; font: 15px/1.5 system-ui, sans-serif; }
+      #frame { position: relative; box-sizing: border-box; height: 480px; overflow: hidden; background: #0b0f16; border-radius: 12px; }
+      html[data-mode="fullscreen"] #frame { height: 100vh; border-radius: 0; }
+      canvas { position: absolute; inset: 0; width: 100%; height: 100%; outline: none; }
+      #state { position: absolute; inset: 0; display: grid; place-content: center; padding: 2rem; text-align: center; white-space: pre-wrap; }
+      #state:empty { display: none; }
+      #larger { position: absolute; top: 12px; right: 12px; min-height: 30px; padding: 4px 12px; font: inherit; font-size: 14px;
+        color: #e6ebf3; background: #1b2435; border: 1px solid #2d3a52; border-radius: 8px; cursor: pointer; }
+      #larger:focus-visible { outline: 3px solid #ffc66b; outline-offset: 2px; }
+      @media (pointer: coarse) { #larger { min-height: 44px; } }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <div id="frame">
+      <canvas id="scene" role="application" tabindex="0" aria-label="Slicerin"></canvas>
+      <div id="state" role="status">Loading…</div>
+      <button id="larger" type="button" hidden>Larger</button>
+    </div>
+    <script id="glue"></script>
+    <script id="program" type="text/plain"></script>
+    <script>
+      "use strict";
+      const SPANISH = {
+        "Loading…": "Cargando…",
+        "Larger": "Ampliar",
+        "This view is not kept any more. Ask for the model again to see it.":
+          "Esta vista ya no se conserva. Pide que te muestre otra vez el modelo.",
+        "The model was not shown.": "El modelo no se ha mostrado.",
+        "The view in 3D could not start. The reason:": "La vista en 3D no se pudo iniciar. El motivo:",
+        "Scene in 3D: ": "Escena en 3D: ",
+      };
+      const [frame, canvas, state, larger] = ["frame", "scene", "state", "larger"].map((id) => document.getElementById(id));
+      let context = {};
+      const tr = (text) => (/^es\b/i.test(context.locale ?? navigator.language) && SPANISH[text]) || text;
+      let shown = "Loading…";
+      const say = (text, detail = "") => {
+        shown = text;
+        state.textContent = text && [tr(text), detail].filter(Boolean).join(" ");
+      };
+
+      // JSON-RPC with the client, through the window around this one.
+      const waiting = new Map();
+      let last = 0;
+      const send = (message) => parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
+      const ask = (method, params) => new Promise((resolve, reject) => {
+        waiting.set(++last, { resolve, reject });
+        send({ id: last, method, params });
+      });
+
+      // The program is ready before the first data, or later.
+      const unpack = async (packed) => {
+        const plain = new Blob([packed]).stream().pipeThrough(new DecompressionStream("gzip"));
+        return new Uint8Array(await new Response(plain).arrayBuffer());
+      };
+      const bytesOf = (text) => Uint8Array.from(atob(text.trim()), (letter) => letter.charCodeAt(0));
+      const program = (async () => {
+        const code = await unpack(bytesOf(document.getElementById("program").textContent));
+        await wasm_bindgen({ module_or_path: code });
+        await wasm_bindgen.start(canvas);
+        return wasm_bindgen;
+      })();
+
+      /** Reads a view, several parts at a time. */
+      const read = async ({ view, parts }) => {
+        const found = new Array(parts);
+        let next = 0;
+        const reader = async () => {
+          while (next < parts) {
+            const part = next++;
+            const answer = await ask("tools/call", { name: "read_view", arguments: { view, part } });
+            if (answer.isError) throw new Error("gone");
+            found[part] = bytesOf(answer.content[0].text);
+          }
+        };
+        await Promise.all(Array.from({ length: 4 }, reader));
+        return unpack(new Blob(found));
+      };
+
+      const show = async (result) => {
+        const answer = result.structuredContent ?? JSON.parse(result.content?.[0]?.text ?? "{}");
+        if (result.isError || !answer.view) return say("The model was not shown.");
+        let scene;
+        try {
+          scene = await read(answer);
+        } catch (error) {
+          console.warn("the view cannot be read:", error);
+          return say("This view is not kept any more. Ask for the model again to see it.");
+        }
+        (await program).show(scene);
+        canvas.setAttribute("aria-label", tr("Scene in 3D: ") + answer.objects.join(", "));
+        say("");
+      };
+      const fail = (error) => {
+        console.error(error);
+        say("The view in 3D could not start. The reason:", String(error?.message ?? error));
+      };
+      program.catch(fail);
+
+      const adapt = (news) => {
+        context = { ...context, ...news };
+        const { displayMode = "inline", availableDisplayModes = [], locale, containerDimensions: room } = context;
+        document.documentElement.dataset.mode = displayMode;
+        // The client may give less height than the usual one.
+        const most = room?.height ?? room?.maxHeight;
+        frame.style.height = displayMode === "inline" && most ? `${Math.min(480, most)}px` : "";
+        larger.hidden = displayMode !== "inline" || !availableDisplayModes.includes("fullscreen");
+        larger.textContent = tr("Larger");
+        if (state.textContent && shown === "Loading…") say(shown);
+        if (/^es\b/i.test(locale ?? "")) document.documentElement.lang = "es";
+        if (locale) program.then((viewer) => viewer.speak(locale), () => {});
+        if (displayMode === "inline") {
+          const { width, height } = frame.getBoundingClientRect();
+          send({ method: "ui/notifications/size-changed", params: { width: Math.ceil(width), height: Math.ceil(height) } });
+        }
+      };
+
+      addEventListener("message", ({ source, data }) => {
+        if (source !== parent || data?.jsonrpc !== "2.0") return;
+        const { id, method, params, result, error } = data;
+        if (method === undefined) {
+          const request = waiting.get(id);
+          waiting.delete(id);
+          return error ? request?.reject(new Error(error.message)) : request?.resolve(result);
+        }
+        if (method === "ui/notifications/tool-result") show(params).catch(fail);
+        else if (method === "ui/notifications/tool-cancelled") say("The model was not shown.");
+        else if (method === "ui/notifications/host-context-changed") adapt(params);
+        else if (id !== undefined) {
+          const isKnown = method === "ping" || method === "ui/resource-teardown";
+          send(isKnown ? { id, result: {} } : { id, error: { code: -32601, message: `there is no method ${method}` } });
+        }
+      });
+      larger.addEventListener("click", async () => {
+        const { mode } = await ask("ui/request-display-mode", { mode: "fullscreen" });
+        adapt({ displayMode: mode });
+      });
+      // The wheel moves the conversation until the user works with the scene. Pinching always zooms.
+      let isUsed = false;
+      addEventListener("pointerdown", () => { isUsed = true; });
+      addEventListener("blur", () => { isUsed = false; });
+      document.documentElement.addEventListener("pointerleave", () => { isUsed = false; });
+      frame.addEventListener("wheel", (event) => {
+        const isFree = isUsed || event.ctrlKey || document.documentElement.dataset.mode === "fullscreen";
+        if (!isFree) event.stopPropagation();
+      }, { capture: true, passive: true });
+
+      say(shown);
+      ask("ui/initialize", {
+        protocolVersion: "2026-01-26",
+        appInfo: { name: "slicerin-viewer", version: "0.1.1" },
+        appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
+      }).then((answer) => {
+        send({ method: "ui/notifications/initialized", params: {} });
+        adapt(answer.hostContext ?? {});
+      }).catch(fail);
+    </script>
+  </body>
+</html>

@@ -18,7 +18,8 @@ The most important purpose of the project is that an AI client can create, edit 
 4. **A job keeps the recipe, not the triangles.** Making it again gives the same bytes on every platform.
 5. **Booleans of solids are our own exact arrangement**, after Zhou et al. (2016),
    [doi:10.1145/2897824.2925901](https://doi.org/10.1145/2897824.2925901), with the numbers of `kernel::numeric`. The first of
-   several faces in one plane owns the area that they share, so they need no triangulation of their own.
+   several faces in one plane owns the area that they share, so they need no triangulation of their own. After the corners are rounded,
+   a triangle with a corner at most `grid` away from its opposite side is removed by exchanging that side (`geometry/sliver.rs`).
 6. **Offsets are Minkowski sums with a ball**, united with the same booleans.
 7. **Lattices are implicit surfaces**, turned into triangles by marching tetrahedra, with a certified bound of the error.
 8. **Quarter turns are exact.** `pi / 2` is not a finite number, and its cosine of 6e-17 would tilt faces that should share a plane.
@@ -32,6 +33,8 @@ The most important purpose of the project is that an AI client can create, edit 
 | The client sends triangles | Models of language place them badly, and nothing could be changed afterwards |
 | Booleans with floating point, like Manifold | Faster, but rounding decides the topology, against decision 0001 |
 | Plane-based booleans (EMBER) | Fast and exact, but its input is planes with limited integers, not the corners that we have |
+| Keep the triangles that are only a line after rounding | They cross their neighbours, so each boolean of a chain divides them again. Ten unions of balls with 14,640 triangles each left 21,493 of them, and the tenth took 28 s instead of 0.3 s |
+| Remove those by cutting the mesh with planes (Botsch and Kobbelt, 2001) | It also divides triangles far away, and an exchange is enough for corners that are already on the side |
 | Dual contouring for lattices | It keeps sharp edges, which these surfaces do not have, and can cross itself |
 
 ## Consequences

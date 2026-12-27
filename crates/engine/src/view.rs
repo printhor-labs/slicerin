@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Diagnostic;
 use slicerin_kernel::{Curve, Line, Point2, Point3, Tolerance};
 use slicerin_motion::{Clock, Engagement, Event, Heater, Role, Step, Verified};
@@ -13,10 +14,11 @@ pub(crate) const PATH_SHARE: f64 = 0.12;
 /// How thick lines are drawn that lay down no material, in mm.
 const PATH_HEIGHT: f64 = 0.05;
 
-use crate::document::ObjectId;
+use crate::document::{ObjectId, Placed};
 use crate::error::OperationError;
 use crate::milled::Milled;
-use crate::operations::{Occurrence, PlanId};
+use crate::operations::{Occurrence, PlanId, report};
+use crate::scene::ScenePlan;
 use crate::session::{Plan, Session};
 
 /// The movements of a plan as straight pieces, in the coordinates of the machine.
@@ -42,7 +44,7 @@ pub struct Preview {
 }
 
 /// One movement: a line, or a curve made of several pieces.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Movement {
     /// The number of pieces up to its end.
     pub pieces: u32,
@@ -59,7 +61,7 @@ pub struct Movement {
 }
 
 /// The state of the tools from some moment on.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Change {
     /// The number of movements before it.
     pub movements: u32,
@@ -70,7 +72,7 @@ pub struct Change {
 }
 
 /// What the tools of a machine do.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Tools {
     /// The fan that cools the layers, from 0 (off) to 1.
     pub fan: f64,
@@ -507,10 +509,23 @@ impl Session {
         Ok(Preview::new(&verified, plan, &[], &self.tolerance))
     }
 
+    pub(crate) fn scene_plan(&self, plan: &Plan) -> Result<ScenePlan, OperationError> {
+        let verified = plan.verify(&self.tolerance)?;
+        Ok(ScenePlan {
+            summary: plan.summary.clone(),
+            report: report(&verified, plan),
+            preview: Preview::new(&verified, plan, &[], &self.tolerance),
+            occurrences: plan.occurrences.clone(),
+        })
+    }
+
     /// The triangles of an object, scaled and turned, to draw them. The origin is on the bed,
     /// below the middle of the object.
     pub fn triangles(&self, object: ObjectId) -> Result<Vec<[Point3; 3]>, OperationError> {
-        let placed = self.document().object(object)?;
+        self.triangles_of(self.document().object(object)?)
+    }
+
+    pub(crate) fn triangles_of(&self, placed: &Placed) -> Result<Vec<[Point3; 3]>, OperationError> {
         let solid = placed.solid(&self.tolerance)?;
         let bounds = solid.bounds();
         let center = bounds.center();

@@ -22,6 +22,7 @@ order of work. These decision records explain the reasons and alternatives:
 - [0017](decisions/0017-exact-faces-and-work-away-from-the-page.md): exact faces of solids, and no long work on the thread of the interface.
 - [0018](decisions/0018-printing-by-usb.md): printing by USB, with a dry run and step by step.
 - [0019](decisions/0019-lasers-and-milling-machines.md): profiles for lasers and milling machines, drawings, and the simulation of a cutter.
+- [0020](decisions/0020-extension-for-claude-desktop.md): an extension for Claude Desktop, with a view in 3D in the conversation.
 
 Slicerin turns geometry into machine motion. It targets FDM printing first, then cutting (laser, plasma, drag knife) and
 milling, at first with 3 axes and later with 5. It is written in Rust and runs entirely in the browser as WebAssembly:
@@ -269,7 +270,8 @@ A crossing is calculated once per edge and rounded only then. Edges inside a fla
 **Union, intersection and difference.** `boolean/solids.rs` cuts all triangles at each other with exact numbers, triangulates each
 face again, and keeps the pieces that have the wanted volume on one side only, which it finds from the winding numbers of both
 solids. Faces in the same plane, solids that touch and surfaces that cross themselves need no special case. Only the corners of
-the result are rounded.
+the result are rounded. Triangles that are only a line afterwards are removed (`geometry/sliver.rs`), so that a long chain of
+operations does not become slower and slower.
 
 **Making solids.** Extrusion, revolution, cones, balls and rings come from regions and profiles (`morphology/swept_solid.rs`). An
 offset is the Minkowski sum with a ball (`solid_offset.rs`). A lattice is an implicit surface turned into triangles with a
@@ -378,6 +380,7 @@ slicerin/
 │   ├── cli/              native host
 │   ├── mcp/              engine operations for AI clients, through standard input and output
 │   └── app/              egui app: native window and browser
+├── extension/            manifest and build script of the extension for Claude Desktop
 ├── tests/                cross-crate integration tests and golden files (own crate)
 └── fixtures/             small models with known properties
 ```
@@ -517,6 +520,8 @@ that build objects and tools that operate the program follow the same rules.
   job needs no AI and stays deterministic.
 - In the browser, `app` registers a safe part of the operations as tools of the page, after the user allows it.
 - AI is optional. Nothing leaves the device until the user connects a service and accepts it.
+- A client that can show pages in the conversation gets a view in 3D ([0020](decisions/0020-extension-for-claude-desktop.md)): `engine` writes a
+  `Scene`, `mcp` passes it on, and `slicerin-viewer`, a second program of `app`, draws it.
 - No tool can bypass the verification described in section 11.
 
 ### Reconstruction
@@ -585,8 +590,9 @@ in [0005](decisions/0005-browser-app.md).
 | `i_overlay` | Reference for results and speed of booleans | tests of `kernel` |
 | `dashu-ratio` | Rational numbers of any size | `kernel::numeric` |
 | `schemars` | JSON Schema of the operations | `engine`, and the crates that define their types |
-| `base64` | Files inside JSON requests | `engine` |
-| `postcard` | Planned layers from one worker to another | `engine` |
+| `base64` | Files inside JSON requests; the data of the view in 3D | `engine`, `mcp` |
+| `flate2` | Compresses the data of the view in 3D | `mcp` |
+| `postcard` | Planned layers from one worker to another; scenes for the view in 3D | `engine` |
 | `rmcp` | Official SDK of MCP, only as the client in tests | `mcp` |
 | `robust` | Exact orientation predicate | `kernel::numeric` |
 | `libm` | Same mathematical functions natively and in wasm | `kernel` |

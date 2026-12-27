@@ -87,3 +87,8 @@ pub use primitives::{
 };
 pub use spatial::{Near, PointTree};
 pub use topology::{DefectKind, FillRule, Location};
+
+/// The examples of the README are tests too.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

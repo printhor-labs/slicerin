@@ -3,9 +3,9 @@
 #![allow(clippy::unwrap_used)] // Also in the helpers, which clippy does not see as tests.
 
 use slicerin_engine::{
-    Bytes, ChangeSettings, Filled, FinishPattern, Gcode, ImportModel, LayObject, ListObjects,
-    Milled, Moment, OpenJob, PlanObjects, Profile, Removal, Role, SaveJob, Session, Settings,
-    WorkOrigin, WriteGcode,
+    Bytes, ChangeSettings, DiagnosticCode, Filled, FinishPattern, Gcode, ImportModel, LayObject,
+    ListObjects, Milled, Moment, OpenJob, PlanObjects, Profile, Removal, Role, SaveJob, Session,
+    Settings, WorkOrigin, WriteGcode,
 };
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -159,6 +159,14 @@ fn a_flat_part_is_cut_like_its_drawing() {
     let [low, high] = range(&gcode, 'X');
     assert!(high - low > 10.0);
     assert_eq!(gcode.report.filament_mm, 0.0);
+}
+
+#[test]
+fn a_laser_warns_about_a_part_with_a_step() {
+    let mut session = session("step.stl", STEP, laser);
+    let planned = session.run(&PlanObjects::default(), &()).unwrap();
+    let codes: Vec<_> = planned.diagnostics.iter().map(|found| found.code).collect();
+    assert_eq!(codes, [DiagnosticCode::UnevenPart]);
 }
 
 #[test]

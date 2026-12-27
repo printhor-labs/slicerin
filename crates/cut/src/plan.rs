@@ -15,6 +15,10 @@ use crate::settings::{CutSettings, Filled};
 /// Accuracy of lengths, in mm.
 const LENGTH_ACCURACY: f64 = 1e-4;
 
+/// The largest radius of a lead, as a share of the smaller side of the box around the outline. With a
+/// larger one, the arcs of a small part are as long as its outline.
+const LARGEST_LEAD: f64 = 0.05;
+
 /// What to cut, and how accurately.
 #[derive(Debug, Clone, Copy)]
 pub struct Sheet<'a> {
@@ -314,7 +318,10 @@ impl Planner<'_> {
             // Near its end the arc is as close to the part as the accuracy.
             parts.all(|part| part.locate(point) != Location::Inside)
         };
-        let radius = process.lead_radius_mm;
+        let size = path.bounds(self.accuracy).size();
+        // The mark where the beam begins is as wide as the cut, so a smaller arc would be useless.
+        let largest = (LARGEST_LEAD * size.x.min(size.y)).max(sheet.kerf_width_mm);
+        let radius = process.lead_radius_mm.min(largest);
         let arc = |end| {
             (radius > 0.0)
                 .then(|| lead(&path, end, radius, is_waste))
@@ -331,22 +338,18 @@ impl Planner<'_> {
         let ends: Vec<f64> = ranges.iter().flatten().copied().collect();
         let stretches = path.divided(&ends, LENGTH_ACCURACY);
         let is_tab = |start: f64| ranges.iter().any(|range| range[0] == start);
-        let mut stretches: Vec<Vec<Curve2>> = stretches
+        let stretches: Vec<_> = stretches
             .into_iter()
             .filter(|(start, _)| !is_tab(*start))
-            .map(|(_, stretch)| stretch.curves().to_vec())
             .collect();
-        if let (Some(stretch), Some(first)) = (stretches.first_mut(), first) {
-            stretch.insert(0, first);
-        }
-        if let Some(stretch) = stretches.last_mut() {
-            stretch.extend(last);
-        }
         for pass in 0..sheet.cut_passes {
             let height = -f64::from(pass) * sheet.pass_depth_mm;
-            for stretch in &stretches {
-                self.burn(stretch, height, power, speed, Role::Cut);
+            // Each one begins where the last one ends, so the beam does not stop between them.
+            self.burn(first.as_slice(), height, power, speed, Role::Entry);
+            for (_, stretch) in &stretches {
+                self.burn(stretch.curves(), height, power, speed, Role::Cut);
             }
+            self.burn(last.as_slice(), height, power, speed, Role::Entry);
         }
     }
 }
@@ -459,10 +462,19 @@ mod tests {
         settings.material.pass_depth_mm = 1.5;
         let part = plate();
         let works = works(std::slice::from_ref(&part), &settings);
-        let quarter = std::f64::consts::PI;
-        let expected = 10.0 * quarter + 140.0 - 12.0 + 4.0 * quarter;
+        let pi = std::f64::consts::PI;
+        // Two quarters of a circle for each outline: the plate is 30 mm deep, and the hole 10 mm.
+        let leads = pi * (1.5 + 0.5);
+        let expected = 10.0 * pi + 140.0 - 12.0 + leads;
         let found = length(&works);
         assert!((found - 2.0 * expected).abs() < 1e-2, "{found} {expected}");
+        let (entries, cuts): (Vec<Work>, Vec<Work>) = works
+            .iter()
+            .cloned()
+            .partition(|work| work.role == Role::Entry);
+        assert_eq!(entries.len(), 8);
+        assert!((length(&entries) - 2.0 * leads).abs() < 1e-2);
+        assert!(cuts.iter().all(|work| work.role == Role::Cut));
         let outline = Outline::new(&part.region, 1e-3);
         for work in &works {
             for share in [0.1, 0.5, 0.9] {
@@ -474,6 +486,26 @@ mod tests {
             }
         }
         assert!(works.iter().any(|work| work.curve.start().z == -1.5));
+    }
+
+    #[test]
+    fn leads_are_small_at_small_outlines() {
+        let radii = |size: f64, kerf: f64| {
+            let mut settings = CutSettings::default();
+            settings.material.kerf_width_mm = kerf;
+            let part = SheetPart {
+                region: region(&[rectangle(20.0, 20.0, size, size)]),
+                ..SheetPart::default()
+            };
+            let mut entries = works(&[part], &settings);
+            entries.retain(|work| work.role == Role::Entry);
+            assert_eq!(entries.len(), 2);
+            length(&entries) / std::f64::consts::PI
+        };
+        assert!((radii(10.0, 0.0) - 0.5).abs() < 1e-3);
+        // A large outline has the radius of the settings, and a tiny one the width of the cut.
+        assert!((radii(100.0, 0.0) - 1.0).abs() < 1e-3);
+        assert!((radii(2.0, 0.2) - 0.2).abs() < 1e-3);
     }
 
     #[test]

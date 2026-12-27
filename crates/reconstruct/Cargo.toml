@@ -1,10 +1,15 @@
 [package]
 name = "slicerin-reconstruct"
-description = "Turns point clouds into solids"
+description = "Reconstruction of closed solids from point clouds and photographs, with a report of the measurement quality"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["photogrammetry", "point-cloud", "reconstruction", "mesh", "scan"]
+categories = ["computer-vision", "graphics", "algorithms"]
+publish = true
 
 [dependencies]
 libm.workspace = true

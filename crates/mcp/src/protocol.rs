@@ -125,6 +125,11 @@ impl Message {
         self.meta(VERSION_KEY).is_some()
     }
 
+    /// What the client can do, if the message says it.
+    pub fn capabilities(&self) -> Option<&Value> {
+        self.meta(CAPABILITIES_KEY)
+    }
+
     /// Whether the client can ask its user to confirm something.
     pub fn can_ask_user(&self) -> bool {
         let capabilities = self.meta(CAPABILITIES_KEY);

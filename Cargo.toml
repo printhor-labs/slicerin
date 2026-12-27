@@ -3,22 +3,27 @@ resolver = "3"
 members = ["crates/*", "tests"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/printhor-labs/slicerin"
+# Only the crates that are useful without Slicerin are published. They say so themselves.
 publish = false
 
 [workspace.dependencies]
+# Those with a version are published on crates.io, which does not know the paths. It is the version of
+# the workspace.
 slicerin-cam = { path = "crates/cam" }
 slicerin-cut = { path = "crates/cut" }
 slicerin-engine = { path = "crates/engine" }
 slicerin-fdm = { path = "crates/fdm" }
-slicerin-formats = { path = "crates/formats" }
-slicerin-gcode = { path = "crates/gcode" }
-slicerin-kernel = { path = "crates/kernel" }
+slicerin-formats = { path = "crates/formats", version = "0.1.1" }
+slicerin-gcode = { path = "crates/gcode", version = "0.1.1" }
+slicerin-kernel = { path = "crates/kernel", version = "0.1.1" }
 slicerin-mill = { path = "crates/mill" }
-slicerin-motion = { path = "crates/motion" }
-slicerin-reconstruct = { path = "crates/reconstruct" }
+slicerin-motion = { path = "crates/motion", version = "0.1.1" }
+slicerin-reconstruct = { path = "crates/reconstruct", version = "0.1.1" }
 
 # The official SDK for the chat with Claude. Each target of `app` chooses its transport.
 anthropic = { version = "0.5.0", default-features = false }
@@ -31,6 +36,8 @@ eframe = { version = "0.38.1", features = ["persistence"] }
 egui_kittest = "0.38.1"
 # The fonts of egui, also for letters on parts.
 epaint_default_fonts = "0.38.1"
+# With the same implementation as `zip`.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 i_overlay = "9.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
@@ -88,3 +95,11 @@ opt-level = 2
 # and debug assertions stay on.
 [profile.test]
 opt-level = 2
+
+# For the page of `slicerin-viewer`, which travels as one file inside a message.
+[profile.viewer]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

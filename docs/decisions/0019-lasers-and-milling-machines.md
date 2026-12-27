@@ -14,9 +14,9 @@ Date: 2026-12-27.
    program for one machine cannot be verified for another one.
 4. **Drawings (SVG and DXF) are objects.** Their lines stay as curves in `Outlines`, next to a thin solid with the same outline. The laser
    follows the curves of the file, and everything else (placement, pictures, milling) works with the solid. A flat solid without a drawing
-   is cut along its section at half its height.
+   is cut along its section at half its height. If its outline changes with the height, a warning (`UnevenPart`) shows where.
 5. **A laser** cuts holes before the outlines around them, moves each line by half of the kerf to the waste side, and arrives and leaves on an arc
-   in the waste. In the dialect GRBL, the power is part of each movement (`M4`), and every travel has power zero.
+   in the waste. The arcs are ways in and out (`Role::Entry`), not cuts, and smaller at small outlines. In the dialect GRBL, the power is part of each movement (`M4`), and every travel has power zero.
 6. **A milling machine** has Z = 0 on top of the material. For each level, what the cutter must not touch is the shadow of the part from there
    up, grown by the shape of the cutter. The rest is removed by repeated offsets (Held 1991), with ramps along the path, bridges and climb or
    conventional direction. Vertical holes may be drilled. A finish follows waterlines or parallel lines on which the cutter touches the surface.

@@ -10,7 +10,8 @@
 //! 4. The patches with the inside on one side only are the surface of the result.
 //!
 //! Counting how often a solid surrounds a point also gives the right result if its surface
-//! crosses itself, or if its parts overlap. Only the last step rounds points.
+//! crosses itself, or if its parts overlap. Only the last step rounds points, and removes the
+//! triangles that are only a line afterwards.
 //!
 //! This is the method of Zhou et al., with two differences: a triangulation that follows the
 //! lines replaces that of Delaunay, and coplanar triangles need no triangulation of their own,
@@ -37,6 +38,9 @@ use crate::spatial::{overlapping_between, overlapping_pairs};
 
 /// Largest width of an interval, in grid steps, whose middle is used as the result.
 const MAX_WIDTH: f64 = 1e-3;
+
+/// Largest width of an interval, in mm, of a point that is compared with many faces.
+const WIDEST: f64 = 1e-9;
 
 /// The number of a point that has none yet.
 const NEW: u32 = u32::MAX;
@@ -127,7 +131,10 @@ impl Solid {
         arrangement.divide();
         let (surface, sources) = arrangement.surface(is_inside, MAX_WIDTH * tolerance.grid);
         let surfaces = surfaces.chosen(sources.into_iter());
-        Ok(Self::from_faces(&surface, &surfaces, tolerance)?.solid)
+        let solid = Self::from_faces(&surface, &surfaces, tolerance)?.solid;
+        // Rounding leaves them where a line of contact ends beside a corner. Without this, each
+        // boolean of a long chain would find more places where the surface crosses itself.
+        Ok(solid.without_slivers(tolerance.grid))
     }
 }
 
@@ -415,6 +422,9 @@ impl Arrangement {
             &a.x, &a.y, &a.z, &b.x, &b.y, &b.z, &c.x, &c.y, &c.z, r, s, t,
         ];
         let [x, y, z] = Exact::calculate::<WeightedMean, 12, 3>(inputs.map(Exact::clone));
+        // Where almost parallel faces cross, nothing is known about the point without its exact value.
+        // It would have to be compared with every face, each time with very long fractions.
+        let [x, y, z] = [x, y, z].map(|coordinate| coordinate.narrowed(WIDEST));
         ExactPoint3 { x, y, z }
     }
 

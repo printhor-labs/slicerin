@@ -496,8 +496,9 @@ impl ResultPage {
         ui.checkbox(&mut options.travels, tr(travels));
     }
 
-    /// Whether the scene shows the real parts below the layer, or what remains after milling.
-    fn model_choice(&mut self, ui: &mut Ui, sliced: &Sliced) {
+    /// Lets the user choose whether the scene shows the real parts below the layer, or what remains after
+    /// milling.
+    pub fn model_choice(&mut self, ui: &mut Ui, sliced: &Sliced) {
         match sliced.summary.plan.profile {
             Profile::Printer => {}
             Profile::Laser => return, // The path lies on the sheet, and nothing is below.
@@ -1276,7 +1277,7 @@ fn name(role: Role) -> &'static str {
         Role::Rough => "Roughing",
         Role::Finish => "Finish",
         Role::Drill => "Drilling",
-        Role::Entry => "Way into the material",
+        Role::Entry => "Ways in and out",
     }
 }
 
