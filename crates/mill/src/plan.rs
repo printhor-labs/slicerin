@@ -681,8 +681,12 @@ impl<'a> Job<'a> {
         let step = (size.x * size.y / MOST_LINES).sqrt().max(FINEST);
         let stock = HeightField::new(area, step, 0.0).ok_or(MillError::Nothing)?;
         let mut part = HeightField::new(area, step, NOTHING).ok_or(MillError::Nothing)?;
+        let mut undersides = part.clone();
+        let mut part_volume = 0.0;
         for (solid, offset) in &self.parts {
             part.cover(solid, *offset);
+            undersides.cover_undersides(solid, *offset);
+            part_volume += solid.volume();
         }
         let below = holes::lowest(&settings.drill, settings.process.through_mm);
         let corners = [
@@ -699,7 +703,12 @@ impl<'a> Job<'a> {
             motion: settings.limits(),
             head: Head::Spindle {
                 max_speed: machine.max_spindle_rpm,
-                blank: Arc::new(Blank { stock, part }),
+                blank: Arc::new(Blank {
+                    stock,
+                    part,
+                    undersides,
+                    part_volume,
+                }),
             },
         })
     }

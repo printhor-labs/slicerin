@@ -12,8 +12,9 @@ use slicerin_motion::{Role, Verified};
 
 use super::{Effect, Operation, PlanId};
 use crate::error::OperationError;
+use crate::milled::{Difference, difference};
 use crate::session::{Plan, Session};
-use crate::settings::{Profile, Settings};
+use crate::settings::Profile;
 use crate::view::Preview;
 
 /// Checks that a plan is safe for its machine and measures it.
@@ -45,6 +46,8 @@ pub struct Report {
     /// Volume that a milling cutter removes, in mm³. It comes from the simulation of the cutter in the
     /// material.
     pub removed_mm3: f64,
+    /// How what milling leaves differs from the parts. Nothing for other machines.
+    pub difference: Option<Difference>,
     /// Material or work for each purpose.
     pub deposits: Vec<Deposit>,
     /// Length without work, in mm.
@@ -77,7 +80,8 @@ pub struct Gcode {
     pub report: Report,
 }
 
-pub(super) fn report(verified: &Verified, settings: &Settings) -> Report {
+pub(super) fn report(verified: &Verified, plan: &Plan) -> Report {
+    let settings = &plan.settings;
     let filament_diameter = settings.material.filament_diameter_mm;
     let (statistics, certificate) = (verified.statistics(), verified.certificate());
     let volume = statistics.total().volume;
@@ -91,6 +95,7 @@ pub(super) fn report(verified: &Verified, settings: &Settings) -> Report {
         filament_mm: volume / (FRAC_PI_4 * filament_diameter * filament_diameter),
         volume_mm3: volume,
         removed_mm3: statistics.removed,
+        difference: difference(verified, plan),
         deposits: deposits.collect(),
         travel_mm: statistics.travel,
         deviation_mm: certificate.deviation,
@@ -109,7 +114,7 @@ impl Operation for VerifyPlan {
     fn run(&self, session: &mut Session, _: &dyn Monitor) -> Result<Report, OperationError> {
         let plan = session.find_plan(self.plan)?;
         let verified = plan.verify(&session.tolerance)?;
-        Ok(report(&verified, &plan.settings))
+        Ok(report(&verified, plan))
     }
 }
 
@@ -154,7 +159,7 @@ fn gcode(
         origin: plan.origin,
     };
     let (text, lines) = write_with_lines(verified, &settings, tolerance)?;
-    let report = report(verified, &plan.settings);
+    let report = report(verified, plan);
     Ok((Gcode { text, report }, lines))
 }
 

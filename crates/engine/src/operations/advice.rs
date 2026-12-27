@@ -319,7 +319,7 @@ impl Alternative {
         trial.history.apply(Command::Place(placements))?;
         let summary = trial.run(&PlanObjects::default(), monitor)?;
         let plan = trial.find_plan(summary.plan)?;
-        let report = report(&plan.verify(&trial.tolerance)?, &plan.settings);
+        let report = report(&plan.verify(&trial.tolerance)?, plan);
         let supports = report.deposits.iter();
         let supports = supports.filter(|deposit| deposit.role == Role::Support);
         Ok(Needs {

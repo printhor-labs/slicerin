@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use slicerin_cam::monitor::Diagnostic;
-use slicerin_kernel::{Curve, HeightField, Line, Point2, Point3, Tolerance};
+use slicerin_kernel::{Curve, Line, Point2, Point3, Tolerance};
 use slicerin_motion::{Clock, Engagement, Event, Heater, Role, Step, Verified};
 
 /// The line of a cutter is drawn with this share of its width, or it would hide the others.
@@ -15,6 +15,7 @@ const PATH_HEIGHT: f64 = 0.05;
 
 use crate::document::ObjectId;
 use crate::error::OperationError;
+use crate::milled::Milled;
 use crate::operations::{Occurrence, PlanId};
 use crate::session::{Plan, Session};
 
@@ -36,9 +37,8 @@ pub struct Preview {
     pub changes: Vec<Change>,
     /// Where the nozzle is at each time. Heating and finding the origin take no time.
     pub clock: Clock,
-    /// What is left of the material after milling, as triangles: X, Y and Z of three corners each, in
-    /// mm. There are none for other machines.
-    pub remains: Vec<f32>,
+    /// The material and the tools, if it is milled.
+    pub milled: Option<Milled>,
 }
 
 /// One movement: a line, or a curve made of several pieces.
@@ -223,9 +223,7 @@ impl Preview {
             });
         }
         preview.layers.resize(tops.len(), preview.len());
-        if let Some(remains) = verified.remains() {
-            preview.remains = surface(remains, lift);
-        }
+        preview.milled = Milled::new(verified, plan);
         preview
     }
 
@@ -363,8 +361,14 @@ impl Preview {
         }
     }
 
+    /// Whether a piece does no work.
+    pub(crate) fn is_travel(&self, piece: u32) -> bool {
+        let kind = self.pieces[piece as usize * Self::STRIDE + Self::STRIDE - 1];
+        kind as usize == Self::TRAVEL
+    }
+
     /// Where a piece starts and ends.
-    fn ends(&self, piece: u32) -> [Point3; 2] {
+    pub(crate) fn ends(&self, piece: u32) -> [Point3; 2] {
         let numbers = &self.pieces[piece as usize * Self::STRIDE..][..6];
         let point = |i: usize| {
             let [x, y, z] = [0, 1, 2].map(|axis| f64::from(numbers[i + axis]));
@@ -487,43 +491,6 @@ fn kind(role: Role) -> usize {
     let mut roles = Preview::ROLES.into_iter();
     // A test checks that all of them are there.
     roles.position(|known| known == role).unwrap_or(0)
-}
-
-/// The top of the material as triangles, with fewer points than it has.
-///
-/// # References
-///
-/// - [Triangulated irregular network and grids](https://en.wikipedia.org/wiki/Digital_elevation_model)
-fn surface(field: &HeightField, lift: f64) -> Vec<f32> {
-    /// The most points along each side.
-    const MOST: usize = 280;
-    let [columns, rows] = field.size();
-    if columns < 2 || rows < 2 {
-        return Vec::new();
-    }
-    let picks = |count: usize| -> Vec<usize> {
-        let steps = (count - 1).min(MOST);
-        (0..=steps)
-            .map(|index| index * (count - 1) / steps)
-            .collect()
-    };
-    let (columns_used, rows_used) = (picks(columns), picks(rows));
-    let point = |column: usize, row: usize| {
-        let place = field.place(column, row);
-        let height = f64::from(field.heights()[row * columns + column]) + lift;
-        [place.x as f32, place.y as f32, height.max(0.0) as f32]
-    };
-    let mut triangles = Vec::new();
-    for row in rows_used.windows(2) {
-        for column in columns_used.windows(2) {
-            let corner = |i: usize, j: usize| point(column[i], row[j]);
-            let [a, b, c, d] = [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)];
-            for corner in [a, b, c, a, c, d] {
-                triangles.extend(corner);
-            }
-        }
-    }
-    triangles
 }
 
 impl Session {

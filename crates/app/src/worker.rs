@@ -28,7 +28,7 @@ use slicerin_app::{
     Job, JobEvent, JobRunner, Message, Outbox, RunId, SharedJob, Shares, Sliced, Task,
     work as do_task,
 };
-use slicerin_engine::{Change, Clock, Instant, Monitor, Movement, Preview, Tools};
+use slicerin_engine::{Change, Clock, Instant, Milled, Monitor, Movement, Preview, Tools};
 
 /// The script that loads the program inside a worker.
 const SCRIPT: &str = "worker.js";
@@ -430,14 +430,23 @@ fn read_job(message: &Array) -> Option<Job> {
 /// Where the diagnostics are in the message with a result, after what [`read_result`] reads first.
 const OCCURRENCES: u32 = 9;
 
-/// Where what is left of the material is.
-const REMAINS: u32 = 10;
+/// Where the material and the tools are, if it is milled: two lists.
+const MILLED: [u32; 2] = [10, 11];
 
 fn read_result(message: &Array) -> Option<Sliced> {
     let gcode: Uint8Array = message.get(3).dyn_into().ok()?;
     let pieces: Float32Array = message.get(4).dyn_into().ok()?;
     let layers: Uint32Array = message.get(5).dyn_into().ok()?;
-    let remains: Float32Array = message.get(REMAINS).dyn_into().ok()?;
+    let [numbers, lines] = MILLED.map(|index| message.get(index));
+    // Without milling they are not there.
+    let milled = if let (Ok(numbers), Ok(lines)) = (
+        numbers.dyn_into::<Float64Array>(),
+        lines.dyn_into::<Float32Array>(),
+    ) {
+        Some(Milled::from_lists(&numbers.to_vec(), &lines.to_vec())?)
+    } else {
+        None
+    };
     let [movements, changes, instants] = [6, 7, 8].map(|index| message.get(index));
     let movements = read_records(movements, |[pieces, start, end, distance, before, last]| {
         Movement {
@@ -493,7 +502,7 @@ fn read_result(message: &Array) -> Option<Sliced> {
             clock: Clock {
                 instants: instants?,
             },
-            remains: remains.to_vec(),
+            milled,
         },
         gcode: gcode.to_vec(),
     })
@@ -656,9 +665,15 @@ fn send_result(
         message.push(&list);
     }
     message.push(&occurrences.into());
-    let remains = Float32Array::from(&preview.remains[..]);
-    buffers.push(&remains.buffer());
-    message.push(&remains);
+    if let Some(milled) = &preview.milled {
+        let (numbers, lines) = milled.to_lists();
+        let numbers = Float64Array::from(&numbers[..]);
+        let lines = Float32Array::from(&lines[..]);
+        buffers.push(&numbers.buffer());
+        buffers.push(&lines.buffer());
+        message.push(&numbers);
+        message.push(&lines);
+    }
     scope.post_message_with_transfer(&message, &buffers)
 }
 

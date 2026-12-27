@@ -6,7 +6,7 @@ use bytemuck::{Pod, Zeroable, cast_slice};
 use eframe::egui::{Color32, TextureId};
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu::{self, util::DeviceExt as _};
-use slicerin_engine::{Moment, Point3, Preview, Rotation3, Vec3, WorkSpace};
+use slicerin_engine::{CONTACT, Milled, Moment, Point3, Preview, Rotation3, Vec3, WorkSpace};
 
 use crate::theme;
 
@@ -18,6 +18,8 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 const SAMPLES: u32 = 4;
 /// Distance between the lines of the bed, in mm.
 const GRID: f64 = 10.0;
+/// Material that is this much too high, in mm, or more, has the last colour.
+pub const MUCH: f32 = 1.0;
 
 /// A part, at a place of the bed.
 #[derive(Debug, Clone)]
@@ -43,9 +45,18 @@ pub enum Content {
         preview: Arc<crate::job::Sliced>,
         /// How it is shown.
         options: BeadOptions,
-        /// The parts that were sliced, cut where the last visible layer begins.
+        /// The parts that were sliced, cut where the last visible layer begins. In milling, the tool.
         models: Vec<Shape>,
+        /// The material at this moment, if it is milled and visible.
+        material: Option<Material>,
     },
+}
+
+/// The heights of material that is milled, on the lines of [`Milled::left`].
+#[derive(Debug, Clone)]
+pub struct Material {
+    /// Above the bottom, in mm.
+    pub heights: Arc<Vec<f32>>,
 }
 
 /// From where the scene is seen.
@@ -89,6 +100,10 @@ pub struct BeadOptions {
     /// Whether the parts are there in the place of the layers below the last one. After milling, it is
     /// what remains of the material, with all layers.
     pub shows_model: bool,
+    /// Whether the material around the parts that no cutter touches is visible.
+    pub shows_outer: bool,
+    /// Whether colours show how the material differs from the parts. The path is hidden then.
+    pub shows_difference: bool,
     /// What is done, if the user follows the path. The last layer ends there, and shows its
     /// movements without material.
     pub moment: Option<Moment>,
@@ -108,6 +123,19 @@ struct Uniforms {
     top: [u32; 4],
     end: [f32; 4],
     eye: [f32; 4],
+    matter: [[f32; 4]; 6],
+    matter_options: [f32; 4],
+}
+
+/// Material on the graphics card. Only its heights change.
+struct LoadedMatter {
+    source: Arc<crate::job::Sliced>,
+    /// The place of each line and what is wanted there.
+    lines: wgpu::Buffer,
+    triangles: wgpu::Buffer,
+    count: u32,
+    heights: wgpu::Buffer,
+    current: Arc<Vec<f32>>,
 }
 
 /// Numbers on the graphics card, and what they were made from.
@@ -134,6 +162,7 @@ pub struct Renderer {
     cut: wgpu::RenderPipeline,
     arrows: wgpu::RenderPipeline,
     beads: wgpu::RenderPipeline,
+    matter: wgpu::RenderPipeline,
     target: Option<Target>,
     texture: Option<TextureId>,
     bed: Option<([f64; 3], wgpu::Buffer, u32)>,
@@ -143,6 +172,7 @@ pub struct Renderer {
     /// The place, the colour and the rotation of each part, and the numbers that they were made from.
     places: Option<(Vec<Instance>, wgpu::Buffer)>,
     preview: Option<Loaded<crate::job::Sliced>>,
+    material: Option<LoadedMatter>,
     /// What the current picture shows.
     drawn: Option<(Uniforms, [u32; 2])>,
 }
@@ -188,6 +218,7 @@ impl Renderer {
                 topology: wgpu::PrimitiveTopology::LineList,
                 step: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
+                shared_step: wgpu::VertexStepMode::Instance,
                 shared: &[],
             }),
             part: pipeline(&Kind {
@@ -197,6 +228,7 @@ impl Renderer {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 step: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                shared_step: wgpu::VertexStepMode::Instance,
                 shared: &wgpu::vertex_attr_array![
                     2 => Float32x3, 3 => Float32x4, 4 => Float32x4
                 ],
@@ -210,6 +242,7 @@ impl Renderer {
                 attributes: &wgpu::vertex_attr_array![
                     0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x4
                 ],
+                shared_step: wgpu::VertexStepMode::Instance,
                 shared: &[],
             }),
             cut: pipeline(&Kind {
@@ -219,6 +252,7 @@ impl Renderer {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 step: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                shared_step: wgpu::VertexStepMode::Instance,
                 shared: &wgpu::vertex_attr_array![
                     2 => Float32x3, 3 => Float32x4, 4 => Float32x4
                 ],
@@ -232,7 +266,18 @@ impl Renderer {
                 attributes: &wgpu::vertex_attr_array![
                     0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32
                 ],
+                shared_step: wgpu::VertexStepMode::Instance,
                 shared: &[],
+            }),
+            matter: pipeline(&Kind {
+                nearer: 0.0,
+                vertex: "matter_vertex",
+                fragment: "matter_fragment",
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                step: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4],
+                shared_step: wgpu::VertexStepMode::Vertex,
+                shared: &wgpu::vertex_attr_array![2 => Float32],
             }),
             state: state.clone(),
             uniforms,
@@ -244,6 +289,7 @@ impl Renderer {
             triangles: Vec::new(),
             places: None,
             preview: None,
+            material: None,
             drawn: None,
         }
     }
@@ -323,15 +369,23 @@ impl Renderer {
                     preview,
                     options,
                     models,
+                    material,
                 },
                 Some(loaded),
             ) => {
-                // What remains of the material is whole, and the path lies on it.
-                let is_whole = !preview.preview.remains.is_empty();
+                if let (Some(_), Some(matter)) = (material, &self.material) {
+                    pass.set_pipeline(&self.matter);
+                    pass.set_vertex_buffer(0, matter.lines.slice(..));
+                    pass.set_vertex_buffer(1, matter.heights.slice(..));
+                    pass.set_index_buffer(matter.triangles.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..matter.count, 0, 0..1);
+                }
+                // A tool is whole, and the path lies on the material.
+                let is_whole = preview.preview.milled.is_some();
                 pass.set_pipeline(if is_whole { &self.part } else { &self.cut });
                 self.encode_shapes(&mut pass, models);
                 let [start, end] = pieces(&preview.preview, options);
-                if end > start {
+                if end > start && !(options.shows_difference && material.is_some()) {
                     // The first instance is always zero, because WebGL has no other one.
                     let first = u64::from(start) * (Preview::STRIDE * size_of::<f32>()) as u64;
                     pass.set_pipeline(&self.beads);
@@ -383,8 +437,14 @@ impl Renderer {
         match content {
             Content::Parts(shapes) => is_new |= self.load_shapes(shapes),
             Content::Beads {
-                preview, models, ..
+                preview,
+                models,
+                material,
+                ..
             } => {
+                if let (Some(material), Some(milled)) = (material, &preview.preview.milled) {
+                    is_new |= self.load_material(preview, milled, material);
+                }
                 if !models.is_empty() {
                     is_new |= self.load_shapes(models);
                 }
@@ -399,6 +459,50 @@ impl Renderer {
             }
         }
         is_new
+    }
+
+    /// Copies the heights of the material if they changed. Returns whether they did.
+    fn load_material(
+        &mut self,
+        sliced: &Arc<crate::job::Sliced>,
+        milled: &Milled,
+        material: &Material,
+    ) -> bool {
+        let known = self.material.as_mut();
+        if let Some(known) = known.filter(|known| Arc::ptr_eq(&known.source, sliced)) {
+            if Arc::ptr_eq(&known.current, &material.heights) {
+                return false;
+            }
+            known.current = Arc::clone(&material.heights);
+            let heights = closed(milled, &material.heights);
+            let queue = &self.state.queue;
+            queue.write_buffer(&known.heights, 0, cast_slice(&heights));
+            return true;
+        }
+        let (lines, triangles) = matter(milled);
+        let device = &self.state.device;
+        let create = |label, contents: &[u8], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+        };
+        let heights = closed(milled, &material.heights);
+        let changing = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        self.material = Some(LoadedMatter {
+            source: Arc::clone(sliced),
+            lines: create("lines", cast_slice(&lines), wgpu::BufferUsages::VERTEX),
+            count: triangles.len() as u32,
+            triangles: create(
+                "triangles",
+                cast_slice(&triangles),
+                wgpu::BufferUsages::INDEX,
+            ),
+            heights: create("heights", cast_slice(&heights), changing),
+            current: Arc::clone(&material.heights),
+        });
+        true
     }
 
     /// Copies the parts that are not on the graphics card. Returns whether something changed.
@@ -493,8 +597,10 @@ struct Kind<'a> {
     topology: wgpu::PrimitiveTopology,
     step: wgpu::VertexStepMode,
     attributes: &'a [wgpu::VertexAttribute],
-    /// Of the second buffer, which has the same numbers for all corners.
+    /// Of the second buffer.
     shared: &'a [wgpu::VertexAttribute],
+    /// Whether that one has the same numbers for all corners or others for each one.
+    shared_step: wgpu::VertexStepMode,
     /// How much nearer it counts, in changes of the depth from one pixel to the next. A line has
     /// one depth in all its width, so it would shine through a face that lies on it.
     nearer: f32,
@@ -519,7 +625,7 @@ impl Kind<'_> {
         };
         let mut buffers = vec![Some(layout_of(self.attributes, self.step))];
         if !self.shared.is_empty() {
-            buffers.push(Some(layout_of(self.shared, wgpu::VertexStepMode::Instance)));
+            buffers.push(Some(layout_of(self.shared, self.shared_step)));
         }
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(self.vertex),
@@ -584,7 +690,13 @@ fn uniforms(seen: &Seen, content: &Content) -> Uniforms {
         top: [0; 4],
         end: [1.0, seen.unit as f32, 0.0, seen.point as f32],
         eye: [eye.x as f32, eye.y as f32, eye.z as f32, 0.0],
+        matter: [[0.0; 4]; 6],
+        matter_options: [0.0, 0.0, CONTACT as f32, MUCH],
     };
+    let colors = [theme::MATERIAL].into_iter().chain(theme::DIFFERENCE);
+    for (place, color) in uniforms.matter.iter_mut().zip(colors) {
+        *place = rgba(color);
+    }
     match content {
         Content::Parts(_) => {}
         Content::Beads {
@@ -594,6 +706,8 @@ fn uniforms(seen: &Seen, content: &Content) -> Uniforms {
             let flag = |is_on| if is_on { 1.0 } else { 0.0 };
             // The shader does not need it, but it tells that the last picture is not right.
             uniforms.end[2] = flag(has_model(&preview.preview, options));
+            uniforms.matter_options[0] = flag(options.shows_outer);
+            uniforms.matter_options[1] = flag(options.shows_difference);
             let [slow, fast] = options.speeds;
             uniforms.options = [slow, fast, flag(options.by_speed), flag(options.travels)];
             let [start, end] = pieces(&preview.preview, options);
@@ -610,7 +724,7 @@ fn uniforms(seen: &Seen, content: &Content) -> Uniforms {
 
 /// Whether the parts are visible below the last layer. Below the first one there is nothing.
 pub fn has_model(preview: &Preview, options: &BeadOptions) -> bool {
-    if !preview.remains.is_empty() {
+    if preview.milled.is_some() {
         return options.shows_model;
     }
     options.shows_model && options.layers[1] > 0 && preview.floor(options.layers[1]) > 0.0
@@ -628,6 +742,54 @@ fn pieces(preview: &Preview, options: &BeadOptions) -> [u32; 2] {
         None => end,
     };
     [start, end.max(start)]
+}
+
+/// The lines of material with one more all around, as places and what is wanted there, and the triangles
+/// between them.
+fn matter(milled: &Milled) -> (Vec<f32>, Vec<u32>) {
+    /// Tells the shader that a line only closes the side.
+    const SIDE: f32 = 2.0;
+    let left = milled.left();
+    let [columns, rows] = left.size();
+    let (wanted, _) = milled.wanted().as_chunks::<{ Milled::WANTED }>();
+    let mut lines = Vec::with_capacity((columns + 2) * (rows + 2) * 6);
+    for row in 0..rows + 2 {
+        for column in 0..columns + 2 {
+            // The line itself, or the nearest one.
+            let near = |index: usize, count: usize| index.clamp(1, count) - 1;
+            let (i, j) = (near(column, columns), near(row, rows));
+            let is_side = (column, row) != (i + 1, j + 1);
+            let place = left.place(i, j);
+            let wanted = if is_side {
+                [0.0, 0.0, 0.0, SIDE]
+            } else {
+                wanted[j * columns + i]
+            };
+            lines.extend([place.x as f32, place.y as f32]);
+            lines.extend(wanted);
+        }
+    }
+    let across = columns as u32 + 2;
+    let mut triangles = Vec::with_capacity((columns + 1) * (rows + 1) * 6);
+    for row in 0..=rows as u32 {
+        for column in 0..=columns as u32 {
+            let a = row * across + column;
+            let [b, c, d] = [a + 1, a + across + 1, a + across];
+            triangles.extend([a, b, c, a, c, d]);
+        }
+    }
+    (lines, triangles)
+}
+
+/// The heights for the lines of [`matter`].
+fn closed(milled: &Milled, heights: &[f32]) -> Vec<f32> {
+    let [columns, rows] = milled.left().size();
+    let mut all = vec![0.0; (columns + 2) * (rows + 2)];
+    for (row, heights) in heights.chunks(columns).enumerate() {
+        let start = (row + 1) * (columns + 2) + 1;
+        all[start..start + columns].copy_from_slice(heights);
+    }
+    all
 }
 
 /// The first piece of a layer.
@@ -855,6 +1017,8 @@ mod tests {
                 speeds: [0.0, 1.0],
                 travels: false,
                 shows_model,
+                shows_outer: false,
+                shows_difference: false,
                 moment: None,
                 nozzle: None,
             };
@@ -862,6 +1026,7 @@ mod tests {
                 preview: Arc::clone(&preview),
                 options,
                 models: Vec::new(),
+                material: None,
             };
             let has_model = has_model(&preview.preview, &options);
             (has_model, uniforms(&seen, &content))

@@ -22,7 +22,9 @@ Date: 2026-12-27.
    conventional direction. Vertical holes may be drilled. A finish follows waterlines or parallel lines on which the cutter touches the surface.
 7. **Everything that is milled is simulated before it is written.** `motion::verify` moves the real shape of each tool through the material and
    refuses fast movements in material, cuts into the part, and a shaft or holder that touches anything, each with 0.05 mm of tolerance.
-   Export is impossible otherwise. The interface shows what remains.
+   Export is impossible otherwise. The report says how what remains differs from the parts (`Difference`), also what is below something
+   that hangs over. The interface repeats the simulation with fewer lines while the user follows the path (`Removal` in `engine`), with
+   the tool in its real size. This picture decides nothing.
 8. **The simulation uses a height field and not yet the adaptive signed distance field of [0001](0001-exact-kernel-and-services.md).** The project
    owner accepted this on 2026-12-27 for machines with three axes. See below.
 9. **Jobs with a laser or a cutter are planned by one worker.** The levels depend on each other through the material, and these plans take seconds.

@@ -174,6 +174,23 @@ fn describe(
     }
     if planned.profile == Profile::Mill {
         writeln!(output, "removed    {:.1} mm³", report.removed_mm3)?;
+        if let Some(found) = &report.difference {
+            let share = 100.0 * found.matching_share;
+            writeln!(
+                output,
+                "matches    {share:.1} % of the part, seen from above"
+            )?;
+            let (left, height) = (found.left_mm3, found.left_height_mm);
+            writeln!(
+                output,
+                "left over  {left:.1} mm³, up to {height:.2} mm high"
+            )?;
+            let hidden = found.unreachable_mm3;
+            writeln!(
+                output,
+                "hidden     {hidden:.1} mm³ that no cutter from above reaches"
+            )?;
+        }
     }
     for deposit in &report.deposits {
         let name = match deposit.role {

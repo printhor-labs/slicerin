@@ -1,7 +1,9 @@
 //! The scene: the printer, and either the parts or their layers.
 
 mod camera;
+mod milling;
 mod render;
+mod tool;
 mod turn;
 
 use std::sync::Arc;
@@ -17,8 +19,9 @@ use crate::language::tr;
 use crate::studio::{Part, Studio, on_bed};
 use crate::theme;
 use camera::Camera;
-pub use render::BeadOptions;
-use render::{Content, Renderer, Seen, Shape, has_model};
+use milling::Milling;
+pub use render::{BeadOptions, MUCH};
+use render::{Content, Material, Renderer, Seen, Shape, has_model};
 use turn::{Rings, Turning, stand};
 
 /// The scene and how the user looks at it.
@@ -31,6 +34,8 @@ pub struct View {
     drag: Option<Drag>,
     /// The selected part turns with the pointer.
     turning: Option<Turning>,
+    /// The material of a milling program.
+    milling: Option<Milling>,
     /// The ring below the pointer.
     pointed_ring: Option<usize>,
     /// Whether the selected part has rings that turn it.
@@ -101,6 +106,7 @@ impl View {
             renderer: state.map(Renderer::new),
             drag: None,
             turning: None,
+            milling: None,
             pointed_ring: None,
             has_rings: false,
             is_choosing_face: false,
@@ -155,18 +161,25 @@ impl View {
         self.use_keys(ui, &response);
         self.interact(ui, &response, studio, !is_drawn);
         let machine = studio.settings().work_space();
+        let milling = self.follow_milling(ui, layers);
+        let has_tool = milling.as_ref().is_some_and(|(tool, _)| !tool.is_empty());
         let content = match layers {
             Some(Layers {
                 sliced, options, ..
-            }) => Content::Beads {
-                preview: Arc::clone(sliced),
-                options,
-                models: if has_model(&sliced.preview, &options) {
-                    models(studio)
-                } else {
-                    Vec::new()
-                },
-            },
+            }) => {
+                let is_visible = has_model(&sliced.preview, &options);
+                let (models, material) = match milling {
+                    Some((tool, material)) => (tool, is_visible.then_some(material)),
+                    None if is_visible => (models(studio), None),
+                    None => (Vec::new(), None),
+                };
+                Content::Beads {
+                    preview: Arc::clone(sliced),
+                    options,
+                    models,
+                    material,
+                }
+            }
             None => Content::Parts(self.shapes(studio, &machine)),
         };
         if let (Some(renderer), Some(camera)) = (&mut self.renderer, &self.camera) {
@@ -202,7 +215,8 @@ impl View {
                 sliced, options, ..
             }),
             Some(camera),
-        ) = (layers, &self.camera)
+            false,
+        ) = (layers, &self.camera, has_tool)
             && let Some(point) = options
                 .moment
                 .or(options.nozzle)
@@ -221,6 +235,26 @@ impl View {
             ui.painter().rect_stroke(rect, 0.0, stroke, inside);
         }
         (response, pointed)
+    }
+
+    /// The tool and the material of a milling program at the moment that is visible.
+    fn follow_milling(
+        &mut self,
+        ui: &Ui,
+        layers: Option<Layers>,
+    ) -> Option<(Vec<Shape>, Material)> {
+        let Layers {
+            sliced, options, ..
+        } = layers?;
+        if self.milling.as_ref().is_none_or(|old| !old.is_of(sliced)) {
+            self.milling = Milling::new(sliced);
+        }
+        let milling = self.milling.as_mut()?;
+        if options.shows_model && !milling.follow(&options) {
+            ui.ctx().request_repaint();
+        }
+        let tool = options.moment.map(|moment| milling.tool(moment));
+        Some((tool.unwrap_or_default(), milling.material()))
     }
 
     /// Draws the marks over the scene, also those behind the part. Returns the one below the

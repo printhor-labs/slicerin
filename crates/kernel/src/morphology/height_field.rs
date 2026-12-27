@@ -61,6 +61,39 @@ impl HeightField {
         })
     }
 
+    /// A surface whose heights are known, row by row. `None` if they do not fill the rows.
+    pub fn from_heights(
+        first: Point2,
+        step: f64,
+        columns: usize,
+        heights: Vec<f32>,
+    ) -> Option<Self> {
+        let is_whole = columns > 0 && !heights.is_empty() && heights.len().is_multiple_of(columns);
+        (is_whole && step.is_finite() && step > 0.0).then(|| Self {
+            first,
+            step,
+            columns,
+            rows: heights.len() / columns,
+            heights,
+        })
+    }
+
+    /// Only one of `every` lines along X and along Y, from the first one. Their heights are the same.
+    pub fn thinned(&self, every: usize) -> Self {
+        let every = every.max(1);
+        let rows = self.heights.chunks(self.columns).step_by(every);
+        Self {
+            first: self.first,
+            step: self.step * every as f64,
+            columns: self.columns.div_ceil(every),
+            rows: self.rows.div_ceil(every),
+            heights: rows
+                .flat_map(|row| row.iter().step_by(every))
+                .copied()
+                .collect(),
+        }
+    }
+
     /// The distance between two lines, in mm.
     pub fn step(&self) -> f64 {
         self.step
@@ -92,7 +125,19 @@ impl HeightField {
 
     /// Raises the surface to the top of a solid that is moved by an offset, where that is higher.
     pub fn cover(&mut self, solid: &Solid, offset: Vec3) {
-        for corners in solid.mesh().corners() {
+        self.cover_with(solid.mesh().corners(), offset);
+    }
+
+    /// Like [`cover`](Self::cover), but only with the faces that look down. So a line has the height
+    /// below which the solid is empty for the first time, seen from above.
+    pub fn cover_undersides(&mut self, solid: &Solid, offset: Vec3) {
+        let corners = solid.mesh().corners();
+        let undersides = corners.filter(|[a, b, c]| (*b - *a).cross(*c - *a).z < 0.0);
+        self.cover_with(undersides, offset);
+    }
+
+    fn cover_with(&mut self, triangles: impl Iterator<Item = [Point3; 3]>, offset: Vec3) {
+        for corners in triangles {
             let corners = corners.map(|corner| corner + offset);
             let flat = corners.map(|corner| Point2::new(corner.x, corner.y));
             let Some(bounds) = Bounds2::from_points(flat) else {
@@ -237,6 +282,32 @@ mod tests {
         let side = Vec3::new(0.0, 1.0, 0.0);
         let bite = block.deepest(flat, from + side, to + side, 0.0).unwrap();
         assert!((bite.depth - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fewer_lines_have_the_same_heights() {
+        let mut block = block();
+        let ball = Cutter::new(3.0, 3.0).unwrap();
+        block.remove(
+            ball,
+            Point3::new(5.0, 5.0, -1.0),
+            Point3::new(30.0, 20.0, -4.0),
+        );
+        let thin = block.thinned(7);
+        assert_eq!(thin.size(), [58, 43]);
+        for (column, row) in [(0, 0), (20, 13), (57, 42)] {
+            let place = block.place(column * 7, row * 7);
+            assert!(thin.place(column, row).distance(place) < 1e-9);
+            let old = block.heights()[row * 7 * 400 + column * 7];
+            assert_eq!(thin.heights()[row * 58 + column], old);
+        }
+        let heights = thin.heights().to_vec();
+        let again = HeightField::from_heights(thin.place(0, 0), thin.step(), 58, heights);
+        assert_eq!(again, Some(thin));
+        assert_eq!(
+            HeightField::from_heights(Point2::ORIGIN, 1.0, 2, vec![0.0; 3]),
+            None
+        );
     }
 
     /// Rounding makes a movement along Z a very steep one, whose slope has no meaning.

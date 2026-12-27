@@ -20,6 +20,12 @@ struct Scene {
     end: vec4<f32>,
     // Where the camera is, and the height at which the parts are cut.
     eye: vec4<f32>,
+    // The colour of material that is milled, and then those of its difference from the part: right, a
+    // little too high, much too high, out of reach from above, and too deep.
+    matter: array<vec4<f32>, 6>,
+    // Whether the material around the parts is visible, whether colours show the difference, the largest
+    // difference that counts as right, and the one from which the colour does not change.
+    matter_options: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> scene: Scene;
@@ -145,6 +151,62 @@ fn cut_fragment(in: CutVarying) -> @location(0) vec4<f32> {
         return vec4(0.65 * lit(in.color.rgb, -in.normal), in.color.a);
     }
     return vec4(lit(in.color.rgb, in.normal), in.color.a);
+}
+
+struct MatterVarying {
+    @builtin(position) position: vec4<f32>,
+    // Inside the triangle also at its edge, where the middle of the pixel may be outside.
+    @location(0) @interpolate(perspective, centroid) place: vec3<f32>,
+    // How much is too high and too deep, and the height below which nothing can be reached.
+    @location(1) differs: vec3<f32>,
+}
+
+// A line of the material. Around it there is one that has always the height zero, which closes the sides.
+@vertex
+fn matter_vertex(
+    @location(0) at: vec2<f32>,
+    // The highest and the lowest height that is wanted, the height below which nothing can be reached
+    // from above, and whether it is around the parts (1) or closes the sides (2).
+    @location(1) wanted: vec4<f32>,
+    @location(2) height: f32,
+) -> MatterVarying {
+    let is_around = wanted.w > 0.5;
+    let is_gone = wanted.w > 1.5 || (is_around && scene.matter_options.x < 0.5);
+    let z = select(max(height, 0.0), 0.0, is_gone);
+    let place = vec3(at, z);
+    let differs = select(vec2(z - wanted.x, wanted.y - z), vec2(0.0), is_around);
+    let found = vec3(max(differs, vec2(0.0)), wanted.z);
+    return MatterVarying(scene.projection * vec4(place, 1.0), place, found);
+}
+
+@fragment
+fn matter_fragment(in: MatterVarying) -> @location(0) vec4<f32> {
+    // Each triangle has one normal: https://en.wikipedia.org/wiki/Shading#Flat_shading
+    let across = cross(dpdx(in.place), dpdy(in.place));
+    if in.place.z < 0.01 {
+        // Nothing is left, or it is hidden.
+        discard;
+    }
+    var normal = across / max(length(across), 1e-20);
+    if dot(normal, scene.eye.xyz - in.place) < 0.0 {
+        normal = -normal;
+    }
+    var color = scene.matter[0].rgb;
+    if scene.matter_options.y > 0.5 {
+        let allowed = scene.matter_options.z;
+        let excess = in.differs.x;
+        if excess > allowed {
+            let share = clamp(excess / scene.matter_options.w, 0.0, 1.0);
+            color = mix(scene.matter[2].rgb, scene.matter[3].rgb, share);
+        } else if normal.z < 0.5 && in.place.z < in.differs.z - allowed {
+            color = scene.matter[4].rgb;
+        } else if in.differs.y > allowed {
+            color = scene.matter[5].rgb;
+        } else {
+            color = scene.matter[1].rgb;
+        }
+    }
+    return vec4(lit(color, normal), 1.0);
 }
 
 fn speed_color(speed: f32) -> vec3<f32> {

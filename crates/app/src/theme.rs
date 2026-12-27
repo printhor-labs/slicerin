@@ -75,6 +75,23 @@ pub const KINDS: [Color32; 17] = [
     Color32::from_rgb(0xff, 0xa8, 0xb8),
     Color32::from_rgb(0x7f, 0x8b, 0xa3),
 ];
+/// Material that is milled.
+pub const MATERIAL: Color32 = Color32::from_rgb(0xb9, 0xa5, 0x86);
+/// How the material differs from the part: right, a little too high, much too high, out of reach from
+/// above, and too deep.
+pub const DIFFERENCE: [Color32; 5] = [
+    Color32::from_rgb(0x55, 0xb8, 0x7c),
+    Color32::from_rgb(0xff, 0xd3, 0x5c),
+    Color32::from_rgb(0xf2, 0x5c, 0x3d),
+    Color32::from_rgb(0xb0, 0x7c, 0xf0),
+    Color32::from_rgb(0x3f, 0x8d, 0xff),
+];
+/// The part of a tool that cuts.
+pub const CUTTER: Color32 = Color32::from_rgb(0xe4, 0xea, 0xf2);
+/// The shaft of a tool.
+pub const SHAFT: Color32 = Color32::from_rgb(0x8d, 0x9a, 0xb0);
+/// The holder of a tool.
+pub const HOLDER: Color32 = Color32::from_rgb(0x4d, 0x5a, 0x72);
 /// From the slowest to the fastest movement.
 pub const SPEEDS: [Color32; 3] = [
     Color32::from_rgb(0x3f, 0x63, 0xc9),

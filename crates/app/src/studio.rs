@@ -13,9 +13,9 @@ use slicerin_engine::{
     EditObject, ExportModel, FileReference, Form, GetRecipe, ImportModel, InspectObject,
     InvalidSetting, JobFile, JobKind, LayObject, ListObjects, MakePhotoSheet, Measurements,
     ModelFormat, NamedFile, ObjectId, ObjectSummary, OpenJob, Operation, OperationError,
-    PlaceObject, Placement, Point3, Preview, Profile, Recipe, RecipeResponse, RedoChange,
-    RemoveObject, RenameObject, SaveJob, ScanJob, Session, Settings, UndoChange, Vec3, WorkSpace,
-    is_photo, is_scan,
+    PlaceObject, Placement, Point3, Profile, Recipe, RecipeResponse, RedoChange, RemoveObject,
+    RenameObject, SaveJob, ScanJob, Session, Settings, UndoChange, Vec3, WorkSpace, is_photo,
+    is_scan,
 };
 
 use crate::assistant::{self, Answer};
@@ -78,6 +78,8 @@ struct Run {
     /// The parts as they are when it starts.
     models: Vec<Model>,
     progress: f64,
+    /// Whether it makes a new result, and does not only find something out.
+    is_slicing: bool,
     /// What needs the surface that it calculates.
     next: Option<Action>,
 }
@@ -221,6 +223,12 @@ impl Studio {
     /// The part of the running job that is done, from 0 to 1.
     pub fn progress(&self) -> Option<f64> {
         self.run.as_ref().map(|run| run.progress)
+    }
+
+    /// The same, but only while a new result is made.
+    pub fn slicing_progress(&self) -> Option<f64> {
+        let run = self.run.as_ref().filter(|run| run.is_slicing);
+        run.map(|run| run.progress)
     }
 
     /// The latest result. It may be older than the document.
@@ -834,6 +842,7 @@ impl Studio {
             job: file.clone(),
             models: self.models_on_bed(),
             progress: 0.0,
+            is_slicing: task == Task::Slice,
             next,
         });
         self.say(news);
@@ -897,11 +906,6 @@ impl Studio {
                 let (job, models) = (run.job.clone(), std::mem::take(&mut run.models));
                 self.run = None;
                 let sliced = Arc::<Sliced>::from(sliced);
-                let models = match remains(&sliced.preview) {
-                    // What is left of the material tells more than the parts.
-                    Some(remains) => vec![remains],
-                    None => models,
-                };
                 self.result = Some(SlicedJob {
                     job,
                     models,
@@ -1008,23 +1012,6 @@ impl Studio {
         }
         Ok(())
     }
-}
-
-/// What a cutter leaves of the material, in the coordinates of the machine.
-fn remains(preview: &Preview) -> Option<Model> {
-    let (triangles, _) = preview.remains.as_chunks::<9>();
-    let triangles = triangles.iter().map(|numbers| {
-        let corner = |first: usize| {
-            let [x, y, z] = [0, 1, 2].map(|axis| f64::from(numbers[first + axis]));
-            Point3::new(x, y, z)
-        };
-        [corner(0), corner(3), corner(6)]
-    });
-    let triangles = Arc::new(triangles.collect::<Vec<_>>());
-    (!triangles.is_empty()).then_some(Model {
-        triangles,
-        place: Point3::ORIGIN,
-    })
 }
 
 /// The point of the bed that is this far from its middle, in the coordinates of the machine.

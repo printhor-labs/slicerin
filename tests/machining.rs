@@ -3,8 +3,9 @@
 #![allow(clippy::unwrap_used)] // Also in the helpers, which clippy does not see as tests.
 
 use slicerin_engine::{
-    Bytes, ChangeSettings, Filled, FinishPattern, Gcode, ImportModel, OpenJob, PlanObjects,
-    Profile, Role, SaveJob, Session, Settings, WorkOrigin, WriteGcode,
+    Bytes, ChangeSettings, Filled, FinishPattern, Gcode, ImportModel, LayObject, ListObjects,
+    Milled, Moment, OpenJob, PlanObjects, Profile, Removal, Role, SaveJob, Session, Settings,
+    WorkOrigin, WriteGcode,
 };
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -242,14 +243,89 @@ fn the_preview_has_the_levels_and_what_remains() {
     let (_, preview) = session.write_with_preview(plan.plan).unwrap();
     assert_eq!(preview.layers.len(), plan.layers);
     assert!(preview.layers.windows(2).all(|pair| pair[0] <= pair[1]));
-    // Nothing is below the bed, except the cut that separates the part.
-    let (triangles, rest) = preview.remains.as_chunks::<9>();
-    assert!(!triangles.is_empty() && rest.is_empty());
-    let heights = triangles
-        .iter()
-        .flat_map(|corners| [corners[2], corners[5], corners[8]]);
+    // Nothing is below the bed.
+    let milled = preview.milled.unwrap();
+    let heights = milled.left().heights().iter().copied();
     let [low, high] = heights.fold([f32::MAX, f32::MIN], |[low, high], z| {
         [low.min(z), high.max(z)]
     });
-    assert!(low >= -0.21 && (high - 4.8).abs() < 1e-3, "{low} {high}");
+    assert!(low == 0.0 && (high - 4.8).abs() < 1e-3, "{low} {high}");
+}
+
+#[test]
+fn the_material_can_be_followed_forward_and_back() {
+    let mut session = session("step.stl", STEP, mill);
+    let plan = session.run(&PlanObjects::default(), &()).unwrap();
+    let (_, preview) = session.write_with_preview(plan.plan).unwrap();
+    let milled = preview.milled.as_ref().unwrap();
+    // What another thread gets is the same.
+    let (numbers, lines) = milled.to_lists();
+    assert_eq!(Milled::from_lists(&numbers, &lines).as_ref(), Some(milled));
+    assert_eq!(Milled::from_lists(&numbers[..3], &lines), None);
+
+    let go = |removal: &mut Removal, time: f64| {
+        let moment = Some(preview.moment_at(time));
+        while !removal.go_to(&preview, moment) {}
+        removal.heights().to_vec()
+    };
+    let end = preview.clock.duration();
+    let mut removal = Removal::new(&preview).unwrap();
+    let start = removal.heights().to_vec();
+    assert!(start.iter().all(|height| *height == start[0]));
+    let shares = [0.2, 0.5, 0.501, 0.8];
+    let forward = shares.map(|share| go(&mut removal, share * end));
+    for pair in forward.windows(2) {
+        assert!(
+            pair[0]
+                .iter()
+                .zip(&pair[1])
+                .all(|(before, after)| after <= before)
+        );
+        assert!(pair[0] != pair[1]);
+    }
+    for (share, expected) in shares.into_iter().zip(&forward).rev() {
+        assert!(go(&mut removal, share * end) == *expected, "{share}");
+    }
+    // The simulation of the pieces ends where that of the whole program does.
+    let last = preview.moment_after(preview.movements.len());
+    let before_last = Moment {
+        share: 0.999,
+        ..last
+    };
+    while !removal.go_to(&preview, Some(before_last)) {}
+    let left = milled.left().heights().iter();
+    let differs = left
+        .zip(removal.heights())
+        .filter(|(end, now)| (**end - now.max(0.0)).abs() > 0.02);
+    assert_eq!(differs.count(), 0);
+    assert!(removal.go_to(&preview, None));
+    assert_eq!(removal.heights(), milled.left().heights());
+}
+
+#[test]
+fn the_difference_from_the_part_is_measured() {
+    let without_tabs = |settings: &mut Settings| {
+        mill(settings);
+        settings.mill.process.tabs = 0;
+    };
+    let good = write(&mut session("step.stl", STEP, without_tabs)).report;
+    let good = good.difference.unwrap();
+    assert!(
+        good.matching_share > 0.98 && good.deepest_cut_mm <= 0.06,
+        "{good:?}"
+    );
+    assert!(
+        good.left_mm3 < 5.0 && good.unreachable_mm3 == 0.0,
+        "{good:?}"
+    );
+
+    // Upside down, 7 × 8 × 2.4 mm below the wide part are out of reach.
+    let mut session = session("step.stl", STEP, without_tabs);
+    let object = session.run(&ListObjects {}, &()).unwrap().objects[0].object;
+    let down = [0.0, 0.0, 1.0];
+    session.run(&LayObject { object, down }, &()).unwrap();
+    let plan = session.run(&PlanObjects::default(), &()).unwrap().plan;
+    let report = session.run(&WriteGcode { plan }, &()).unwrap().report;
+    let hidden = report.difference.unwrap().unreachable_mm3;
+    assert!((hidden - 134.4).abs() < 1.0, "{hidden}");
 }

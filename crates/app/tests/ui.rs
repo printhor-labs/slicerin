@@ -318,6 +318,21 @@ fn a_profile_brings_its_own_settings_and_result() {
     user.click("Calculate the path");
     user.finish_job();
     assert!(user.sees("Removed material") && user.sees("Simulated result"));
+    assert!(user.sees("Surface like the part"));
+    // The material around the part is hidden at first.
+    for (name, is_on) in [
+        ("Simulated result", true),
+        ("Outer surface", false),
+        ("Difference from the part", false),
+    ] {
+        let toggled = user.harness.get_by_label(name).accesskit_node().toggled();
+        let expected = eframe::egui::accesskit::Toggled::from(is_on);
+        assert_eq!(toggled, Some(expected), "{name}");
+    }
+    assert!(!user.sees("Cut too deep"));
+    user.click("Difference from the part");
+    assert!(user.sees("Cut too deep") && !user.sees("Purpose"));
+    user.click("Difference from the part");
     // Without a print, there is nothing for the printer and no filament.
     assert!(!user.sees("Print by USB") && !user.sees("Filament"));
     user.click("Download G-code");
@@ -1596,6 +1611,66 @@ fn a_real_server_is_watched() {
         println!("{text}: {}", user.sees(text));
     }
     println!("{:.1} s, {made} calls", start.elapsed().as_secs_f64());
+}
+
+/// Everything else stays where it is while an assistant works, or the page would flicker with each tool.
+#[test]
+fn the_page_stays_still_while_claude_works() {
+    for size in [vec2(1440.0, 760.0), vec2(1000.0, 700.0)] {
+        let mut user = User::new();
+        user.harness.set_size(size);
+        user.harness.run();
+        user.open(&[("step.stl", STEP)]);
+        user.harness
+            .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+        user.harness.run();
+        user.finish_job();
+        let has_scene = size.x > 1200.0;
+        let place = |user: &User, name: &str| user.harness.get_by_label(name).rect();
+        chat(&mut user, "Look at it");
+        for page in ["Slice", "Model"] {
+            if has_scene {
+                // The step in the header comes first.
+                let mut steps = user.harness.get_all_by_label(page);
+                steps.next().unwrap().click();
+                drop(steps);
+                user.harness.run_steps(4);
+            }
+            let field = "Message to Claude";
+            let names: &[&str] = match (has_scene, page) {
+                (false, _) => &[field],
+                (true, "Slice") => &[field, "Scene of the machine", "Download G-code"],
+                (true, _) => &[field, "Scene of the machine"],
+            };
+            let before: Vec<_> = names.iter().map(|name| place(&user, name)).collect();
+            let check = |user: &User, when: &str| {
+                for (name, before) in names.iter().zip(&before) {
+                    assert_eq!(
+                        place(user, name),
+                        *before,
+                        "{name} {when} on {page}, {size}"
+                    );
+                }
+            };
+            for tool in ["check_object", "draw_objects"] {
+                let request = match tool {
+                    "check_object" => serde_json::json!({ "object": 1 }),
+                    _ => serde_json::json!({ "size": 64 }),
+                };
+                user.claude_says(uses(tool, request));
+                assert!(user.sees("Cancel"), "the calculation can be stopped");
+                check(&user, "during the calculation");
+                let job = user.asked.borrow().jobs.last().unwrap().clone();
+                let half = Message::Job(job.run, JobEvent::Progress(0.5));
+                user.outbox.borrow().as_ref().unwrap().send(half);
+                user.harness.run_steps(4);
+                check(&user, "in the middle");
+                user.work();
+                assert!(!user.sees("Cancel"));
+                check(&user, "after it");
+            }
+        }
+    }
 }
 
 #[test]

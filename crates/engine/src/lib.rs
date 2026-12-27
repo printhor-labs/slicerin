@@ -26,6 +26,7 @@ mod document;
 mod drawing;
 mod error;
 mod job;
+mod milled;
 mod operations;
 mod placement;
 mod recipe;
@@ -75,13 +76,15 @@ pub use slicerin_fdm::{
 // A host carries the bytes between it and the printer.
 pub use slicerin_gcode::{Outcome, RehearsalError, Stream, StreamState};
 // Hosts that draw or let the user point at something need some geometry.
+pub use milled::{Difference, Milled, Removal};
 pub use slicerin_kernel::{
-    Affine3, Bounds3, InfiniteLine, Intersection, Plane, Point2, Point3, Rotation3, Vec3,
+    Affine3, Bounds3, Cutter, HeightField, InfiniteLine, Intersection, Plane, Point2, Point3,
+    Rotation3, Vec3,
 };
 pub use slicerin_mill::{
     CutterSettings, DrillSettings, FinishPattern, FinisherSettings, MillMachine, MillProcess,
     MillSettings, StockSettings, WorkOrigin,
 };
-pub use slicerin_motion::{Clock, Instant, Role};
+pub use slicerin_motion::{CONTACT, Clock, Instant, Role, Tool};
 pub use stages::{StageFile, stage_files};
 pub use view::{Change, Moment, Movement, Preview, Tools};

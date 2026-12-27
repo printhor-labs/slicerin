@@ -1,5 +1,6 @@
 ![Minimum Rust: 1.100](https://img.shields.io/badge/Minimum%20Rust%20Version-1.100-green.svg)
 ![CI](https://github.com/printhor-labs/slicerin/actions/workflows/ci.yml/badge.svg)
+[![Coverage Status](https://coveralls.io/repos/github/printhor-labs/slicerin/badge.svg?branch=main)](https://coveralls.io/github/printhor-labs/slicerin?branch=main)
 [![Slicerin](https://img.shields.io/badge/Slicerin-open-blue.svg)](https://printhor-labs.github.io/slicerin/)
 ![Status: beta](https://img.shields.io/badge/Status-beta-f5b84b.svg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -170,7 +171,8 @@ settings of that machine, and those of the others are kept. The last page calcul
   areas with a colour inside are cut or, with `filled` = `engrave`, filled with lines.
 - A **milling machine** removes everything around the part, level by level, and a second cutter can finish slopes. Z = 0 is the top of the
   material, and `origin` says where X and Y begin. The whole program is simulated first: it is not written if a tool would hit
-  the part or the material, and the scene shows what remains.
+  the part or the material. The scene shows the material and the tool at each moment, and in colours how the result differs from
+  the part.
 
 The command line does the same with the setting `profile`:
 

@@ -123,6 +123,8 @@ pub struct SlicerinApp {
     is_busy: bool,
     /// The height of the page in the last frame.
     page_height: f32,
+    /// How high the news in the footer were.
+    news_height: f32,
     /// The settings with a name, and the window for them.
     saved: SavedSettings,
     saved_page: SavedPage,
@@ -196,6 +198,7 @@ impl SlicerinApp {
             is_touched: false,
             is_busy: false,
             page_height: 0.0,
+            news_height: 0.0,
             saved: SavedSettings::default(),
             saved_page: SavedPage::default(),
             stored: Stored::default(),
@@ -988,39 +991,60 @@ impl SlicerinApp {
         if let Some(request) = self.result_page.printer.brakes(ui) {
             self.perform(request);
         }
-        // The page with the result has a larger one.
-        if let Some(progress) = self.studio.progress().filter(|_| self.page != Page::Result) {
-            ui.horizontal(|ui| {
-                if ui.button(tr("Cancel")).clicked() {
-                    self.perform(Request::Cancel);
-                }
-                let bar = egui::ProgressBar::new(progress as f32).show_percentage();
-                ui.add(bar.desired_width(ui.available_width().min(200.0)));
-            });
+        // While something is calculated the news may change with each tool of an assistant. The footer
+        // does not get lower meanwhile, or the page and the scene would jump up and down.
+        let is_working = self.studio.progress().is_some() || self.chat.is_busy();
+        if !is_working {
+            self.news_height = 0.0;
         }
-        let Status { text, is_error } = self.studio.status();
-        let color = if *is_error { theme::ERROR } else { theme::TEXT };
-        // An empty label would change the height.
-        let text = if text.is_empty() {
-            " ".to_owned()
-        } else {
-            tr(text)
-        };
-        let label = egui::Label::new(RichText::new(&text).color(color)).wrap();
-        // To look it up or to ask someone about it.
-        ui.add(label.selectable(true));
-        if *is_error {
-            let copy = ui.button(tr("Copy"));
-            let help = tr("Copies the message, to paste it somewhere else");
-            if copy.on_hover_text(help).clicked() {
-                ui.ctx().copy_text(text);
-            }
-        }
+        let news = ui.vertical(|ui| {
+            ui.set_min_height(self.news_height);
+            self.news(ui);
+        });
+        self.news_height = news.response.rect.height();
         if room != Room::Wide {
             return; // The menu has the rest.
         }
         let caution = RichText::new(tr(CAUTION)).small().color(theme::MUTED);
         ui.add(egui::Label::new(caution).wrap());
+    }
+
+    /// The latest news and, beside them, how far a calculation is.
+    fn news(&mut self, ui: &mut Ui) {
+        // The page with the result has a larger bar for a new one.
+        let has_bar = self.page == Page::Result && self.studio.slicing_progress().is_some();
+        let progress = self.studio.progress().filter(|_| !has_bar);
+        let Status { text, is_error } = self.studio.status().clone();
+        // As high as its buttons, also when there are none.
+        let height = ui.spacing().interact_size.y;
+        let color = if is_error { theme::ERROR } else { theme::TEXT };
+        let text = tr(&text);
+        // To look it up or to ask someone about it.
+        let label = egui::Label::new(RichText::new(&text).color(color)).selectable(true);
+        let Some(progress) = progress else {
+            ui.horizontal_wrapped(|ui| {
+                ui.set_min_height(height);
+                ui.add(label.wrap());
+            });
+            if is_error {
+                let copy = ui.button(tr("Copy"));
+                let help = tr("Copies the message, to paste it somewhere else");
+                if copy.on_hover_text(help).clicked() {
+                    ui.ctx().copy_text(text);
+                }
+            }
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.set_min_height(height);
+            if ui.button(tr("Cancel")).clicked() {
+                self.perform(Request::Cancel);
+            }
+            let width = (0.3 * ui.available_width()).min(200.0);
+            let bar = egui::ProgressBar::new(progress as f32).show_percentage();
+            ui.add(bar.desired_width(width));
+            ui.add(label.truncate());
+        });
     }
 
     fn page(&mut self, ui: &mut Ui) {

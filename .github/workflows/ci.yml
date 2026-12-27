@@ -37,6 +37,40 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --workspace
 
+  # What the native tests run, of all crates together, as one report for https://coveralls.io. It has no
+  # part in the decision whether the program is right, so a failure of Coveralls does not stop anything.
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Only the lines matter here, and the runner has little space.
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      # cargo-llvm-cov needs it.
+      - run: rustup component add llvm-tools
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      # Also measures the processes that the tests start, such as the command line. Files that only
+      # have tests do not count, but tests inside other files do.
+      - run: cargo llvm-cov --locked --workspace --no-cfg-coverage --no-report
+      - run: >-
+          cargo llvm-cov report --lcov --output-path lcov.info
+          --ignore-filename-regex '(_tests|/tests|/testing|/boolean/reference)\.rs$'
+      # A wrong filter does not fail, but gives a report without some crates.
+      - run: |
+          for crate in crates/*/; do
+            grep -q "^SF:.*/${crate}src/" lcov.info || { echo "::error::$crate is not measured"; exit 1; }
+          done
+      - uses: coverallsapp/github-action@v2
+        with:
+          files: lcov.info
+          fail-on-error: false
+
   test-wasm:
     runs-on: ubuntu-latest
     timeout-minutes: 30

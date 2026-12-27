@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Color32, ProgressBar, RichText, Slider, Ui};
 use slicerin_engine::{
-    Diagnostic, DiagnosticCode, DiagnosticGroup, DiagnosticPlace, Evidence, Occurrence, Point3,
-    Preview, Profile, Role, Severity, Tools,
+    CONTACT, Diagnostic, DiagnosticCode, DiagnosticGroup, DiagnosticPlace, Evidence, Occurrence,
+    Point3, Preview, Profile, Role, Severity, Tools,
 };
 
 use super::printer::PrinterPage;
@@ -15,7 +15,7 @@ use crate::job::Sliced;
 use crate::language::tr;
 use crate::studio::Studio;
 use crate::theme;
-use crate::view::{BeadOptions, Mark, OccurrenceId};
+use crate::view::{BeadOptions, MUCH, Mark, OccurrenceId};
 
 /// What the user asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +94,8 @@ impl Default for ResultPage {
                 speeds: [0.0, 1.0],
                 travels: false,
                 shows_model: false,
+                shows_outer: false,
+                shows_difference: false,
                 moment: None,
                 nozzle: None,
             },
@@ -450,6 +452,10 @@ impl ResultPage {
     }
 
     fn colours(&mut self, ui: &mut Ui, sliced: &Sliced) {
+        if self.shows_remains && self.options.shows_difference && sliced.preview.milled.is_some() {
+            difference_colours(ui);
+            return;
+        }
         let options = &mut self.options;
         ui.horizontal(|ui| {
             for (name, by_speed) in [("Purpose", false), ("Speed", true)] {
@@ -498,8 +504,21 @@ impl ResultPage {
             Profile::Mill => {
                 let choice = ui.checkbox(&mut self.shows_remains, tr("Simulated result"));
                 choice.on_hover_text(tr(
-                    "What the cutters leave of the material at the end of the program.",
+                    "What the cutters leave of the material, up to the place where you are.",
                 ));
+                ui.add_enabled_ui(self.shows_remains, |ui| {
+                    let options = &mut self.options;
+                    let outer = ui.checkbox(&mut options.shows_outer, tr("Outer surface"));
+                    outer.on_hover_text(tr(
+                        "Also shows the material around the part that no cutter touches.",
+                    ));
+                    let name = tr("Difference from the part");
+                    let difference = ui.checkbox(&mut options.shows_difference, name);
+                    difference.on_hover_text(tr(
+                        "Colours show where the milled object is not like the real one. The path is \
+                         hidden.",
+                    ));
+                });
                 return;
             }
         }
@@ -521,7 +540,7 @@ impl ResultPage {
         } else if self.is_live {
             options.nozzle = Some(self.walk.moment(&sliced.preview));
         }
-        if !sliced.preview.remains.is_empty() {
+        if sliced.preview.milled.is_some() {
             options.shows_model = self.shows_remains;
         } else if options.shows_model {
             // The parts take the place of the layers below.
@@ -773,7 +792,7 @@ fn place_of<'a>(one: &Occurrence, sliced: &'a Sliced) -> Option<&'a DiagnosticPl
 /// Where a diagnostic is on the machine.
 fn point(diagnostic: &Diagnostic, preview: &Preview) -> Point3 {
     let position = diagnostic.position;
-    let height = if preview.remains.is_empty() {
+    let height = if preview.milled.is_none() {
         preview.top(diagnostic.layer)
     } else {
         // A cutter goes down.
@@ -1082,7 +1101,8 @@ fn clock(seconds: f64) -> String {
 
 fn actions(ui: &mut Ui, studio: &Studio, is_current: bool) -> Option<Request> {
     let mut request = None;
-    if let Some(progress) = studio.progress() {
+    // What an assistant wants to know has its bar in the footer, so that nothing moves here.
+    if let Some(progress) = studio.slicing_progress() {
         let bar = ProgressBar::new(progress as f32).fill(theme::ACCENT);
         let bar = ui.add(bar.desired_height(8.0));
         bar.widget_info(|| {
@@ -1184,6 +1204,20 @@ fn totals(ui: &mut Ui, sliced: &Sliced) {
             let volume = format!("{:.2} cm³", report.removed_mm3 / 1000.0);
             fact(ui, "Removed material", volume);
         }
+        if let Some(found) = &report.difference {
+            let share = format!("{:.1} %", 100.0 * found.matching_share);
+            fact(ui, "Surface like the part", share);
+            let left = format!(
+                "{:.2} cm³, up to {:.2} mm high",
+                found.left_mm3 / 1000.0,
+                found.left_height_mm
+            );
+            fact(ui, "Material left over", tr(&left));
+            let hidden = format!("{:.2} cm³", found.unreachable_mm3 / 1000.0);
+            fact(ui, "Out of reach from above", hidden);
+            let deepest = format!("{:.2} mm", found.deepest_cut_mm);
+            fact(ui, "Deepest cut into the part", deepest);
+        }
         fact(ui, "Levels", plan.layers.to_string());
         return;
     }
@@ -1199,6 +1233,20 @@ fn totals(ui: &mut Ui, sliced: &Sliced) {
         format!("{:.2} cm³", report.volume_mm3 / 1000.0),
     );
     fact(ui, "Layers", plan.layers.to_string());
+}
+
+/// What the colours of the difference mean.
+fn difference_colours(ui: &mut Ui) {
+    let [right, little, much, hidden, deep] = theme::DIFFERENCE;
+    key(
+        ui,
+        right,
+        &tr(&format!("Like the part, within {CONTACT} mm")),
+    );
+    key(ui, little, &tr("A little material left over"));
+    key(ui, much, &tr(&format!("{MUCH} mm left over, or more")));
+    key(ui, hidden, &tr("Left over, out of reach from above"));
+    key(ui, deep, &tr("Cut too deep"));
 }
 
 /// A colour and what it means.

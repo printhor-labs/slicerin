@@ -57,6 +57,11 @@ pub struct Blank {
     pub stock: HeightField,
     /// The lowest surface that the cutter may reach.
     pub part: HeightField,
+    /// On each line, the highest place where a face of the part looks down. Below it, material remains
+    /// that no cutter from above can reach, unless it is the bottom of the material.
+    pub undersides: HeightField,
+    /// The volume of the part, in mm³.
+    pub part_volume: f64,
 }
 
 impl Head {
@@ -1109,7 +1114,12 @@ mod tests {
             work_area: Bounds3::from_points(corners).unwrap(),
             head: Head::Spindle {
                 max_speed: 12_000.0,
-                blank: Arc::new(Blank { stock, part }),
+                blank: Arc::new(Blank {
+                    undersides: part.clone(),
+                    part_volume: 0.0,
+                    stock,
+                    part,
+                }),
             },
             ..machine()
         }
