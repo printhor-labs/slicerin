@@ -4351,6 +4351,7 @@ dependencies = [
 name = "slicerin-gcode"
 version = "0.1.1"
 dependencies = [
+ "getrandom 0.4.4",
  "proptest",
  "slicerin-kernel",
  "slicerin-motion",
@@ -4363,6 +4364,7 @@ name = "slicerin-kernel"
 version = "0.1.1"
 dependencies = [
  "dashu-ratio",
+ "getrandom 0.4.4",
  "i_overlay",
  "js-sys",
  "libm",
@@ -4420,6 +4422,7 @@ dependencies = [
 name = "slicerin-reconstruct"
 version = "0.1.1"
 dependencies = [
+ "getrandom 0.4.4",
  "image",
  "libm",
  "proptest",

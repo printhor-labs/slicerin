@@ -20,6 +20,7 @@ thiserror.workspace = true
 proptest.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+getrandom.workspace = true
 wasm-bindgen-test.workspace = true
 
 [lints]

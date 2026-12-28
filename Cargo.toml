@@ -39,6 +39,8 @@ epaint_default_fonts = "0.38.1"
 # With the same implementation as `zip`.
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Only for `proptest` in the browser, which needs a source of random numbers.
+getrandom = { version = "0.4", features = ["wasm_js"] }
 i_overlay = "9.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 js-sys = "0.3"
