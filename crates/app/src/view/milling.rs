@@ -419,7 +419,7 @@ mod tests {
         ] {
             let mut job = turned_job();
             job.file.settings.mill.rotary.place = place;
-            let rotary = job.file.settings.mill.rotary.clone();
+            let rotary = job.file.settings.mill.rotary;
             let sliced = crate::job::slice(&job, &()).unwrap();
             assert_eq!(sliced.summary.problem, None, "{place:?}");
             let preview = &sliced.preview;
