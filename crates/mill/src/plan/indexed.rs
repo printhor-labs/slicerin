@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor};
+use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Portion};
 use slicerin_kernel::{
     Affine3, Arc2, Bounds2, Bounds3, Cutter, CutterSurface, Frame, HeightField, Join, Line, Path2,
     Point2, Point3, Region2, Rotation3, Solid, SolidError, Surface, Vec3,
@@ -15,7 +15,7 @@ use super::leaning;
 use super::{
     ARCS, FINEST, Job, MillError, MillInput, MillPlan, MillSettings, NOTHING, divided, level_faces,
 };
-use crate::finish;
+use crate::finish::{self, Free};
 use crate::holes;
 use crate::settings::{FinishPattern, RotaryAxes};
 use crate::shadow::{Edge, Shadows, bands};
@@ -419,10 +419,12 @@ fn choose(
     let mut sides: Vec<(Side, Vec<bool>)> = Vec::new();
     let mut tried: Vec<Turn> = Vec::new();
     let mut room: Option<RamRoom> = None;
-    for direction in directions {
+    let count = directions.len();
+    for (index, direction) in directions.into_iter().enumerate() {
         if monitor.is_cancelled() {
             return Err(MillError::Cancelled);
         }
+        monitor.progress(index as f64 / count as f64);
         let Some(turn) = rotary.turn_for(&table, direction, setup.center) else {
             continue;
         };
@@ -580,10 +582,10 @@ pub fn plan(
 ) -> Result<MillPlan, MillError> {
     let setup = Setup::new(input, settings)?;
     report_hold(&setup, input, settings, monitor)?;
-    let sides = choose(&setup, input, settings, monitor)?;
-    monitor.progress(0.2);
+    let sides = choose(&setup, input, settings, &Portion::new(monitor, [0.0, 0.1]))?;
     let mut blanks = Vec::new();
-    for side in &sides {
+    for (index, side) in sides.iter().enumerate() {
+        monitor.progress(0.1 + 0.1 * index as f64 / sides.len() as f64);
         blanks.push(setup.blank(side, MOST_LINES)?);
     }
     let process = &settings.process;
@@ -615,7 +617,18 @@ pub fn plan(
     let mut jobs: Vec<SideJob> = Vec::new();
     let mut levels = Vec::new();
     let mut visits = 0;
+    // Drilling takes no time.
+    let is_finished = !matches!(process.finish, FinishPattern::None | FinishPattern::Leaning);
+    let rough_end = 0.2 + if is_finished { 0.4 * share } else { share };
     for phase in Phase::ALL {
+        let milling = Portion::new(
+            monitor,
+            match phase {
+                Phase::Rough => [0.2, rough_end],
+                Phase::Drill => [rough_end; 2],
+                Phase::Finish => [rough_end, 0.2 + share],
+            },
+        );
         // Each tool is only taken once. The next one begins at the side that is already up.
         let mut order: Vec<usize> = (0..sides.len()).collect();
         if phase != Phase::Rough {
@@ -636,7 +649,10 @@ pub fn plan(
                 spindle.take(&mut way, phase.feeds(settings), start);
             }
         }
-        for index in order {
+        let visited = order.len();
+        for (at, index) in order.into_iter().enumerate() {
+            let visit = Portion::step(&milling, at, visited);
+            visit.progress(0.0);
             if monitor.is_cancelled() {
                 return Err(MillError::Cancelled);
             }
@@ -660,12 +676,13 @@ pub fn plan(
                 jobs.push(SideJob::new(&setup, side, &material, input, settings)?);
             }
             let done = way.route.steps().len();
-            jobs[index].mill(phase, &mut way, rough, &mut spindle, monitor)?;
+            // Turning, cutting and following the cut take about as long.
+            let cutting = Portion::new(&visit, [0.4, 0.8]);
+            let left = material.surface();
+            jobs[index].mill(phase, &mut way, rough, &mut spindle, left, &cutting)?;
             // What is left now is what the next one finds.
             let steps = &way.route.steps()[done..];
             simulate(&mut material, steps, &mut spindle.simulated, input);
-            let most = Phase::ALL.len() * sides.len();
-            monitor.progress(0.2 + share * f64::from(visits) / most as f64);
         }
     }
     for job in &jobs {
@@ -710,7 +727,11 @@ pub fn plan(
         };
         let left = (&blanks[..], &surfaces[..]);
         leaning = Some(Arc::new(leaning::finish(
-            &mut way, &bench, &last.turn, left, monitor,
+            &mut way,
+            &bench,
+            &last.turn,
+            left,
+            &Portion::new(monitor, [0.2 + share, 1.0]),
         )?));
     }
     way.route.event(Event::Spindle(0.0));
@@ -929,7 +950,12 @@ impl Spindle {
 }
 
 /// Removes what some steps cut.
-fn simulate(material: &mut Material, steps: &[Step], tool: &mut Option<Tool>, input: &MillInput) {
+pub fn simulate(
+    material: &mut Material,
+    steps: &[Step],
+    tool: &mut Option<Tool>,
+    input: &MillInput,
+) {
     for step in steps {
         match step {
             Step::Event(Event::Tool(next)) => *tool = Some(*next),
@@ -1069,6 +1095,7 @@ impl<'a> SideJob<'a> {
         way: &mut Way,
         rough: Feeds,
         spindle: &mut Spindle,
+        left: &HeightField,
         monitor: &dyn Monitor,
     ) -> Result<(), MillError> {
         if !self.has(phase) {
@@ -1087,7 +1114,7 @@ impl<'a> SideJob<'a> {
             }
             Phase::Finish => {
                 spindle.take(way, finishing(settings), start);
-                self.finish(way, monitor)
+                self.finish(way, left, monitor)
             }
         }
     }
@@ -1119,9 +1146,17 @@ impl<'a> SideJob<'a> {
             process.allowance_mm
         };
         let step = settings.cutter.step_over * settings.cutter.diameter_mm;
+        let count = self
+            .windows
+            .iter()
+            .map(|window| window.levels.len())
+            .sum::<usize>();
+        let mut done = 0;
         for window in &self.windows {
             let mut above = window.top;
             for &height in &window.levels {
+                monitor.progress(done as f64 / count as f64);
+                done += 1;
                 let area = self.open(window, &shadows, (cutter, Edge::Outside), height, margin)?;
                 if monitor.is_cancelled() {
                     return Err(MillError::Cancelled);
@@ -1175,13 +1210,26 @@ impl<'a> SideJob<'a> {
         }
     }
 
-    fn finish(&self, way: &mut Way, monitor: &dyn Monitor) -> Result<(), MillError> {
+    fn finish(
+        &self,
+        way: &mut Way,
+        left: &HeightField,
+        monitor: &dyn Monitor,
+    ) -> Result<(), MillError> {
         let (job, process) = (&self.job, &self.job.settings.process);
         let cutter = self.job.settings.finisher.tool().cutter;
         let shadows = self.shadows(|window| &window.waterlines, cutter, Edge::Close)?;
-        for window in &self.windows {
-            let mut above = window.top;
-            for &height in &window.waterlines {
+        let is_parallel = matches!(
+            process.finish,
+            FinishPattern::Parallel | FinishPattern::Both
+        );
+        for (index, window) in self.windows.iter().enumerate() {
+            let own = Portion::step(monitor, index, self.windows.len());
+            let [lines, parallel] = finish::shares(!window.waterlines.is_empty(), is_parallel)
+                .map(|range| Portion::new(&own, range));
+            let mut free = Free { left, last: None };
+            for (index, &height) in window.waterlines.iter().enumerate() {
+                lines.progress(index as f64 / window.waterlines.len() as f64);
                 if monitor.is_cancelled() {
                     return Err(MillError::Cancelled);
                 }
@@ -1193,24 +1241,18 @@ impl<'a> SideJob<'a> {
                     } else {
                         path.reversed()
                     };
-                    finish::waterline(way, &job.surface, &path, above, |_| height);
+                    finish::waterline(way, &job.surface, &path, &free, |_| height);
                 }
-                above = height;
+                free.last = Some((area, height));
             }
             way.up();
-            let is_parallel = matches!(
-                process.finish,
-                FinishPattern::Parallel | FinishPattern::Both
-            );
             let bottom = window.levels.last().copied().unwrap_or(window.top);
             // What is around the parts needs no fine surface.
             let around = flat(self.parts()).expanded(cutter.radius());
             let area = around.and_then(|around| around.intersection(window.area));
             if let Some(area) = area.filter(|_| is_parallel) {
                 let spacing = finish::spacing(cutter, process.scallop_mm);
-                finish::parallel(way, &job.surface, area, bottom, spacing, || {
-                    monitor.is_cancelled()
-                });
+                finish::parallel(way, &job.surface, area, bottom, spacing, &parallel);
             }
         }
         Ok(())

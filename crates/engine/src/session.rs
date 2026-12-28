@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use slicerin_cam::monitor::Monitor;
 use slicerin_kernel::{Bounds3, Tolerance, Vec3};
-use slicerin_motion::{Machine, Program, Verified, verify};
+use slicerin_motion::{Machine, Program, Verified, verify_watched};
 
 use crate::document::{Document, Form, History, ObjectId};
 use crate::error::OperationError;
@@ -72,8 +72,14 @@ impl Plan {
     }
 
     /// Checks that the program is safe for its machine.
-    pub fn verify(&self, tolerance: &Tolerance) -> Result<Verified<'_>, OperationError> {
-        verify(&self.program, &self.machine, tolerance).map_err(OperationError::Unsafe)
+    pub fn verify(
+        &self,
+        tolerance: &Tolerance,
+        monitor: &dyn Monitor,
+    ) -> Result<Verified<'_>, OperationError> {
+        let progress = |share| monitor.progress(share);
+        verify_watched(&self.program, &self.machine, tolerance, &progress)
+            .map_err(OperationError::Unsafe)
     }
 }
 

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::primitives::{Bounds3, Point2, Point3, Vec2, Vec3};
 
+use super::height_field::Extremes;
 use super::{SeenFrom, ToolBody, ToolMotion, ToolPose};
 
 /// Samples along each side of a block.
@@ -131,6 +132,11 @@ impl MaterialField {
     /// - A. Laurentini (1994), *The visual hull concept for silhouette-based image understanding*,
     ///   [doi:10.1109/34.273735](https://doi.org/10.1109/34.273735)
     pub fn below(bounds: Bounds3, step: f64, surfaces: &[SeenFrom]) -> Option<Self> {
+        Self::below_all(bounds, step, surfaces, true)
+    }
+
+    /// `skips` leaves out blocks that are clearly on one side, which only saves time.
+    fn below_all(bounds: Bounds3, step: f64, surfaces: &[SeenFrom], skips: bool) -> Option<Self> {
         let mut field = Self::new(bounds, step, |_| f64::INFINITY)?;
         let band = field.band();
         let height = |place: Point3| {
@@ -153,9 +159,33 @@ impl MaterialField {
             let out = out.into_iter().flatten().fold(-band, f64::max);
             above.fold(out, f64::max).min(band)
         };
+        let radius = field.radius();
+        let extremes = surfaces
+            .iter()
+            .map(|surface| Extremes::new(surface.field, radius));
+        let extremes: Vec<Extremes> = extremes.collect();
+        // Rounding must not decide.
+        let sure = band + 1e-6;
         for index in 0..field.blocks.len() {
-            let samples = field.samples(index, height);
-            field.blocks[index] = Self::packed(samples, band);
+            let middle = field.middle(index);
+            let out = [bounds.min() - middle, middle - bounds.max()].map(sides);
+            let out = out.into_iter().flatten().fold(f64::NEG_INFINITY, f64::max);
+            let (mut is_empty, mut is_full) = (out - radius >= sure, out + radius <= -sure);
+            for (surface, extremes) in surfaces.iter().zip(&extremes) {
+                let place = surface.place * middle;
+                let place_on = Point2::new(place.x, place.y);
+                let [lowest, highest] = extremes.around(place_on);
+                is_empty |= place.z - radius - highest >= sure;
+                is_full &=
+                    place.z + radius - lowest <= -sure && extremes.goes_on(place_on, radius + 1e-6);
+            }
+            field.blocks[index] = if skips && is_empty {
+                Block::Empty
+            } else if skips && is_full {
+                Block::Full
+            } else {
+                Self::packed(field.samples(index, height), band)
+            };
         }
         let count = field.size.map(|blocks| blocks * SIDE);
         let mut near = Vec::new();
@@ -427,9 +457,9 @@ impl MaterialField {
                 if nearest >= -f64::from(deepest) {
                     continue;
                 }
-                for (column, sample) in samples.iter_mut().enumerate() {
-                    let place = first + Vec3::X * (column as f64 * self.step);
-                    let left = sample.max(-tool.distance(pose, place) as f32);
+                let distances: [f64; SIDE] = tool.distances(pose, first, self.step);
+                for (sample, distance) in samples.iter_mut().zip(distances) {
+                    let left = sample.max(-distance as f32);
                     lost += share(*sample) - share(left);
                     *sample = left;
                 }
@@ -837,6 +867,11 @@ mod tests {
         ];
         let bounds = Bounds3::from_points(corners).unwrap();
         let mut material = MaterialField::below(bounds, 0.25, &surfaces).unwrap();
+        for step in [0.25, 0.33, 0.7] {
+            let [quick, slow] =
+                [true, false].map(|skips| MaterialField::below_all(bounds, step, &surfaces, skips));
+            assert!(quick.is_some() && quick == slow, "{step}");
+        }
         let expected = 10.0 * 20.0 * 10.0 + 10.0 * 20.0 * 4.0;
         assert!(
             (material.volume() / expected - 1.0).abs() < 0.06,

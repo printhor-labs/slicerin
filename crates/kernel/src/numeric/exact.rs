@@ -71,7 +71,8 @@ struct Lazy<T, const N: usize, const M: usize> {
 
 impl<T: Formula<N, M>, const N: usize, const M: usize> Calculation for Lazy<T, N, M> {
     fn value(&self, index: usize) -> &Rational {
-        let compute = || T::evaluate(&self.inputs.each_ref().map(Exact::rational));
+        let compute =
+            || T::evaluate(&self.inputs.each_ref().map(Exact::rational)).map(Rational::shortened);
         &self.values.get_or_init(compute)[index]
     }
 

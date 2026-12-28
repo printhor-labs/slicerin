@@ -59,6 +59,7 @@ impl Piece {
     /// changes with both.
     ///
     /// It is the exact signed distance of a convex body, so it is a convex function.
+    #[inline]
     fn distance(&self, across: f64, along: f64) -> (f64, [f64; 2]) {
         let (radius, corner) = (self.end.radius(), self.end.corner());
         let (height, top) = (along - self.from, along - self.to);
@@ -136,6 +137,33 @@ impl ToolBody {
         let pieces = self.pieces.iter();
         let distances = pieces.map(|piece| piece.distance(across, along).0);
         distances.fold(f64::INFINITY, f64::min)
+    }
+
+    /// The [`distance`](Self::distance) of places in a row along X that are `step` mm from each other.
+    pub(super) fn distances<const N: usize>(
+        &self,
+        pose: &ToolPose,
+        first: Point3,
+        step: f64,
+    ) -> [f64; N] {
+        let (offset, axis) = (first - pose.tip, pose.axis);
+        // What all of them have in common. The order of the operations is that of `ToolPose::around`.
+        let [up_y, up_z] = [offset.y * axis.y, offset.z * axis.z];
+        std::array::from_fn(|index| {
+            let x = first.x + index as f64 * step - pose.tip.x;
+            let along = x * axis.x + up_y + up_z;
+            let away = Vec3::new(
+                x - axis.x * along,
+                offset.y - axis.y * along,
+                offset.z - axis.z * along,
+            );
+            let across = away.norm_squared().sqrt();
+            let mut nearest = f64::INFINITY;
+            for piece in &self.pieces {
+                nearest = nearest.min(piece.distance(across, along).0);
+            }
+            nearest
+        })
     }
 
     /// The same tool as pieces that are not much longer than wide, each one as a tool of its own.
@@ -268,6 +296,23 @@ pub(super) mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_row_has_the_same_distances(
+            tip in proptest::array::uniform3(-9.0..9.0_f64),
+            axis in proptest::array::uniform3(0.1..1.0_f64),
+            first in proptest::array::uniform3(-20.0..20.0_f64),
+            corner in 0.0..3.0_f64,
+            step in 0.1..0.9_f64,
+        ) {
+            let (tool, pose) = (tool(corner), pose(tip, axis));
+            let first = Point3::new(first[0], first[1], first[2]);
+            let row: [f64; 8] = tool.distances(&pose, first, step);
+            for (index, distance) in row.into_iter().enumerate() {
+                let place = first + Vec3::X * (index as f64 * step);
+                prop_assert_eq!(distance.to_bits(), tool.distance(&pose, place).to_bits());
+            }
+        }
+
         #[test]
         fn a_distance_never_changes_faster_than_the_place(
             corner in 0.0..3.0_f64,

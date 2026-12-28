@@ -28,6 +28,18 @@ impl Rational {
         Self(self.0.canonicalize().relax())
     }
 
+    /// The same number, in lowest terms if it has become long. Without this, each step of a long chain of calculations
+    /// may double the number of digits.
+    pub fn shortened(self) -> Self {
+        /// Bits of a denominator. One calculation with coordinates has some hundred.
+        const LONG: usize = 4096;
+        if 8 * size_of_val(self.0.denominator().as_words()) > LONG {
+            self.reduced()
+        } else {
+            self
+        }
+    }
+
     /// The nearest `f64`.
     pub fn to_f64(&self) -> f64 {
         self.0.to_f64().value()

@@ -1,7 +1,10 @@
 //! Lines over the final surface.
 
-use slicerin_kernel::{Bounds2, Cutter, CutterSurface, Path2, Point2, Point3};
-use slicerin_motion::Role;
+use slicerin_cam::monitor::Monitor;
+use slicerin_kernel::{
+    Bounds2, Curve, Curve2, Cutter, CutterSurface, HeightField, Path2, Point2, Point3, Region2,
+};
+use slicerin_motion::{CONTACT, Role};
 
 use crate::way::Way;
 
@@ -34,13 +37,53 @@ fn probe(cutter: Cutter) -> Cutter {
     cutter.without_rim(RIM).unwrap_or(cutter)
 }
 
-/// Goes around the part at one height, or higher where the surface or a bridge needs it. `above` is
-/// a height that is already free, and `floor` the wanted height at each place.
+/// Which part of the progress belongs to the lines of equal height, and which to the parallel ones.
+pub fn shares(has_lines: bool, has_parallel: bool) -> [[f64; 2]; 2] {
+    let middle = match (has_lines, has_parallel) {
+        (true, true) => 0.5,
+        (true, false) => 1.0,
+        (false, _) => 0.0,
+    };
+    [[0.0, middle], [middle, 1.0]]
+}
+
+/// What is known to be free before a line of equal height.
+pub struct Free<'a> {
+    /// The material before the first of these lines.
+    pub left: &'a HeightField,
+    /// The line before, and its height.
+    pub last: Option<(Region2, f64)>,
+}
+
+impl Free<'_> {
+    /// The lowest height at which a cutter touches nothing at a place.
+    fn height(&self, cutter: Cutter, place: Point2) -> f64 {
+        // The cutter was already there, but a little higher.
+        if let Some((region, height)) = &self.last {
+            let near = |curve: &Curve2| {
+                let sample = curve.closest(place, FLATNESS);
+                sample.point.distance(place) < CONTACT / 2.0
+            };
+            if region.loops().any(|line| line.curves().iter().any(near)) {
+                return *height;
+            }
+        }
+        let below = f64::from(self.left.heights().iter().copied().fold(0.0, f32::min)) - 1.0;
+        let deep = Point3::new(place.x, place.y, below);
+        // With the lines beside it, between which there may be a wall.
+        let around = Cutter::new(cutter.radius() + self.left.step(), 0.0).unwrap_or(cutter);
+        let bite = self.left.deepest(around, deep, deep, 0.0);
+        bite.map_or(below, |bite| bite.place.z)
+    }
+}
+
+/// Goes around the part at one height, or higher where the surface or a bridge needs it. `free` tells how far down a
+/// fast movement may go, and `floor` the wanted height at each place.
 pub fn waterline(
     way: &mut Way,
     surface: &CutterSurface,
     path: &Path2,
-    above: f64,
+    free: &Free,
     floor: impl Fn(Point2) -> f64,
 ) {
     let cutter = probe(way.feeds.tool.cutter);
@@ -57,7 +100,13 @@ pub fn waterline(
             if is_first {
                 let place = Point2::new(run[0].x, run[0].y);
                 let is_down = way.route.position().is_some_and(|at| at.z < way.clearance);
-                if !is_down || way.place().distance(place) > near {
+                if is_down && way.place().distance(place) <= near {
+                    // Over the edge of a part the ball does not go straight, but around it.
+                    for point in follow(&rest, [way.place(), place]).iter().flatten() {
+                        way.cut_to(*point, way.feeds.plunge, Role::Entry);
+                    }
+                } else {
+                    let above = free.height(way.feeds.tool.cutter, place);
                     way.arrive(place, above.max(run[0].z));
                 }
                 way.cut_to(run[0], way.feeds.plunge, Role::Entry);
@@ -84,7 +133,7 @@ pub fn parallel(
     area: Bounds2,
     lowest: f64,
     spacing: f64,
-    is_cancelled: impl Fn() -> bool,
+    monitor: &dyn Monitor,
 ) {
     let cutter = probe(way.feeds.tool.cutter);
     let rest = |place: Point2| surface.rest(cutter, place).map(|z| z.max(lowest));
@@ -92,9 +141,10 @@ pub fn parallel(
     let rows = (size.y / spacing).ceil().max(1.0) as u32;
     let feed = way.feeds.feed;
     for row in 0..=rows {
-        if is_cancelled() {
+        if monitor.is_cancelled() {
             return;
         }
+        monitor.progress(f64::from(row) / f64::from(rows + 1));
         let y = min.y + size.y * f64::from(row) / f64::from(rows);
         let ends = [min.x, min.x + size.x].map(|x| Point2::new(x, y));
         let ends = if row % 2 == 0 {

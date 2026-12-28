@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use slicerin_cam::monitor::{Diagnostic, Monitor, Stage};
+use slicerin_cam::monitor::{Diagnostic, Monitor, Portion, Stage};
 use slicerin_kernel::{Rotation3, Solid, Vec3};
 use slicerin_motion::Role;
 
@@ -318,9 +318,13 @@ impl Alternative {
         let placements = self.placements.iter();
         let placements = placements.map(|new| (new.object, new.placement)).collect();
         trial.history.apply(Command::Place(placements))?;
-        let summary = trial.run(&PlanObjects::default(), monitor)?;
+        let planning = Portion::new(monitor, [0.0, 0.6]);
+        let summary = trial.run(&PlanObjects::default(), &planning)?;
         let plan = trial.find_plan(summary.plan)?;
-        let report = report(&plan.verify(&trial.tolerance)?, plan);
+        let report = report(
+            &plan.verify(&trial.tolerance, &Portion::new(monitor, [0.6, 1.0]))?,
+            plan,
+        );
         let supports = report.deposits.iter();
         let supports = supports.filter(|deposit| deposit.role == Role::Support);
         Ok(Needs {

@@ -14,6 +14,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Nobody debugs here. Without this information the tests are built sooner and the caches are smaller, and above all the
+  # runner of the wasm tests has much less to read. A panic still tells its line.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   lint:
@@ -49,9 +53,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      # Only the lines matter here, and the runner has little space.
+      # The runner has little space.
       CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
@@ -93,7 +96,11 @@ jobs:
           - group: tests
             packages: -p slicerin-tests
           - group: others
-            packages: -p slicerin-app -p slicerin-cam -p slicerin-cut -p slicerin-engine -p slicerin-fdm -p slicerin-formats -p slicerin-gcode -p slicerin-mcp -p slicerin-motion -p slicerin-reconstruct
+            packages: -p slicerin-app -p slicerin-cam -p slicerin-cut -p slicerin-fdm -p slicerin-formats -p slicerin-gcode -p slicerin-mcp -p slicerin-motion
+          - group: engine
+            packages: -p slicerin-engine
+          - group: reconstruct
+            packages: -p slicerin-reconstruct
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install

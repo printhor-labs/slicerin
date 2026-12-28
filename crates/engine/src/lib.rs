@@ -70,7 +70,7 @@ pub use scene::{Scene, ScenePart, ScenePlan};
 pub use session::Session;
 pub use settings::{Profile, Settings, WorkSpace};
 pub use slicerin_cam::monitor::{
-    Diagnostic, DiagnosticCode, Evidence, FloatingPiece, Monitor, Severity, Stage,
+    Diagnostic, DiagnosticCode, Evidence, FloatingPiece, Monitor, Portion, Severity, Stage,
 };
 pub use slicerin_cam::settings::{Controller, InvalidSetting};
 pub use slicerin_cut::{CutProcess, CutSettings, Filled, LaserMachine, SheetSettings};

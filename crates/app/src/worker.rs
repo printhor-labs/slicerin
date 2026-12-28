@@ -274,8 +274,9 @@ impl Team {
         let content = message.get(2);
         let number = || content.as_f64().unwrap_or_default();
         if kind == PROGRESS {
-            // All of them open the same job, so the first one speaks for all.
-            if index == 0 && self.shares.is_none() {
+            // All of them open the same job, so the first one speaks for all. It also finishes it, and for a mill or a
+            // laser that is all of the work.
+            if index == 0 && self.shares.as_ref().is_none_or(Shares::is_over) {
                 self.advance(number());
             }
         } else if kind == OPENED {

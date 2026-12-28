@@ -156,12 +156,8 @@ impl HeightField {
 
     /// The height at the line next to a place, or `None` outside.
     pub fn height_near(&self, place: Point2) -> Option<f64> {
-        let index = |at: f64, first: f64, count: usize| {
-            let index = ((at - first) / self.step).round();
-            (index >= 0.0 && index < count as f64).then_some(index as usize)
-        };
-        let column = index(place.x, self.first.x, self.columns)?;
-        let row = index(place.y, self.first.y, self.rows)?;
+        let column = nearest((place.x - self.first.x) / self.step, self.columns)?;
+        let row = nearest((place.y - self.first.y) / self.step, self.rows)?;
         Some(f64::from(self.heights[row * self.columns + column]))
     }
 
@@ -190,32 +186,44 @@ impl HeightField {
             return;
         }
         let step = self.step;
-        // Steps that are looked at together: over them, no line leaves a block and those around it.
-        let highest: Vec<Highest> = others
-            .iter()
-            .map(|other| Highest::new(other.field))
-            .collect();
         let finest = others.iter().map(|other| other.field.step);
         let finest = finest.fold(f64::INFINITY, f64::min);
-        let many = (Highest::BLOCK as f64 * finest / step).floor().max(1.0) as u32;
+        // Steps that are looked at together, from many to few: over them, no line leaves a block and those around it.
+        // One step alone is not worth it.
+        let blocks = Highest::BLOCKS.into_iter().filter(|_| skips_air);
+        let blocks = blocks.map(|lines| (lines, (lines as f64 * finest / step).floor() as u32));
+        let leaps: Vec<(u32, Vec<Highest>)> = blocks
+            .filter(|(_, many)| *many > 1)
+            .map(|(lines, many)| {
+                let highest = others
+                    .iter()
+                    .map(|other| Highest::new(other.field, lines, 1));
+                (many, highest.collect())
+            })
+            .collect();
+        // The first step at which each of them is worth another try.
+        let mut nexts = vec![0; leaps.len()];
+        let mut lines: Vec<Descent> = Vec::with_capacity(others.len());
         for index in 0..self.heights.len() {
             let top = f64::from(self.heights[index]);
             if top <= lowest {
                 continue;
             }
             let place = self.place(index % self.columns, index / self.columns);
-            let at = |z: f64| Point3::new(place.x, place.y, z);
             // In the coordinates of each other surface, the line is a line too.
+            lines.clear();
+            lines.extend(others.iter().map(|other| Descent::new(&other.place, place)));
             let is_full = |z: f64| {
-                others.iter().all(|other| {
-                    let point = other.place * at(z);
+                others.iter().zip(&lines).all(|(other, line)| {
+                    let point = line.at(z);
                     let height = other.field.height_near(Point2::new(point.x, point.y));
                     height.is_some_and(|height| point.z <= height)
                 })
             };
-            let is_air = |from: f64, to: f64| {
-                others.iter().zip(&highest).any(|(other, highest)| {
-                    let [a, b] = [from, to].map(|z| other.place * at(z));
+            let is_air = |highest: &[Highest], from: f64, to: f64| {
+                let all = others.iter().zip(&lines).zip(highest);
+                all.into_iter().any(|((other, line), highest)| {
+                    let [a, b] = [from, to].map(|z| line.at(z));
                     let middle = Point2::new(f64::midpoint(a.x, b.x), f64::midpoint(a.y, b.y));
                     a.z.min(b.z) > highest.around(other.field, middle)
                 })
@@ -226,14 +234,19 @@ impl HeightField {
             let mut full = None;
             let count = ((top - lowest) / step).ceil().max(1.0) as u32;
             let mut step_down = 0;
-            while step_down <= count {
-                if skips_air && step_down.is_multiple_of(many) {
-                    let last = (step_down + many - 1).min(count);
-                    if is_air(height_of(step_down), height_of(last)) {
-                        empty = height_of(last);
-                        step_down = last + 1;
+            nexts.fill(0);
+            'down: while step_down <= count {
+                for ((many, highest), next) in leaps.iter().zip(&mut nexts) {
+                    if step_down < *next {
                         continue;
                     }
+                    let last = (step_down + many - 1).min(count);
+                    if is_air(highest, height_of(step_down), height_of(last)) {
+                        empty = height_of(last);
+                        step_down = last + 1;
+                        continue 'down;
+                    }
+                    *next = step_down + many;
                 }
                 let z = height_of(step_down);
                 if is_full(z) {
@@ -459,34 +472,80 @@ impl Ceiling {
     }
 }
 
+/// The number of the line that is nearest to a place, given in steps from the first line. `None` outside.
+///
+/// It is that of `f64::round`, which is slow where the processor has no instruction for it, as in a browser.
+fn nearest(at: f64, count: usize) -> Option<usize> {
+    if at.is_nan() || at <= -0.5 || at >= count as f64 {
+        return None;
+    }
+    let below = at.max(0.0) as usize;
+    let index = below + usize::from(at - below as f64 >= 0.5);
+    (index < count).then_some(index)
+}
+
+/// A line of one surface in the coordinates of another one.
+struct Descent {
+    /// The part that does not depend on the height.
+    level: Vec3,
+    down: Vec3,
+    offset: Vec3,
+}
+
+impl Descent {
+    fn new(place: &Affine3, line: Point2) -> Self {
+        Self {
+            level: place.x_axis * line.x + place.y_axis * line.y,
+            down: place.z_axis,
+            offset: place.translation,
+        }
+    }
+
+    /// The point at a height, as if it were moved by the whole transform.
+    fn at(&self, z: f64) -> Point3 {
+        Point3::ORIGIN + (self.level + self.down * z) + self.offset
+    }
+}
+
 /// The highest point of a field in square blocks of lines, each one with those around it.
 struct Highest {
+    /// Lines along each side of a block.
+    lines: usize,
     columns: usize,
     rows: usize,
     heights: Vec<f32>,
 }
 
 impl Highest {
-    /// Lines along each side of a block.
-    const BLOCK: usize = 16;
+    /// The sizes of blocks to skip air with.
+    const BLOCKS: [usize; 3] = [64, 16, 4];
 
-    fn new(field: &HeightField) -> Self {
-        let (columns, rows) = (
-            field.columns.div_ceil(Self::BLOCK),
-            field.rows.div_ceil(Self::BLOCK),
-        );
-        let mut heights = vec![f32::NEG_INFINITY; columns * rows];
-        for (index, height) in field.heights.iter().enumerate() {
-            let (column, row) = (index % field.columns, index / field.columns);
-            let (column, row) = (column / Self::BLOCK, row / Self::BLOCK);
-            for row in row.saturating_sub(1)..(row + 2).min(rows) {
-                for column in column.saturating_sub(1)..(column + 2).min(columns) {
-                    let highest = &mut heights[row * columns + column];
-                    *highest = highest.max(*height);
+    /// `sign` is -1 for the lowest points instead, with the other sign.
+    fn new(field: &HeightField, lines: usize, sign: i8) -> Self {
+        let sign = f32::from(sign);
+        let (columns, rows) = (field.columns.div_ceil(lines), field.rows.div_ceil(lines));
+        let mut own = vec![f32::NEG_INFINITY; columns * rows];
+        for (row, heights) in field.heights.chunks_exact(field.columns).enumerate() {
+            let own = &mut own[row / lines * columns..][..columns];
+            for (highest, heights) in own.iter_mut().zip(heights.chunks(lines)) {
+                *highest = heights
+                    .iter()
+                    .fold(*highest, |all, height| all.max(sign * *height));
+            }
+        }
+        let mut heights = own.clone();
+        for row in 0..rows {
+            for column in 0..columns {
+                let highest = &mut heights[row * columns + column];
+                for row in row.saturating_sub(1)..(row + 2).min(rows) {
+                    for column in column.saturating_sub(1)..(column + 2).min(columns) {
+                        *highest = highest.max(own[row * columns + column]);
+                    }
                 }
             }
         }
         Self {
+            lines,
             columns,
             rows,
             heights,
@@ -496,16 +555,62 @@ impl Highest {
     /// The highest point within a block of a place, or nothing far outside of the field.
     fn around(&self, field: &HeightField, place: Point2) -> f64 {
         let block = |at: f64, first: f64, lines: usize, count: usize| {
-            let index = ((at - first) / field.step).round();
-            let is_near = index >= -(Self::BLOCK as f64) && index < (lines + Self::BLOCK) as f64;
+            // One more than the size of a block, so that rounding does not matter.
+            let index = (at - first) / field.step;
+            let reach = self.lines as f64 + 1.0;
+            let is_near = index >= -reach && index < lines as f64 + reach;
             // A block outside sees at most the first or the last one.
-            is_near.then(|| (index.max(0.0) as usize / Self::BLOCK).min(count - 1))
+            is_near.then(|| {
+                let line = (index.max(0.0) + 0.5) as usize;
+                (line / self.lines).min(count - 1)
+            })
         };
         let column = block(place.x, field.first.x, field.columns, self.columns);
         let row = block(place.y, field.first.y, field.rows, self.rows);
         column.zip(row).map_or(f64::NEG_INFINITY, |(column, row)| {
             f64::from(self.heights[row * self.columns + column])
         })
+    }
+}
+
+/// The lowest and the highest points of a field around any place.
+pub(super) struct Extremes<'a> {
+    field: &'a HeightField,
+    highest: Highest,
+    /// With the other sign.
+    lowest: Highest,
+}
+
+impl<'a> Extremes<'a> {
+    /// For everything that is at most `reach` mm from a place, and one line more.
+    pub fn new(field: &'a HeightField, reach: f64) -> Self {
+        let lines = (reach / field.step).ceil().clamp(0.0, MOST_LINES) as usize + 2;
+        Self {
+            field,
+            highest: Highest::new(field, lines, 1),
+            lowest: Highest::new(field, lines, -1),
+        }
+    }
+
+    /// No line around a place is lower than the first height or higher than the second one. The second one is minus
+    /// infinity where there are no lines.
+    pub fn around(&self, place: Point2) -> [f64; 2] {
+        [
+            -self.lowest.around(self.field, place),
+            self.highest.around(self.field, place),
+        ]
+    }
+
+    /// Whether the field goes on for `reach` mm on all sides of a place.
+    pub fn goes_on(&self, place: Point2, reach: f64) -> bool {
+        let last = self
+            .field
+            .place(self.field.columns - 1, self.field.rows - 1);
+        let first = self.field.first;
+        place.x - reach >= first.x
+            && place.y - reach >= first.y
+            && place.x + reach <= last.x
+            && place.y + reach <= last.y
     }
 }
 
@@ -537,6 +642,33 @@ mod tests {
         let side = Vec3::new(0.0, 1.0, 0.0);
         let bite = block.deepest(flat, from + side, to + side, 0.0).unwrap();
         assert!((bite.depth - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_nearest_line_is_that_of_rounding() {
+        let places = [
+            -0.6,
+            -0.5,
+            -0.499_999_999_999_999_94,
+            -0.0,
+            0.499_999_999_999_999_94,
+            0.5,
+        ];
+        let more = [
+            1.499_999_999_999_999_8,
+            1.5,
+            2.5,
+            8.499,
+            8.5,
+            9.0,
+            f64::NAN,
+            f64::INFINITY,
+        ];
+        for at in places.into_iter().chain(more) {
+            let index = at.round();
+            let expected = (0.0..9.0).contains(&index).then_some(index as usize);
+            assert_eq!(nearest(at, 9), expected, "{at}");
+        }
     }
 
     #[test]

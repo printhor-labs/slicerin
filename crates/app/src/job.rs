@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use slicerin_engine::{
     Bytes, DrawLayer, Gcode, JobFile, Monitor, Occurrence, OpenJob, Operation, OperationError,
-    PhotoCheck, PhotoLook, PlanObjects, PlanSummary, PreparedPlan, Preview, Report, Session,
-    SmallPicture, check_looks, look_at_frame, look_at_photo, scan_surface,
+    PhotoCheck, PhotoLook, PlanObjects, PlanSummary, Portion, PreparedPlan, Preview, Profile,
+    Report, Session, SmallPicture, check_looks, look_at_frame, look_at_photo, scan_surface,
 };
 
 use crate::assistant::PLAN;
@@ -137,8 +137,9 @@ pub trait JobRunner {
 /// Does a job.
 pub fn slice(job: &Job, monitor: &dyn Monitor) -> Result<Sliced, OperationError> {
     let mut session = open(job, monitor)?;
-    let plan = session.run(&PlanObjects::default(), monitor)?;
-    write(&session, plan)
+    let [planning, writing] = halves(&session, monitor);
+    let plan = session.run(&PlanObjects::default(), &planning)?;
+    write(&session, plan, &writing)
 }
 
 /// Does the whole task of a job, whatever it is.
@@ -211,8 +212,21 @@ fn open(job: &Job, monitor: &dyn Monitor) -> Result<Session, OperationError> {
     Ok(session)
 }
 
-fn write(session: &Session, plan: PlanSummary) -> Result<Sliced, OperationError> {
-    let (Gcode { text, report }, preview) = session.write_with_preview(plan.plan)?;
+/// Shares the progress between planning, and verifying and writing. For a mill, both take long.
+fn halves<'a>(session: &Session, monitor: &'a dyn Monitor) -> [Portion<'a>; 2] {
+    let planned = match session.settings().profile {
+        Profile::Mill => 0.6,
+        Profile::Printer | Profile::Laser => 1.0,
+    };
+    [[0.0, planned], [planned, 1.0]].map(|range| Portion::new(monitor, range))
+}
+
+fn write(
+    session: &Session,
+    plan: PlanSummary,
+    monitor: &dyn Monitor,
+) -> Result<Sliced, OperationError> {
+    let (Gcode { text, report }, preview) = session.write_watched(plan.plan, monitor)?;
     let occurrences = session.occurrences(plan.plan)?.to_vec();
     Ok(Sliced {
         occurrences,
@@ -255,8 +269,9 @@ impl SharedJob {
         monitor: &dyn Monitor,
     ) -> Result<Sliced, OperationError> {
         let Self { mut session, plan } = self;
-        let plan = session.finish_plan(plan, groups, monitor)?;
-        write(&session, plan)
+        let [planning, writing] = halves(&session, monitor);
+        let plan = session.finish_plan(plan, groups, &planning)?;
+        write(&session, plan, &writing)
     }
 }
 
@@ -300,6 +315,12 @@ impl<T> Shares<T> {
         done as f64 / self.done.len().max(1) as f64
     }
 
+    /// Whether nothing is left to share, because one worker has all results and goes on alone. This is always so for a
+    /// job without groups.
+    pub fn is_over(&self) -> bool {
+        self.done.is_empty()
+    }
+
     /// All results in order, once, when nothing is missing.
     pub fn collect(&mut self) -> Option<Vec<T>> {
         let is_complete = self.done.iter().all(Option::is_some);
@@ -309,6 +330,8 @@ impl<T> Shares<T> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::cell::RefCell;
+
     use slicerin_engine::{ChangeSettings, ImportModel, SaveJob};
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -356,10 +379,47 @@ pub(crate) mod tests {
             shares.put(group, worker.plan_group(group).unwrap());
         }
         assert_eq!(shares.progress(), 1.0);
+        assert!(!shares.is_over());
         let groups = shares.collect().unwrap();
+        assert!(shares.is_over() && Shares::<()>::new(0).is_over());
         let [first, ..] = workers;
         let shared = first.finish(groups, &()).unwrap();
         assert_eq!(shared, slice(&job, &()).unwrap());
+    }
+
+    /// Milling has no groups, so the page only knows what the planner and the check tell.
+    #[test]
+    fn milling_tells_how_far_it_is() {
+        #[derive(Default)]
+        struct Shares(RefCell<Vec<f64>>);
+        impl Monitor for Shares {
+            fn progress(&self, share: f64) {
+                self.0.borrow_mut().push(share);
+            }
+        }
+        for (axes, finish) in [("none", "both"), ("ac", "waterline")] {
+            let mut job = job();
+            job.file.settings = serde_json::from_value(serde_json::json!({
+                "profile": "mill",
+                "mill": {
+                    "rotary": { "axes": axes },
+                    "machine": { "max_height_mm": 300 },
+                    "process": { "finish": finish, "scallop_mm": 0.2 },
+                }
+            }))
+            .unwrap();
+            let shares = Shares::default();
+            let shared = SharedJob::open(&job, &shares).unwrap();
+            assert_eq!(shared.group_count(), 0);
+            shared.finish([], &shares).unwrap();
+            let mut last = 0.0;
+            for share in shares.0.into_inner() {
+                assert!((last..=1.0).contains(&share), "{axes}: {last} {share}");
+                assert!(share - last < 0.15, "{axes}: {last} {share}");
+                last = share;
+            }
+            assert!(last > 0.9, "{axes}: {last}");
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub use ram::{Ram, RamRoom};
 pub use route::Route;
 pub use verify::{
     Blank, CONTACT, Deposited, Head, Machine, Nose, Problem, Statistics, Verified, verify,
+    verify_watched,
 };
 
 /// The examples of the README are tests too.

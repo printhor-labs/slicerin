@@ -769,7 +769,21 @@ async function main(browser, server) {
   await run("document.getElementById('app').focus()");
   const began = Date.now();
   await press("Enter", "Enter", 13);
-  await says("The G-code is ready");
+  // This takes long, so the page shows how far it is all the time.
+  await showText(true);
+  const shown = [[0, began]];
+  await until(async () => {
+    // The report of the result also has a percentage, but nothing to cancel.
+    const text = await run(`document.getElementById("text").innerText`);
+    const percent = text.includes("Cancel") ? text.match(/(\d+) %/)?.[1] : undefined;
+    if (percent !== undefined && Number(percent) !== shown.at(-1)[0]) shown.push([Number(percent), Date.now()]);
+    return (await status()).includes("The G-code is ready");
+  }, "the part for five axes is planned");
+  const waits = [...shown.slice(1).map(([, time]) => time), Date.now()].map((time, index) => time - shown[index][1]);
+  console.log(`   progress: ${shown.map(([share, time]) => `${share} % ${((time - began) / 1000).toFixed(1)} s`).join(", ")}`);
+  check(shown.length > 10 && shown.every(([share], index) => index === 0 || share > shown[index - 1][0])
+    && Math.max(...waits) < (Date.now() - began) / 3, "the progress of milling goes on");
+  await showText(false);
   const followed = Date.now();
   // Only the work of the page counts: without a graphics card, Chrome needs seconds to draw the result.
   await run(`(() => {

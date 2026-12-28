@@ -112,9 +112,9 @@ impl Operation for VerifyPlan {
     const EFFECT: Effect = Effect::ReadOnly;
     const IS_IDEMPOTENT: bool = true;
 
-    fn run(&self, session: &mut Session, _: &dyn Monitor) -> Result<Report, OperationError> {
+    fn run(&self, session: &mut Session, monitor: &dyn Monitor) -> Result<Report, OperationError> {
         let plan = session.find_plan(self.plan)?;
-        let verified = plan.verify(&session.tolerance)?;
+        let verified = plan.verify(&session.tolerance, monitor)?;
         Ok(report(&verified, plan))
     }
 }
@@ -126,9 +126,10 @@ impl Operation for WriteGcode {
     const EFFECT: Effect = Effect::ReadOnly;
     const IS_IDEMPOTENT: bool = true;
 
-    fn run(&self, session: &mut Session, _: &dyn Monitor) -> Result<Gcode, OperationError> {
+    fn run(&self, session: &mut Session, monitor: &dyn Monitor) -> Result<Gcode, OperationError> {
         let plan = session.find_plan(self.plan)?;
-        Ok(gcode(plan, &plan.verify(&session.tolerance)?, &session.tolerance)?.0)
+        let verified = plan.verify(&session.tolerance, monitor)?;
+        Ok(gcode(plan, &verified, &session.tolerance)?.0)
     }
 }
 
@@ -177,8 +178,17 @@ impl Session {
     /// The result of [`WriteGcode`] and what [`preview`](Self::preview) returns. Both need the
     /// verified plan, which takes most of the time, so this is almost twice as fast.
     pub fn write_with_preview(&self, plan: PlanId) -> Result<(Gcode, Preview), OperationError> {
+        self.write_watched(plan, &())
+    }
+
+    /// The same as [`write_with_preview`](Self::write_with_preview), and tells the monitor how far it is.
+    pub fn write_watched(
+        &self,
+        plan: PlanId,
+        monitor: &dyn Monitor,
+    ) -> Result<(Gcode, Preview), OperationError> {
         let plan = self.find_plan(plan)?;
-        let verified = plan.verify(&self.tolerance)?;
+        let verified = plan.verify(&self.tolerance, monitor)?;
         let (gcode, lines) = gcode(plan, &verified, &self.tolerance)?;
         let preview = Preview::new(&verified, plan, &lines, &self.tolerance);
         Ok((gcode, preview))

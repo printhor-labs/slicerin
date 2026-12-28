@@ -33,6 +33,43 @@ pub trait Monitor {
 
 impl Monitor for () {}
 
+/// Follows one part of a longer work. Its progress from 0 to 1 becomes a range of the whole.
+#[derive(Clone, Copy)]
+pub struct Portion<'a> {
+    inner: &'a dyn Monitor,
+    range: [f64; 2],
+}
+
+impl<'a> Portion<'a> {
+    /// The part of the work from one share of the whole to another one.
+    pub fn new(inner: &'a dyn Monitor, range: [f64; 2]) -> Self {
+        Self { inner, range }
+    }
+
+    /// One of several steps that take about as long as each other.
+    pub fn step(inner: &'a dyn Monitor, index: usize, count: usize) -> Self {
+        let share = |index: usize| index as f64 / count.max(1) as f64;
+        Self::new(inner, [share(index), share(index + 1)])
+    }
+}
+
+impl Monitor for Portion<'_> {
+    fn progress(&self, share: f64) {
+        let [from, to] = self.range;
+        self.inner
+            .progress(from + (to - from) * share.clamp(0.0, 1.0));
+    }
+    fn diagnostic(&self, diagnostic: Diagnostic) {
+        self.inner.diagnostic(diagnostic);
+    }
+    fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+    fn stage(&self, stage: Stage) {
+        self.inner.stage(stage);
+    }
+}
+
 /// An intermediate result of one layer.
 #[derive(Debug, Clone, Copy)]
 pub struct Stage<'a> {

@@ -121,7 +121,14 @@ pub(crate) fn simulate(
     (leaning, nose): (&Leaning, Option<Nose>),
     material: &mut MaterialField,
     problems: &mut Vec<Problem>,
+    progress: &dyn Fn(f64),
 ) -> f64 {
+    let count = program
+        .steps
+        .iter()
+        .filter(|step| matches!(step, Step::Lean(_)));
+    let count = count.count();
+    let mut done = 0;
     let mut removed = 0.0;
     let mut bodies: Option<Bodies> = None;
     let mut found = [false; 3];
@@ -149,6 +156,8 @@ pub(crate) fn simulate(
         let Some(bodies) = &bodies else {
             continue;
         };
+        progress(f64::from(done) / count as f64);
+        done += 1;
         let motion = lean.seen_from_work();
         for (kind, obstacles) in [&leaning.parts, &leaning.holding].into_iter().enumerate() {
             let contact = obstacles.first_contact(&bodies.whole, &motion, -CONTACT, ACCURACY);

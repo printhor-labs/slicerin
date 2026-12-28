@@ -609,12 +609,12 @@ impl Session {
     /// of the verified motion.
     pub fn preview(&self, plan: PlanId) -> Result<Preview, OperationError> {
         let plan = self.find_plan(plan)?;
-        let verified = plan.verify(&self.tolerance)?;
+        let verified = plan.verify(&self.tolerance, &())?;
         Ok(Preview::new(&verified, plan, &[], &self.tolerance))
     }
 
     pub(crate) fn scene_plan(&self, plan: &Plan) -> Result<ScenePlan, OperationError> {
-        let verified = plan.verify(&self.tolerance)?;
+        let verified = plan.verify(&self.tolerance, &())?;
         Ok(ScenePlan {
             summary: plan.summary.clone(),
             report: report(&verified, plan),

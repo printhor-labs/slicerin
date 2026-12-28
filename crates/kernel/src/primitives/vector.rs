@@ -210,7 +210,7 @@ impl Vec2 {
     ///
     /// - [Pythagorean addition](https://en.wikipedia.org/wiki/Pythagorean_addition)
     pub fn norm(self) -> f64 {
-        libm::hypot(self.x, self.y)
+        hypot(self.x, self.y)
     }
 
     /// Unit vector with the same direction, `v / ‖v‖`.
@@ -331,7 +331,7 @@ impl Vec3 {
     ///
     /// - [Pythagorean addition](https://en.wikipedia.org/wiki/Pythagorean_addition)
     pub fn norm(self) -> f64 {
-        libm::hypot(libm::hypot(self.x, self.y), self.z)
+        hypot(hypot(self.x, self.y), self.z)
     }
 
     /// Unit vector with the same direction, `v / ‖v‖`.
@@ -409,6 +409,37 @@ impl Vec3 {
         };
         unit.cross(axis).normalized()
     }
+}
+
+/// `√(x² + y²)` with every bit as in `libm::hypot`, which needs most of its time to find out that a number is not
+/// extreme. Lengths of parts never are.
+///
+/// Both squares are kept with their rounding errors, by splitting each number into two halves.
+///
+/// # References
+///
+/// - T. J. Dekker (1971), *A floating-point technique for extending the available precision*,
+///   [doi:10.1007/BF01397083](https://doi.org/10.1007/BF01397083)
+#[inline]
+fn hypot(x: f64, y: f64) -> f64 {
+    /// `2²⁷ + 1`.
+    const SPLIT: f64 = 134_217_729.0;
+    /// Between them, no square overflows or underflows, and both numbers count.
+    const RANGE: std::ops::Range<f64> = 1e-9..1e9;
+    let (x, y) = (x.abs(), y.abs());
+    if !(RANGE.contains(&x) && RANGE.contains(&y)) {
+        return libm::hypot(x, y);
+    }
+    let (large, small) = if x < y { (y, x) } else { (x, y) };
+    let square = |value: f64| {
+        let split = value * SPLIT;
+        let high = value - split + split;
+        let low = value - high;
+        let square = value * value;
+        (square, high * high - square + 2.0 * high * low + low * low)
+    };
+    let ((large, large_error), (small, small_error)) = (square(large), square(small));
+    (small_error + large_error + small + large).sqrt()
 }
 
 #[cfg(test)]
@@ -557,6 +588,14 @@ mod tests {
             let (along, across) = (v.projected_onto(d).unwrap(), v.rejected_from(d).unwrap());
             assert_close!(along + across, v, 1e-12);
             assert_close!(across.dot(d.normalized().unwrap()), 0.0, 1e-11);
+        }
+
+        #[test]
+        fn the_fast_length_has_the_same_bits(
+            x in prop_oneof![-1e3..1e3, -1e-8..1e-8, -1e10..1e10], y in -1e3..1e3,
+        ) {
+            prop_assert_eq!(hypot(x, y).to_bits(), libm::hypot(x, y).to_bits());
+            prop_assert_eq!(hypot(y, x).to_bits(), libm::hypot(y, x).to_bits());
         }
 
         #[test]

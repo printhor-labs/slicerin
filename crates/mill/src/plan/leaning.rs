@@ -2,7 +2,7 @@
 
 use std::f64::consts::TAU;
 
-use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor};
+use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Portion};
 use slicerin_kernel::{
     Bounds3, Cutter, HeightField, MaterialField, Obstacles, Point2, Point3, RotaryTable, SeenFrom,
     TableMotion, TablePosition, TiltingHead, ToolBody, ToolPose, Vec3,
@@ -212,27 +212,21 @@ pub fn finish(
         lost: 0.0,
         lost_at: None,
     };
-    let chains = planner.chains(monitor)?;
-    for pass in (1..=planner.passes(&chains)).rev() {
+    let chains = planner.chains(&Portion::new(monitor, [0.0, 0.2]))?;
+    let passes = planner.passes(&chains);
+    // Every pass goes around all of the parts.
+    let whole = Portion::new(monitor, [0.2, 1.0]);
+    for pass in (1..=passes).rev() {
         planner.extra = f64::from(pass) * PASS * planner.radius;
-        for line in planner.chains(monitor)?.iter().flatten() {
-            if monitor.is_cancelled() {
-                return Err(MillError::Cancelled);
-            }
-            planner.line(way, line);
-        }
-        planner.strips(way, monitor)?;
+        let own = Portion::step(&whole, (passes - pass) as usize, passes as usize + 1);
+        let chains = planner.chains(&Portion::new(&own, [0.0, 0.3]))?;
+        planner.lines(way, &chains, &Portion::new(&own, [0.3, 0.8]))?;
+        planner.strips(way, &Portion::new(&own, [0.8, 1.0]))?;
     }
     planner.extra = 0.0;
-    let count = chains.iter().map(Vec::len).sum::<usize>().max(1);
-    for (done, line) in chains.iter().flatten().enumerate() {
-        if monitor.is_cancelled() {
-            return Err(MillError::Cancelled);
-        }
-        planner.line(way, line);
-        monitor.progress(0.6 + 0.4 * (done + 1) as f64 / count as f64);
-    }
-    planner.strips(way, monitor)?;
+    let own = Portion::step(&whole, passes as usize, passes as usize + 1);
+    planner.lines(way, &chains, &Portion::new(&own, [0.0, 0.7]))?;
+    planner.strips(way, &Portion::new(&own, [0.7, 1.0]))?;
     // Back to where everything began.
     planner.lift(way);
     let corner = Point3::new(bench.stock.min().x, bench.stock.min().y, bench.height);
@@ -364,11 +358,27 @@ impl Planner<'_> {
                 }
             }
             last = Some(next);
-            if is_finish {
-                monitor.progress(0.5 + 0.1 * f64::from(index) / f64::from(count));
-            }
+            monitor.progress(f64::from(index) / f64::from(count));
         }
         Ok(chains.into_iter().map(|(_, chain)| chain).collect())
+    }
+
+    /// Goes along all lines of some chains.
+    fn lines(
+        &mut self,
+        way: &mut Way,
+        chains: &[Vec<Loop>],
+        monitor: &dyn Monitor,
+    ) -> Result<(), MillError> {
+        let count = chains.iter().map(Vec::len).sum::<usize>();
+        for (done, line) in chains.iter().flatten().enumerate() {
+            if monitor.is_cancelled() {
+                return Err(MillError::Cancelled);
+            }
+            monitor.progress(done as f64 / count as f64);
+            self.line(way, line);
+        }
+        Ok(())
     }
 
     /// Whether a surface with a normal needs lines of its own, because it is almost level.
@@ -424,6 +434,7 @@ impl Planner<'_> {
             if monitor.is_cancelled() {
                 return Err(MillError::Cancelled);
             }
+            monitor.progress(f64::from(index) / f64::from(count + 1));
             let x = area.min().x + area.size().x * f64::from(index) / f64::from(count);
             for line in around.loops(&levels, x, far) {
                 for run in self.level_runs(&line, stands) {

@@ -6,25 +6,25 @@ mod leaning;
 
 use std::sync::Arc;
 
-use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Stage};
+use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Portion, Stage};
 use slicerin_cam::settings::InvalidSetting;
 use slicerin_kernel::{
     Arc2, Bounds2, Bounds3, Curve, Cutter, CutterSurface, FillRule, HeightField, Join, Location,
     Outline, Part, Path2, Point2, Point3, Region2, RegionError, Solid, SolidError, Tolerance, Vec2,
     Vec3,
 };
-use slicerin_motion::{Blank, Event, Head, Machine, Program, Role, Route, Turn};
+use slicerin_motion::{Blank, Event, Head, Machine, Material, Program, Role, Route, Turn};
 use thiserror::Error;
 
 use crate::adaptive::{self, Task, Trip};
-use crate::finish;
+use crate::finish::{self, Free};
 use crate::holes::{self, Hole};
 use crate::settings::{ClearingPattern, FinishPattern, MillSettings, RotaryAxes, WorkOrigin};
 use crate::shadow::{Edge, Shadows, bands};
 use crate::way::{Bridges, Feeds, Way};
 
 /// How much of the progress is over after each stage.
-const SHARES: [f64; 3] = [0.2, 0.7, 0.75];
+const SHARES: [f64; 3] = [0.1, 0.3, 0.35];
 
 /// Sides of sections become arcs that are at most this far away, in mm.
 const ARCS: f64 = 0.01;
@@ -233,6 +233,7 @@ pub fn plan(
         return indexed::plan(input, settings, monitor);
     }
     let job = Job::new(input, settings)?;
+    monitor.progress(SHARES[0] / 4.0);
     let shadows = job.shadows()?;
     if monitor.is_cancelled() {
         return Err(MillError::Cancelled);
@@ -288,7 +289,17 @@ pub fn plan(
             depth: process.allowance_mm.max(process.scallop_mm),
         };
         way.use_tool(feeds, start);
-        job.finish(&mut way, &shadows, monitor)?;
+        // The finish begins where the other tools ended.
+        let machine = job.machine()?;
+        let blanks = match &machine.head {
+            Head::Spindle { blanks, .. } => &blanks[..],
+            _ => &[],
+        };
+        let mut material = Material::new(blanks).ok_or(MillError::Nothing)?;
+        indexed::simulate(&mut material, way.route.steps(), &mut None, input);
+        let finishing = Portion::new(monitor, [SHARES[2] + 0.05, 1.0]);
+        finishing.progress(0.0);
+        job.finish(&mut way, &shadows, material.surface(), &finishing)?;
     }
     way.up();
     way.route.event(Event::Spindle(0.0));
@@ -751,6 +762,7 @@ impl<'a> Job<'a> {
         &self,
         way: &mut Way,
         shadows: &Shadows,
+        left: &HeightField,
         monitor: &dyn Monitor,
     ) -> Result<(), MillError> {
         let process = &self.settings.process;
@@ -764,11 +776,18 @@ impl<'a> Job<'a> {
         );
         bridges.top = self.stock.min().z + process.tab_height_mm;
         let drilled = self.drilled()?;
-        let mut above = 0.0;
-        for &height in &self.waterlines {
+        let mut free = Free { left, last: None };
+        let has_parallel = matches!(
+            process.finish,
+            FinishPattern::Parallel | FinishPattern::Both
+        );
+        let [lines, parallel] = finish::shares(!self.waterlines.is_empty(), has_parallel)
+            .map(|range| Portion::new(monitor, range));
+        for (index, &height) in self.waterlines.iter().enumerate() {
             if monitor.is_cancelled() {
                 return Err(MillError::Cancelled);
             }
+            lines.progress(index as f64 / self.waterlines.len() as f64);
             let mut blocked = self.blocked(shadows, (cutter, Edge::Close), height, 0.0)?;
             if !drilled.is_empty() {
                 blocked = blocked.union(&drilled, self.tolerance)?.region;
@@ -791,16 +810,12 @@ impl<'a> Job<'a> {
                 } else {
                     path.clone()
                 };
-                finish::waterline(way, &self.surface, &path, above, floor);
+                finish::waterline(way, &self.surface, &path, &free, floor);
             }
-            above = height;
+            free.last = Some((blocked, height));
         }
         way.up();
-        if matches!(
-            process.finish,
-            FinishPattern::Parallel | FinishPattern::Both
-        ) && let Some(area) = bottom.bounds(self.tolerance.fit)
-        {
+        if has_parallel && let Some(area) = bottom.bounds(self.tolerance.fit) {
             let area = area.expanded(cutter.radius()).unwrap_or(area);
             let spacing = finish::spacing(cutter, process.scallop_mm);
             // Above the bridges, so that they stay.
@@ -809,9 +824,7 @@ impl<'a> Job<'a> {
             } else {
                 lowest
             };
-            finish::parallel(way, &self.surface, area, lowest, spacing, || {
-                monitor.is_cancelled()
-            });
+            finish::parallel(way, &self.surface, area, lowest, spacing, &parallel);
         }
         Ok(())
     }
@@ -1048,6 +1061,55 @@ mod tests {
             difference.abs() < 0.03 * expected,
             "{difference} {expected}"
         );
+    }
+
+    /// Between two lines of equal height, a new place may still have material from a level of the first cutter.
+    #[test]
+    fn a_ball_is_finished_with_all_lines() {
+        let half = Arc2::new(
+            Point2::ORIGIN,
+            15.0,
+            -std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+        )
+        .unwrap();
+        let axis = Line::new(half.end(), half.start());
+        let half = Path2::new(vec![half.into(), axis.into()], 1e-9).unwrap();
+        let half = Region2::from_loops(&[half], FillRule::NonZero, &TOLERANCE)
+            .unwrap()
+            .region;
+        let ball = Solid::revolution(&half, std::f64::consts::TAU, &TOLERANCE).unwrap();
+        let mut settings = MillSettings::default();
+        settings.process.finish = FinishPattern::Both;
+        settings.finisher.diameter_mm = 3.0;
+        settings.finisher.corner_radius_mm = 1.5;
+        let input = MillInput {
+            parts: &[at(&ball)],
+            tolerance: &TOLERANCE,
+        };
+        let plan = plan(&input, &settings, &()).unwrap();
+        if let Err(problems) = verify(&plan.program, &plan.machine, &TOLERANCE) {
+            panic!("{problems:?}");
+        }
+    }
+
+    /// The ball of the finish is partly above the upper edge of a wall there.
+    #[test]
+    fn upper_edges_stay_with_coarse_lines() {
+        let cube = block(&[rectangle(0.0, 0.0, 20.0, 20.0)], 20.0);
+        let mut settings = MillSettings::default();
+        settings.process.finish = FinishPattern::Waterline;
+        for scallop in [0.05, 0.1, 0.2, 0.4] {
+            settings.process.scallop_mm = scallop;
+            let input = MillInput {
+                parts: &[at(&cube)],
+                tolerance: &TOLERANCE,
+            };
+            let plan = plan(&input, &settings, &()).unwrap();
+            if let Err(problems) = verify(&plan.program, &plan.machine, &TOLERANCE) {
+                panic!("{scallop}: {problems:?}");
+            }
+        }
     }
 
     #[test]

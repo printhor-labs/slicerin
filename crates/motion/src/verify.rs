@@ -513,6 +513,20 @@ pub fn verify<'a>(
     machine: &Machine,
     tolerance: &Tolerance,
 ) -> Result<Verified<'a>, Vec<Problem>> {
+    verify_watched(program, machine, tolerance, &|_| {})
+}
+
+/// The same as [`verify`], and tells the share of the work that is done, from 0 to 1. Following the material of a
+/// milled part takes long.
+pub fn verify_watched<'a>(
+    program: &'a Program,
+    machine: &Machine,
+    tolerance: &Tolerance,
+    progress: &dyn Fn(f64),
+) -> Result<Verified<'a>, Vec<Problem>> {
+    /// The share of the sides if the tool also leans, and of all material.
+    const SIDES: f64 = 0.4;
+    const MATERIAL: f64 = 0.95;
     tolerance.validate().map_err(|error| vec![error.into()])?;
     let limits = machine.motion.validate();
     limits.map_err(|error| vec![Problem::Machine(error)])?;
@@ -527,14 +541,19 @@ pub fn verify<'a>(
     };
     let (mut problems, milling) = find_problems(program, machine, tolerance.output);
     // What a damaged program cuts says nothing.
-    let (mut removed, remains) = match milling.filter(|_| problems.is_empty()) {
-        Some(material) => simulate(program, material, nose, tolerance.output, &mut problems),
-        None => (0.0, Vec::new()),
-    };
     let leans = program
         .steps
         .iter()
         .any(|step| matches!(step, Step::Lean(_)));
+    let sides = if leans { SIDES } else { MATERIAL };
+    let (mut removed, remains) = match milling.filter(|_| problems.is_empty()) {
+        Some(material) => {
+            let progress = |share: f64| progress(sides * share);
+            let output = tolerance.output;
+            simulate(program, material, (nose, output), &mut problems, &progress)
+        }
+        None => (0.0, Vec::new()),
+    };
     let leaning = machine
         .head
         .leaning()
@@ -555,7 +574,10 @@ pub fn verify<'a>(
             field.and_then(|field| MaterialField::below(field.bounds, field.step, &surfaces));
         match field {
             Some(mut field) => {
-                removed += leaning::simulate(program, (leaning, nose), &mut field, &mut problems);
+                let progress = |share: f64| progress(SIDES + (MATERIAL - SIDES) * share);
+                let machine = (leaning, nose);
+                removed +=
+                    leaning::simulate(program, machine, &mut field, &mut problems, &progress);
                 material = Some(field);
             }
             None => problems.push(Problem::TooLarge),
@@ -916,9 +938,9 @@ impl From<Shortage> for Problem {
 fn simulate(
     program: &Program,
     mut material: Material,
-    nose: Option<Nose>,
-    tolerance: f64,
+    (nose, tolerance): (Option<Nose>, f64),
     problems: &mut Vec<Problem>,
+    progress: &dyn Fn(f64),
 ) -> (f64, Vec<HeightField>) {
     let mut removed = 0.0;
     let mut tool: Option<Tool> = None;
@@ -930,7 +952,9 @@ fn simulate(
         }
     };
     let up = |height: f64| Vec3::new(0.0, 0.0, height);
+    let count = program.steps.len();
     for (step, action) in program.steps.iter().enumerate() {
+        progress(step as f64 / count as f64);
         let (curve, is_work): (&Curve3, bool) = match action {
             Step::Travel(travel) => (&travel.curve, false),
             Step::Work(work) => (&work.curve, true),
