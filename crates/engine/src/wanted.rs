@@ -83,7 +83,8 @@ impl Wanted {
         let is_beside = |place: Point3| {
             let (low, high) = (around.min() - place, place - around.max());
             let out = [low.x, low.y, low.z, high.x, high.y, high.z];
-            out.into_iter().any(|way| way > CONTACT)
+            // The sample that is nearest to a face of the parts may be outside of them.
+            out.into_iter().any(|way| way > step)
         };
         // Whether something of the parts is above it from each side.
         let is_hidden = |place: Point3| {

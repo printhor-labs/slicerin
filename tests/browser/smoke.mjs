@@ -748,10 +748,30 @@ async function main(browser, server) {
   await run(`[...document.querySelectorAll("#interface button")].filter((one) => one.textContent === "Path").at(-1).click()`);
   await sleep(200);
   await writeLayer("2");
-  await until(() => run(`/A 90\\.0° C 180\\.0°/.test(document.getElementById("text").innerText)`), "the path shows the angles");
+  const angles = () => run(`document.getElementById("text").innerText.match(/A (-?[\\d.]+)° C (-?[\\d.]+)°/)?.slice(1).map(Number)`);
+  // The side begins with the turn, which takes its time.
+  await until(async () => (await angles())?.join() === "0,0", "the path shows the angles");
+  // In the middle of the turn. Playing could miss it, because a frame takes long without a graphics card.
+  await writeField("Time", "1.7");
+  await until(async () => {
+    const [a, c] = (await angles()) ?? [0, 0];
+    return a > 0 && a < 90 && c > 0 && c < 180;
+  }, "the axes are on their way");
+  await run(`[...document.querySelectorAll("#interface button")].find((one) => one.textContent === "Play").click()`);
+  await until(async () => (await angles())?.join() === "90,180", "the axes turn to the side");
+  check(true, "the axes turn little by little");
   await examine("the path of a part that is turned");
   await showText(false);
   await picture("turned");
+  // What the scene shows of three axes works here too.
+  await showText(true);
+  await run(`[...document.querySelectorAll("#interface button")].filter((one) => one.textContent === "Whole layers").at(-1).click()`);
+  await run(`[...document.querySelectorAll("#interface input[type=checkbox]")]
+    .find((one) => [...one.labels].some((label) => label.textContent.includes("Difference from the part"))).click()`);
+  await until(async () => (await advice()).includes("Left over, out of reach from every side"), "colours compare a part that is turned");
+  await showText(false);
+  await sleep(4000);
+  await picture("turned-difference");
 
   // The same machine goes around a part with an overhang while the table turns.
   await showText(false);

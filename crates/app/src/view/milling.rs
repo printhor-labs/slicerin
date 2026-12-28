@@ -397,7 +397,12 @@ mod tests {
 
     /// A job of a machine with a cradle and a table. The opening of the part is only reached from the side.
     fn turned_job() -> crate::job::Job {
-        let mut job = crate::job::tests::job_of(include_bytes!("../../../../fixtures/gate.stl"));
+        turned(crate::job::tests::job_of(include_bytes!(
+            "../../../../fixtures/gate.stl"
+        )))
+    }
+
+    fn turned(mut job: crate::job::Job) -> crate::job::Job {
         let settings = &mut job.file.settings;
         settings.profile = Profile::Mill;
         let mill = &mut settings.mill;
@@ -455,7 +460,13 @@ mod tests {
                     // A tip that is 500 mm away from the axes would be this fast.
                     assert!(now.0.distance(before.0) < 500.0 * most, "{place:?}");
                 }
-                // The angles that the user reads go on too.
+                // The angles that the user reads go on too, from those before.
+                let angles = |time| preview.tools_at(time).angles.map(Option::unwrap_or_default);
+                assert_eq!(
+                    angles(movement.start + 1e-9),
+                    angles(movement.start - 1e-9),
+                    "{place:?}"
+                );
                 let middle = preview.tools_at(at(count as u32 / 2)).angles;
                 let end = preview.tools_at(movement.end).angles;
                 assert_ne!(middle, end, "{place:?}");
@@ -465,7 +476,12 @@ mod tests {
 
     #[test]
     fn colours_compare_a_turned_part_with_the_material() {
-        let sliced = Arc::new(crate::job::slice(&turned_job(), &()).unwrap());
+        let mut job = turned(crate::job::tests::job());
+        // Then the part stands on some material that remains.
+        let mill = &mut job.file.settings.mill;
+        mill.process.finish = FinishPattern::Leaning;
+        mill.finisher.corner_radius_mm = mill.finisher.diameter_mm / 2.0;
+        let sliced = Arc::new(crate::job::slice(&job, &()).unwrap());
         assert_eq!(sliced.summary.problem, None);
         let preview = &sliced.preview;
         let mut milling = Milling::new(&sliced).unwrap();
@@ -509,5 +525,35 @@ mod tests {
         assert!(of(&start, much) > of(&start, right), "{start:?}");
         // Back to the end, it is the same.
         assert_eq!(look_at(false, true, None), end);
+    }
+
+    /// Whatever the places of the samples are.
+    #[test]
+    fn the_top_of_a_turned_part_is_not_around_it() {
+        for margin in [10.0, 10.3, 10.6, 10.9] {
+            let mut job = turned_job();
+            job.file.settings.mill.stock.side_margin_mm = margin;
+            let sliced = crate::job::slice(&job, &()).unwrap();
+            let preview = &sliced.preview;
+            let wanted = preview.turned.as_ref().unwrap().wanted().unwrap();
+            let mut removal = Removal::new(preview).unwrap();
+            while !removal.go_to(preview, None) {}
+            let Remains::Field(field) = removal.material() else {
+                unreachable!()
+            };
+            let surface = (0..field.cubes()).flat_map(|cube| field.surface(cube));
+            let corners: Vec<Point3> = surface.flatten().collect();
+            let top = corners.iter().map(|corner| corner.z).fold(0.0, f64::max);
+            let is_wanted = |corner: &&Point3| {
+                top - corner.z < 1e-3 && wanted.distance(**corner) < wanted.allowed()
+            };
+            let on_top = corners.iter().filter(is_wanted);
+            let regions: Vec<Region> = on_top.map(|corner| wanted.region(*corner)).collect();
+            assert!(!regions.is_empty(), "{margin}");
+            assert!(
+                regions.iter().all(|region| *region == Region::Free),
+                "{margin}"
+            );
+        }
     }
 }

@@ -215,7 +215,15 @@ impl Preview {
                     let count = ((way[0].abs() + way[1].abs()) / SLEWING).ceil().max(1.0);
                     let duration = slew.clock.duration();
                     let first = preview.movements.len() as u32;
-                    let mut from = turn_before;
+                    let mut from = turn.on_the_way(&turn_before, 0.0);
+                    let mut change = |changes: &mut Vec<Change>, time: f64, turn: &Turn| {
+                        tools.angles = turn.angles;
+                        changes.push(Change {
+                            movements: first,
+                            time,
+                            tools,
+                        });
+                    };
                     for piece in 1..=count as u32 {
                         let time = duration * f64::from(piece) / count;
                         let share = if f64::from(piece) < count {
@@ -224,12 +232,11 @@ impl Preview {
                             1.0
                         };
                         let to = turn.on_the_way(&turn_before, share);
-                        tools.angles = to.angles;
-                        preview.changes.push(Change {
-                            movements: first,
-                            time: start + time - duration / count,
-                            tools,
-                        });
+                        change(
+                            &mut preview.changes,
+                            start + duration * f64::from(piece - 1) / count,
+                            &from,
+                        );
                         let backs = [from, to]
                             .map(|turn| turn.place().inverse().unwrap_or(Affine3::IDENTITY));
                         let [a, b]: [Point3; 2] = backs.map(|back| back * tip);
@@ -247,6 +254,7 @@ impl Preview {
                         }));
                         from = to;
                     }
+                    change(&mut preview.changes, end.time, turn);
                     preview.movements.push(Movement {
                         pieces: preview.len(),
                         start,
