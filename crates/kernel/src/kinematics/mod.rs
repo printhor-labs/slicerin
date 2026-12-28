@@ -5,6 +5,7 @@
 
 mod joint;
 mod rotary;
+mod smooth;
 mod speed;
 mod stretch;
 

@@ -13,8 +13,9 @@ pub struct Instant {
     pub speed: f64,
 }
 
-/// The motion of a whole program: the instants at which the acceleration changes, in order.
-/// Between two of them it is constant, and while the tool waits it is zero.
+/// The motion of a whole program: the instants at which the acceleration changes its course, in order. Between two of
+/// them it is constant or changes evenly, and while the tool waits it is zero. Where the speed jumps, there are two at
+/// the same time: the first one has the speed before, and the second one that after it.
 ///
 /// As in [`Statistics::duration`](crate::Statistics::duration), heating and finding the origin
 /// take no time, because it is not known.
@@ -42,12 +43,11 @@ impl Clock {
     /// The length of the path at a time, in mm. Before the start and after the end, the tool
     /// is at the ends of the path.
     ///
-    /// With the speed `v` at the start of an interval that takes `T` and goes a length `L`, the
-    /// acceleration is `a = 2 (L - v T) / T²`, and after `t` the tool has gone `v t + a t² / 2`.
+    /// Between two instants it is the cubic polynomial with their distances and speeds.
     ///
     /// # References
     ///
-    /// - [Equations of motion](https://en.wikipedia.org/wiki/Equations_of_motion#Uniform_acceleration)
+    /// - [Cubic Hermite spline](https://en.wikipedia.org/wiki/Cubic_Hermite_spline)
     pub fn distance_at(&self, time: f64) -> f64 {
         let after = self.instants.partition_point(|at| at.time <= time);
         let end = self.instants.get(after);
@@ -55,12 +55,12 @@ impl Clock {
         match (start, end) {
             (Some(start), Some(end)) => {
                 let (length, total) = (end.distance - start.distance, end.time - start.time);
-                let gone = time - start.time;
-                let share = gone / total;
-                // The same as above, without dividing by a small square.
-                let even = start.speed * gone;
-                let changed = (length - start.speed * total) * share * share;
-                start.distance + (even + changed).clamp(0.0, length)
+                let share = (time - start.time) / total;
+                let (from, to) = (start.speed * total, end.speed * total);
+                let square = 3.0 * length - 2.0 * from - to;
+                let cube = from + to - 2.0 * length;
+                let gone = share * (from + share * (square + share * cube));
+                start.distance + gone.clamp(0.0, length)
             }
             (Some(only), None) | (None, Some(only)) => only.distance,
             (None, None) => 0.0,
@@ -86,7 +86,9 @@ mod tests {
         let clock = Clock {
             instants: vec![
                 at(0.0, 0.0, 0.0),
+                at(2.0, 10.0, 10.0),
                 at(2.0, 10.0, 0.0),
+                at(3.0, 10.0, 0.0),
                 at(3.0, 10.0, 8.0),
                 at(4.0, 14.0, 0.0),
             ],
@@ -104,6 +106,11 @@ mod tests {
         for (time, distance) in expected {
             assert_eq!(clock.distance_at(time), distance, "{time}");
         }
+        // The acceleration grows evenly up to 6 mm/s²: t³ in one second.
+        let clock_of_a_ramp = Clock {
+            instants: vec![at(0.0, 0.0, 0.0), at(1.0, 1.0, 3.0)],
+        };
+        assert_eq!(clock_of_a_ramp.distance_at(0.5), 0.125);
         assert_eq!(clock.duration(), 4.0);
         assert_eq!(Clock::default().distance_at(1.0), 0.0);
     }

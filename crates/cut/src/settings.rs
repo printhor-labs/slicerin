@@ -35,6 +35,9 @@ pub struct LaserMachine {
     pub max_speed_z_mm_s: f64,
     /// Largest acceleration, in mm/s².
     pub max_acceleration_mm_s2: f64,
+    /// Largest change of the acceleration, in mm/s³: the limit of an S-curve, which is M800 J in Printhor. Zero if the
+    /// machine has no such limit. Only the estimated time depends on it, so set the value of the machine.
+    pub max_jerk_mm_s3: f64,
     /// The program that runs in the machine.
     pub controller: Controller,
     /// The number that means full power for the controller: the setting `$30` of GRBL.
@@ -111,6 +114,7 @@ impl Default for LaserMachine {
             max_speed_xy_mm_s: 150.0,
             max_speed_z_mm_s: 5.0,
             max_acceleration_mm_s2: 1000.0,
+            max_jerk_mm_s3: 0.0,
             controller: Controller::Grbl,
             full_power: 1000.0,
             arcs: true,
@@ -162,6 +166,7 @@ impl CutSettings {
             ("laser.machine.max_speed_xy_mm_s", machine.max_speed_xy_mm_s, 0.1, LARGE),
             ("laser.machine.max_speed_z_mm_s", machine.max_speed_z_mm_s, 0.1, LARGE),
             ("laser.machine.max_acceleration_mm_s2", machine.max_acceleration_mm_s2, 1.0, 1e6),
+            ("laser.machine.max_jerk_mm_s3", machine.max_jerk_mm_s3, 0.0, 1e9),
             ("laser.machine.full_power", machine.full_power, 1.0, 1e6),
             ("laser.material.kerf_width_mm", sheet.kerf_width_mm, 0.0, 10.0),
             ("laser.material.cut_power", sheet.cut_power, 0.0, 1.0),
@@ -188,6 +193,7 @@ impl CutSettings {
         let lowest = f64::from(self.material.cut_passes) * self.material.pass_depth_mm;
         let corner = |x: f64, y: f64, z: f64| Bounds3::from_point(Point3::new(x, y, z));
         let (speed, acceleration) = (machine.max_speed_xy_mm_s, machine.max_acceleration_mm_s2);
+        let jerk = machine.controller.planned_jerk(machine.max_jerk_mm_s3);
         Machine {
             work_area: corner(0.0, 0.0, -lowest).union(corner(
                 machine.bed_width_mm,
@@ -197,6 +203,7 @@ impl CutSettings {
             motion: MotionLimits {
                 speed: Vec3::new(speed, speed, machine.max_speed_z_mm_s),
                 acceleration: Vec3::new(acceleration, acceleration, acceleration),
+                jerk: Vec3::new(jerk, jerk, jerk),
                 deviation: 0.02,
             },
             head: Head::Laser,

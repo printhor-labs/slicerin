@@ -52,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         motion: MotionLimits {
             speed: Vec3::new(200.0, 200.0, 10.0),
             acceleration: Vec3::new(1000.0, 1000.0, 100.0),
+            jerk: MotionLimits::ANY_JERK,
             deviation: 0.01,
         },
         head: Head::Extruder { deposit_temperature: 180.0, retraction_time: 0.0 },

@@ -59,6 +59,8 @@ pub struct Report {
     pub speed_use: f64,
     /// Largest acceleration of an axis, as a fraction of its limit.
     pub acceleration_use: f64,
+    /// Largest jerk of an axis along the path, as a fraction of its limit. Zero if the machine has no such limit.
+    pub jerk_use: f64,
 }
 
 /// Material or work for one purpose.
@@ -102,6 +104,7 @@ pub(crate) fn report(verified: &Verified, plan: &Plan) -> Report {
         deviation_mm: certificate.deviation,
         speed_use: certificate.speed_use,
         acceleration_use: certificate.acceleration_use,
+        jerk_use: certificate.jerk_use,
     }
 }
 

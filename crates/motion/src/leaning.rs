@@ -28,15 +28,18 @@ pub struct Leaning {
     pub speed: [f64; 2],
     /// Their highest acceleration, in radians each second squared.
     pub acceleration: [f64; 2],
+    /// Their largest jerk, in radians each second cubed. Infinite without a limit.
+    pub jerk: [f64; 2],
 }
 
 impl Leaning {
     /// The limits of all axes together.
     pub(crate) fn limits(&self, motion: &MotionLimits) -> JointLimits {
-        let (v, a) = (motion.speed, motion.acceleration);
+        let (v, a, j) = (motion.speed, motion.acceleration, motion.jerk);
         JointLimits {
             speed: [v.x, v.y, v.z, self.speed[0], self.speed[1]],
             acceleration: [a.x, a.y, a.z, self.acceleration[0], self.acceleration[1]],
+            jerk: [j.x, j.y, j.z, self.jerk[0], self.jerk[1]],
             deviation: motion.deviation,
         }
     }
@@ -46,6 +49,7 @@ impl Leaning {
         let all = self.speed.iter().chain(&self.acceleration);
         all.chain([&self.step])
             .all(|value| value.is_finite() && *value > 0.0)
+            && self.jerk.iter().all(|value| *value > 0.0)
     }
 }
 

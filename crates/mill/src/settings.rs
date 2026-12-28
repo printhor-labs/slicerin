@@ -101,6 +101,9 @@ pub struct RotarySettings {
     pub table_speed_deg_s: f64,
     /// Highest acceleration of the rotary axes, in degrees each second squared.
     pub acceleration_deg_s2: f64,
+    /// Largest change of the acceleration of the rotary axes, in degrees each second cubed. Zero if the machine has no
+    /// such limit. Only the estimated time depends on it.
+    pub jerk_deg_s3: f64,
     /// Whether the first axis turns the other way. Without it, a positive angle turns the material, or the head if it
     /// has this axis, counter-clockwise when the axis points at you.
     pub reverse_first: bool,
@@ -138,6 +141,9 @@ pub struct MillMachine {
     pub max_speed_z_mm_s: f64,
     /// Largest acceleration, in mm/s².
     pub max_acceleration_mm_s2: f64,
+    /// Largest change of the acceleration, in mm/s³: the limit of an S-curve, which is M800 J in Printhor. Zero if the
+    /// machine has no such limit. Only the estimated time depends on it, so set the value of the machine.
+    pub max_jerk_mm_s3: f64,
     /// The program that runs in the machine.
     pub controller: Controller,
     /// Highest speed of the spindle, in turns per minute.
@@ -332,6 +338,7 @@ impl Default for MillMachine {
             max_speed_xy_mm_s: 50.0,
             max_speed_z_mm_s: 15.0,
             max_acceleration_mm_s2: 200.0,
+            max_jerk_mm_s3: 0.0,
             controller: Controller::Grbl,
             max_spindle_rpm: 24_000.0,
             spindle_start_s: 3.0,
@@ -362,6 +369,7 @@ impl Default for RotarySettings {
             first_speed_deg_s: 30.0,
             table_speed_deg_s: 60.0,
             acceleration_deg_s2: 300.0,
+            jerk_deg_s3: 0.0,
             reverse_first: false,
             reverse_table: false,
         }
@@ -621,6 +629,7 @@ impl MillSettings {
             ("mill.machine.max_speed_xy_mm_s", machine.max_speed_xy_mm_s, 0.1, LARGE),
             ("mill.machine.max_speed_z_mm_s", machine.max_speed_z_mm_s, 0.1, LARGE),
             ("mill.machine.max_acceleration_mm_s2", machine.max_acceleration_mm_s2, 1.0, 1e6),
+            ("mill.machine.max_jerk_mm_s3", machine.max_jerk_mm_s3, 0.0, 1e9),
             ("mill.machine.max_spindle_rpm", machine.max_spindle_rpm, 1.0, 1e6),
             ("mill.machine.spindle_start_s", machine.spindle_start_s, 0.0, 600.0),
             ("mill.machine.head_diameter_mm", machine.head_diameter_mm, 0.0, 1000.0),
@@ -672,6 +681,7 @@ impl MillSettings {
             ("mill.rotary.first_speed_deg_s", rotary.first_speed_deg_s, 0.1, LARGE),
             ("mill.rotary.table_speed_deg_s", rotary.table_speed_deg_s, 0.1, LARGE),
             ("mill.rotary.acceleration_deg_s2", rotary.acceleration_deg_s2, 1.0, 1e6),
+            ("mill.rotary.jerk_deg_s3", rotary.jerk_deg_s3, 0.0, 1e9),
             ("mill.process.lead_angle_deg", process.lead_angle_deg, 0.0, 45.0),
         ];
         check(checks)
@@ -680,9 +690,11 @@ impl MillSettings {
     pub(crate) fn limits(&self) -> MotionLimits {
         let machine = &self.machine;
         let (speed, acceleration) = (machine.max_speed_xy_mm_s, machine.max_acceleration_mm_s2);
+        let jerk = machine.controller.planned_jerk(machine.max_jerk_mm_s3);
         MotionLimits {
             speed: Vec3::new(speed, speed, machine.max_speed_z_mm_s),
             acceleration: Vec3::new(acceleration, acceleration, acceleration),
+            jerk: Vec3::new(jerk, jerk, jerk),
             deviation: 0.01,
         }
     }

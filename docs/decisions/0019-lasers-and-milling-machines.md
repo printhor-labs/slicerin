@@ -74,7 +74,7 @@ replaced without removing it first, and an AI client must ask the user before it
 
 ## What is missing
 
-- Limits of jerk and the adaptive distance field.
+- The adaptive distance field.
 - Trying GRBL by USB on a real machine, above all how it stops.
 - Real machines. The values at first are a start for soft material, not safe ones for any machine.
 - With three axes, what is below something that hangs over stays full. `check_printability` reports such faces.

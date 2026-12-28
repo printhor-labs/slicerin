@@ -342,9 +342,17 @@ impl Turn {
             let share = share.fold(1.0, f64::min);
             Vec3::new(alone[0], alone[1], alone[2]) * share
         };
+        let jerk = if limits.jerk == MotionLimits::ANY_JERK {
+            limits.jerk
+        } else {
+            let known = |jerk: f64| jerk.min(1e12);
+            let jerk = limits.jerk;
+            along(Vec3::new(known(jerk.x), known(jerk.y), known(jerk.z)))
+        };
         MotionLimits {
             speed: along(limits.speed),
             acceleration: along(limits.acceleration),
+            jerk,
             ..*limits
         }
     }
@@ -545,12 +553,18 @@ mod tests {
         let limits = MotionLimits {
             speed: Vec3::new(50.0, 40.0, 10.0),
             acceleration: Vec3::new(200.0, 200.0, 100.0),
+            jerk: Vec3::new(2000.0, f64::INFINITY, 1000.0),
             deviation: 0.01,
         };
         let close = |a: Vec3, b: Vec3| (a - b).norm() < 1e-6;
         assert!(close(turn(0.0).limits(&limits).speed, limits.speed));
         let quarter = turn(std::f64::consts::FRAC_PI_2).limits(&limits).speed;
         assert!(close(quarter, Vec3::new(10.0, 40.0, 50.0)), "{quarter:?}");
+        let jerk = turn(std::f64::consts::FRAC_PI_2).limits(&limits).jerk;
+        assert!(
+            (jerk.x - 1000.0).abs() < 1e-6 && (jerk.z - 2000.0).abs() < 1e-6 && jerk.y > 1e11,
+            "{jerk:?}"
+        );
         // All corners of the box, with the head halfway.
         for tilt in [0.3, 0.8, -1.2] {
             let turn = turn(tilt);

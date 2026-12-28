@@ -1208,6 +1208,10 @@ impl Planner {
             let length = lean.length();
             while let Some(phase) = phases.next_if(|phase| phase.leg == index) {
                 let [start, end] = phase.speeds.map(|speed| speed * length / lean.seconds);
+                if (self.now.speed - start).abs() > 1e-9 * start {
+                    // The speed of the tip jumps, although that of no axis does.
+                    self.timeline.clock.instants.push(self.now);
+                }
                 self.now.speed = start;
                 self.timeline.clock.instants.push(self.now);
                 self.now = Instant {
@@ -1274,6 +1278,7 @@ mod tests {
             motion: MotionLimits {
                 speed: Vec3::new(200.0, 200.0, 10.0),
                 acceleration: Vec3::new(1000.0, 1000.0, 100.0),
+                jerk: MotionLimits::ANY_JERK,
                 deviation: 0.01,
             },
             head: Head::Extruder {
@@ -1810,6 +1815,7 @@ mod tests {
                 step: 0.25,
                 speed: [1.0, 2.0],
                 acceleration: [10.0, 20.0],
+                jerk: [f64::INFINITY; 2],
             };
             let area = [-150.0, 150.0].map(|at| Point3::new(at, at, at));
             let start = Point3::new(0.0, 0.0, 80.0);

@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::planar::LayerHeights;
-use slicerin_cam::settings::InvalidSetting;
+use slicerin_cam::settings::{InvalidSetting, planned_jerk};
 use slicerin_kernel::{Bounds3, MotionLimits, Point3, Vec3};
 use slicerin_motion::{Head, Machine};
 
@@ -41,6 +41,12 @@ pub struct MachineSettings {
     pub max_acceleration_xy_mm_s2: f64,
     /// Largest acceleration along Z, in mm/s².
     pub max_acceleration_z_mm_s2: f64,
+    /// Largest change of the acceleration along X and along Y, in mm/s³: the limit of an S-curve, which is M800 J in
+    /// Printhor. It is not the jerk of M205. Zero if the machine has no such limit. Only the estimated time depends on
+    /// it, so set the value of the machine.
+    pub max_jerk_xy_mm_s3: f64,
+    /// Largest change of the acceleration along Z, in mm/s³. Zero if the machine has no such limit.
+    pub max_jerk_z_mm_s3: f64,
     /// How far the nozzle may leave the path at a corner, in mm. Only the estimated time
     /// depends on it, because the controller decides how it moves.
     pub corner_deviation_mm: f64,
@@ -236,6 +242,8 @@ impl Default for MachineSettings {
             max_speed_z_mm_s: 10.0,
             max_acceleration_xy_mm_s2: 1000.0,
             max_acceleration_z_mm_s2: 100.0,
+            max_jerk_xy_mm_s3: 0.0,
+            max_jerk_z_mm_s3: 0.0,
             corner_deviation_mm: 0.02,
             retraction_length_mm: 1.0,
             retraction_speed_mm_s: 30.0,
@@ -364,6 +372,18 @@ impl FdmSettings {
                 machine.max_acceleration_z_mm_s2,
                 1.0,
                 1e6,
+            ),
+            (
+                "machine.max_jerk_xy_mm_s3",
+                machine.max_jerk_xy_mm_s3,
+                0.0,
+                1e9,
+            ),
+            (
+                "machine.max_jerk_z_mm_s3",
+                machine.max_jerk_z_mm_s3,
+                0.0,
+                1e9,
             ),
             (
                 "machine.corner_deviation_mm",
@@ -620,6 +640,9 @@ impl FdmSettings {
         );
         let corner = Bounds3::from_point(Point3::ORIGIN + size);
         let (speed, acceleration) = (machine.max_speed_xy_mm_s, machine.max_acceleration_xy_mm_s2);
+        let is_printhor = machine.firmware == Firmware::Printhor;
+        let [jerk, jerk_z] = [machine.max_jerk_xy_mm_s3, machine.max_jerk_z_mm_s3]
+            .map(|largest| planned_jerk(largest, is_printhor));
         Machine {
             work_area: Bounds3::from_point(Point3::ORIGIN).union(corner),
             motion: MotionLimits {
@@ -629,6 +652,7 @@ impl FdmSettings {
                     acceleration,
                     machine.max_acceleration_z_mm_s2,
                 ),
+                jerk: Vec3::new(jerk, jerk, jerk_z),
                 deviation: machine.corner_deviation_mm,
             },
             head: Head::Extruder {

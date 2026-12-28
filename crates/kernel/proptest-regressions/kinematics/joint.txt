@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 24c5d7be4e02fa3e23b6536e72b670e9e76d2b5f396e8ab252309a996af209cd # shrinks to ways = [([0.0, 0.0, 0.0, 0.0, 0.0], 0.01), ([0.0, 0.0, 0.0, 0.0, 0.37908329057888335], 0.47084640776577513), ([0.0, 0.5459800744258986, 0.0, 0.0, 0.0], 0.3541620017966015), ([0.0, 0.7207526450456817, 0.24530667052318736, -0.4430767081920337, -0.20290118333748752], 0.4083386939731485), ([0.0, -0.8274442084336159, 0.40278334311465575, 0.7378427194113065, -0.3934470474406938], 0.39265065297764706)], jerk = Some(29277.1609949347)

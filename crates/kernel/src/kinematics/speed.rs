@@ -2,6 +2,7 @@
 
 use thiserror::Error;
 
+use super::smooth::{self, Ceiling};
 use super::stretch::{self, Stretch};
 use crate::geometry::{Curve, Curve3};
 use crate::numeric::{Field, Interval};
@@ -38,6 +39,10 @@ pub struct MotionLimits {
     pub speed: Vec3,
     /// Largest acceleration of each axis, in mm/s².
     pub acceleration: Vec3,
+    /// Largest change of the acceleration of each axis, in mm/s³, where the tool changes its speed along the path.
+    /// Infinite where there is no such limit: then the acceleration may jump. As in the machines that have one, it
+    /// does not count the turns of the path and its corners.
+    pub jerk: Vec3,
     /// How far the tool may leave the path to round a corner, in mm. Without it, the tool
     /// would have to stop at each one.
     pub deviation: f64,
@@ -52,7 +57,7 @@ pub struct Leg<'a> {
     pub speed: f64,
 }
 
-/// Part of a path with constant acceleration.
+/// Part of a path with constant acceleration, or with a constant jerk if that is limited.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Phase {
     /// Position of the curve in the path.
@@ -63,8 +68,10 @@ pub struct Phase {
     pub start_speed: f64,
     /// Speed at the end, in mm/s.
     pub end_speed: f64,
-    /// Change of the speed, in mm/s². Negative when braking.
-    pub acceleration: f64,
+    /// Change of the speed at the start, in mm/s². Negative when braking.
+    pub start_acceleration: f64,
+    /// Change of the speed at the end, in mm/s².
+    pub end_acceleration: f64,
 }
 
 /// How fast to follow a path from rest to rest.
@@ -92,6 +99,8 @@ pub struct Certificate {
     pub speed_use: f64,
     /// Largest acceleration of an axis, as a fraction of its limit.
     pub acceleration_use: f64,
+    /// Largest jerk of an axis along the path, as a fraction of its limit. Zero without a limit.
+    pub jerk_use: f64,
 }
 
 /// Why no speed can be planned.
@@ -130,13 +139,18 @@ pub enum KinematicsError {
 }
 
 impl Phase {
-    /// Time that it takes, in seconds: the length divided by the average speed.
+    /// Time that it takes, in seconds. With a constant acceleration, it is the length divided by the average speed.
+    /// Otherwise the length is `T (v₀ + v₁) / 2 + T² (a₀ - a₁) / 12`.
     ///
     /// # References
     ///
     /// - [Equations of motion](https://en.wikipedia.org/wiki/Equations_of_motion#Uniform_acceleration)
     pub fn duration(&self) -> f64 {
-        2.0 * self.length / (self.start_speed + self.end_speed)
+        smooth::duration(
+            self.length,
+            [self.start_speed, self.end_speed],
+            [self.start_acceleration, self.end_acceleration],
+        )
     }
 }
 
@@ -148,6 +162,9 @@ impl SpeedPlan {
 }
 
 impl MotionLimits {
+    /// A [`jerk`](Self::jerk) without limit.
+    pub const ANY_JERK: Vec3 = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+
     /// Checks that all limits are positive and finite.
     pub fn validate(&self) -> Result<(), KinematicsError> {
         let (v, a) = (self.speed, self.acceleration);
@@ -162,6 +179,12 @@ impl MotionLimits {
         ];
         for (name, value) in limits {
             if !(value.is_finite() && value > 0.0) {
+                return Err(KinematicsError::InvalidLimit { name, value });
+            }
+        }
+        let j = self.jerk;
+        for (name, value) in [("jerk of X", j.x), ("jerk of Y", j.y), ("jerk of Z", j.z)] {
+            if value.is_nan() || value <= 0.0 {
                 return Err(KinematicsError::InvalidLimit { name, value });
             }
         }
@@ -185,6 +208,8 @@ impl MotionLimits {
 /// 3. `v²` changes by at most `2a` per millimetre. A pass from the end to the start and
 ///    another from the start to the end lower it where the tool could not brake or
 ///    accelerate in time. Within a stretch, it accelerates, keeps the speed and brakes.
+/// 4. If the jerk is limited, these speeds are only a ceiling. Below it, the speed changes with ramps in the shape
+///    of an S, each over as many stretches as possible, so the acceleration does not stop at every short curve.
 ///
 /// Step 3 follows the time-optimal methods for given paths since Bobrow et al. The bounds
 /// of a whole stretch are used, where the reachability analysis of Pham and Pham checks
@@ -226,17 +251,49 @@ pub fn plan_speed(
     }
     let (parts, joints) = cutter.finish();
 
-    let nodes = squared_speeds(&parts, &joints);
+    let mut nodes = squared_speeds(&parts, &joints);
     let mut certificate = Certificate {
         deviation: flattened,
         gap,
         ..Certificate::default()
     };
     let mut phases = Vec::with_capacity(parts.len());
-    for (index, part) in parts.iter().enumerate() {
-        for phase in part.phases(nodes[index], nodes[index + 1]) {
-            certificate.add_phase(part, &phase, &limits);
-            phases.push(phase);
+    if limits.jerk == [f64::INFINITY; 3] {
+        for (index, part) in parts.iter().enumerate() {
+            for phase in part.phases(nodes[index], nodes[index + 1]) {
+                certificate.add_phase(part, &phase, 0.0, &limits);
+                phases.push(phase);
+            }
+        }
+    } else {
+        let mut ceilings = Vec::with_capacity(parts.len());
+        for (index, part) in parts.iter().enumerate() {
+            let phases = part.phases(nodes[index], nodes[index + 1]);
+            ceilings.extend(phases.map(|phase| Ceiling {
+                length: phase.length,
+                speeds: [phase.start_speed, phase.end_speed],
+                acceleration: part.acceleration,
+                jerk: part.jerk,
+            }));
+        }
+        let mut pieces = smooth::smoothed(&ceilings).into_iter().peekable();
+        let (mut ceiling, mut start) = (0, nodes[0]);
+        for (index, part) in parts.iter().enumerate() {
+            ceiling += part.phases(start, nodes[index + 1]).count();
+            start = nodes[index + 1];
+            while let Some(piece) = pieces.next_if(|piece| piece.ceiling < ceiling) {
+                let phase = Phase {
+                    leg: part.leg,
+                    length: piece.length,
+                    start_speed: piece.speeds[0],
+                    end_speed: piece.speeds[1],
+                    start_acceleration: piece.accelerations[0],
+                    end_acceleration: piece.accelerations[1],
+                };
+                certificate.add_phase(part, &phase, piece.jerk, &limits);
+                nodes[index + 1] = piece.speeds[1] * piece.speeds[1];
+                phases.push(phase);
+            }
         }
     }
     let mut corner = 0.0_f64;
@@ -279,6 +336,7 @@ fn check(legs: &[Leg], max_gap: f64) -> Result<f64, KinematicsError> {
 struct Limits {
     speed: [f64; 3],
     acceleration: [f64; 3],
+    jerk: [f64; 3],
     /// Length of the vector with the largest acceleration of all axes.
     total_acceleration: f64,
     /// Deviation allowed at corners.
@@ -287,10 +345,11 @@ struct Limits {
 
 impl Limits {
     fn new(limits: &MotionLimits) -> Self {
-        let (v, a) = (limits.speed, limits.acceleration);
+        let (v, a, j) = (limits.speed, limits.acceleration, limits.jerk);
         Self {
             speed: [v.x, v.y, v.z],
             acceleration: [a.x, a.y, a.z],
+            jerk: [j.x, j.y, j.z],
             total_acceleration: a.norm(),
             corner: limits.deviation * (1.0 - FLAT_SHARE) * PATH_SHARE,
         }
@@ -388,6 +447,8 @@ struct Part {
     limit: f64,
     /// Largest change of the speed.
     acceleration: f64,
+    /// Largest change of the acceleration.
+    jerk: f64,
 }
 
 impl Part {
@@ -399,6 +460,7 @@ impl Part {
         let limit = (speed * speed).min(axis * axis).min(turning);
         // The length may be overestimated, and then the change would be faster.
         let acceleration = smallest(|i| (available(i) - k[i] * limit) / d[i]) * stretch.shortest;
+        let jerk = smallest(|i| limits.jerk[i] * PATH_SHARE / d[i]) * stretch.shortest;
         Self {
             leg: stretch.leg,
             length,
@@ -408,6 +470,7 @@ impl Part {
             corner_share,
             limit,
             acceleration,
+            jerk,
         }
     }
 
@@ -427,7 +490,8 @@ impl Part {
             length,
             start_speed: start.sqrt(),
             end_speed: end.sqrt(),
-            acceleration,
+            start_acceleration: acceleration,
+            end_acceleration: acceleration,
         };
         [
             phase(up, start, top, a),
@@ -537,15 +601,21 @@ impl Certificate {
             gap: self.gap.max(other.gap),
             speed_use: self.speed_use.max(other.speed_use),
             acceleration_use: self.acceleration_use.max(other.acceleration_use),
+            jerk_use: self.jerk_use.max(other.jerk_use),
         }
     }
 
     /// The path needs `d a + k v²` on each axis. Next to a corner, or to joints that are
-    /// almost tangent, their share is added.
-    fn add_phase(&mut self, part: &Part, phase: &Phase, limits: &Limits) {
+    /// almost tangent, their share is added. With a constant jerk, both the speed and the
+    /// acceleration are largest at an end of the phase.
+    fn add_phase(&mut self, part: &Part, phase: &Phase, jerk: f64, limits: &Limits) {
         let fastest = Interval::point(phase.start_speed.max(phase.end_speed));
-        let change =
-            Interval::point(phase.acceleration.abs()).over(&Interval::point(part.shortest));
+        let change = phase
+            .start_acceleration
+            .abs()
+            .max(phase.end_acceleration.abs());
+        let change = Interval::point(change).over(&Interval::point(part.shortest));
+        let jerk = Interval::point(jerk).over(&Interval::point(part.shortest));
         let shares = Interval::point(part.corner_share).plus(&Interval::point(2.0 * TANGENT_SHARE));
         for i in 0..3 {
             let direction = Interval::point(part.direction[i]);
@@ -558,6 +628,12 @@ impl Certificate {
             let speed_used = speed.over(&Interval::point(limits.speed[i]));
             self.acceleration_use = self.acceleration_use.max(used.high());
             self.speed_use = self.speed_use.max(speed_used.high());
+            if limits.jerk[i].is_finite() {
+                let used = direction
+                    .times(&jerk)
+                    .over(&Interval::point(limits.jerk[i]));
+                self.jerk_use = self.jerk_use.max(used.high());
+            }
         }
     }
 
@@ -595,13 +671,20 @@ mod tests {
     const LIMITS: MotionLimits = MotionLimits {
         speed: Vec3::new(200.0, 200.0, 10.0),
         acceleration: Vec3::new(1000.0, 1000.0, 100.0),
+        jerk: MotionLimits::ANY_JERK,
         deviation: 0.01,
     };
 
     fn plan(curves: &[Curve3], speed: f64) -> SpeedPlan {
+        plan_with(curves, speed, MotionLimits::ANY_JERK)
+    }
+
+    fn plan_with(curves: &[Curve3], speed: f64, jerk: Vec3) -> SpeedPlan {
         let legs: Vec<_> = curves.iter().map(|curve| Leg { curve, speed }).collect();
-        let plan = plan_speed(&legs, &LIMITS, 1e-6).unwrap();
+        let limits = MotionLimits { jerk, ..LIMITS };
+        let plan = plan_speed(&legs, &limits, 1e-6).unwrap();
         let certificate = plan.certificate;
+        assert!(certificate.jerk_use <= 1.0, "{certificate:?}");
         assert!(certificate.speed_use <= 1.0, "{certificate:?}");
         assert!(certificate.acceleration_use <= 1.0, "{certificate:?}");
         assert!(certificate.deviation <= LIMITS.deviation, "{certificate:?}");
@@ -633,6 +716,25 @@ mod tests {
             1e-6,
         );
         assert_close!(short.unwrap().duration(), 2.0 * 0.001_f64.sqrt(), 1e-5);
+    }
+
+    #[test]
+    fn a_limited_jerk_takes_the_time_of_the_textbook() {
+        let jerk = Vec3::new(20_000.0, 20_000.0, 1000.0);
+        // As without it, and the time in which the acceleration grows, 1000 / 20000 s, at both ends.
+        let line = polyline(&[at(0.0, 0.0), at(200.0, 0.0)]);
+        let plan = plan_with(&line, 100.0, jerk);
+        assert_close!(plan.duration(), 2.0 + 0.1 + 0.05, 1e-5);
+        assert!(plan.certificate.jerk_use > 0.999);
+        // A line of many short pieces does not stop the acceleration at each of them.
+        let points: Vec<_> = (0..=1000).map(|i| at(0.2 * f64::from(i), 0.0)).collect();
+        let pieces = plan_with(&polyline(&points), 100.0, jerk);
+        assert_close!(pieces.duration(), plan.duration(), 1e-3);
+        let stuck = MotionLimits {
+            jerk: Vec3::new(1.0, 0.0, 1.0),
+            ..LIMITS
+        };
+        assert!(plan_speed(&[], &stuck, 1e-6).is_err());
     }
 
     #[test]
@@ -769,7 +871,9 @@ mod tests {
                     (leg, along) = (phase.leg, 0.0);
                 }
                 if time <= phase.duration() {
-                    along += time * (phase.start_speed + phase.acceleration * time / 2.0);
+                    let (start, end) = (phase.start_acceleration, phase.end_acceleration);
+                    let bend = (end - start) * time / phase.duration() / 6.0;
+                    along += time * (phase.start_speed + time * (start / 2.0 + bend));
                     break;
                 }
                 along += phase.length;
@@ -798,6 +902,7 @@ mod tests {
             steps in vec((-20.0..20.0_f64, -20.0..20.0_f64, -1.0..1.0_f64), 2..5),
             bend in vec(proptest::option::of(-1.5..1.5_f64), 4),
             speed in 5.0..150.0_f64,
+            jerk in prop_oneof![Just(f64::INFINITY), 1000.0..100_000.0_f64],
         ) {
             let mut points = vec![Point3::ORIGIN];
             for (x, y, z) in steps {
@@ -812,9 +917,22 @@ mod tests {
                     Bezier::new([p[0], p[0] + along + side, p[1] - along - side, p[1]]).into()
                 }
             }).collect();
-            let plan = plan(&curves, speed);
+            let jerks = Vec3::new(jerk, jerk, jerk / 2.0);
+            let plan = plan_with(&curves, speed, jerks);
             let certificate = plan.certificate;
             let total = plan.duration();
+            if jerk.is_finite() {
+                let mut acceleration = 0.0;
+                for phase in &plan.phases {
+                    let (start, end) = (phase.start_acceleration, phase.end_acceleration);
+                    assert_close!(start, acceleration, 1e-3);
+                    acceleration = end;
+                    // Of the path, which is the fastest of its axes at most.
+                    let used = (end - start).abs();
+                    prop_assert!(used <= 2.0 * jerk * phase.duration() + 1e-6, "{phase:?}");
+                }
+                assert_close!(acceleration, 0.0, 1e-1);
+            }
             // Where the plan follows a chord, this simulation still follows the curve, so its
             // acceleration is not that of the plan.
             let flat = FLAT_SHARE * LIMITS.deviation;
@@ -852,7 +970,7 @@ mod tests {
             prop_assert!(plan.duration() >= length / speed * (1.0 - 1e-6) - 1e-3);
             for phase in &plan.phases {
                 let (from, to) = (phase.start_speed, phase.end_speed);
-                let reached = from * from + 2.0 * phase.acceleration * phase.length;
+                let reached = from * from + 2.0 * phase.start_acceleration * phase.length;
                 assert_close!(reached, to * to, 1e-6 * speed * speed);
             }
             for pair in plan.phases.windows(2) {

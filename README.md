@@ -301,6 +301,10 @@ Choose the firmware **Printhor** for [Printhor](https://github.com/printhor-labs
 With **Bezier curves** (`machine.bezier_curves`), next to **Arcs** in the settings of the printer, chains of short movements become cubic
 curves, `G5`. The firmware needs its feature `with-beziers`. This has not been tried on a printer yet.
 
+Printhor moves with S-curves, which take longer than the accelerations alone. For a true time and preview, set the same limits as in the
+firmware: `machine.max_jerk_xy_mm_s3` and `max_jerk_z_mm_s3` are its `M800 J`, 40000 and 20000 unless it was changed (`M503` shows it), and not
+`M205`. Zero, the default, means no limit. Lasers and mills have `max_jerk_mm_s3`.
+
 ### Publish the web app
 
 The workflow `pages.yml` publishes the web app after CI passes on the branch `main`. In the settings of the repository, the source of Pages

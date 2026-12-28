@@ -47,7 +47,9 @@ enum Kind {
 }
 
 /// The ends of names that tell the unit. The longest come first.
-const UNITS: [(&str, &str); 11] = [
+const UNITS: [(&str, &str); 13] = [
+    ("_deg_s3", "°/s³"),
+    ("_mm_s3", "mm/s³"),
     ("_deg_s2", "°/s²"),
     ("_deg_s", "°/s"),
     ("_mm3_s", "mm³/s"),
@@ -205,7 +207,7 @@ impl Field {
         let is_general = ["machine", "process"]
             .iter()
             .any(|end| self.section.ends_with(end));
-        is_general && ["mm/s", "mm/s²"].contains(&self.unit)
+        is_general && ["mm/s", "mm/s²", "mm/s³"].contains(&self.unit)
     }
 
     /// Factor from the value in the settings to the visible one.
@@ -470,6 +472,8 @@ mod tests {
         for (name, label, unit) in [
             ("max_speed_xy_mm_s", "Max speed X, Y", "mm/s"),
             ("max_acceleration_z_mm_s2", "Max acceleration Z", "mm/s²"),
+            ("max_jerk_xy_mm_s3", "Max jerk X, Y", "mm/s³"),
+            ("jerk_deg_s3", "Jerk", "°/s³"),
             ("nozzle_temperature_c", "Nozzle temperature", "°C"),
             ("infill_density", "Infill density", "%"),
             ("walls", "Walls", ""),

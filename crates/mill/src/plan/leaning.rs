@@ -156,6 +156,11 @@ pub fn finish(
         step: (longest / MOST_SAMPLES).max(0.25),
         speed: degrees.map(f64::to_radians),
         acceleration: [rotary.acceleration_deg_s2.to_radians(); 2],
+        jerk: [settings
+            .machine
+            .controller
+            .planned_jerk(rotary.jerk_deg_s3)
+            .to_radians(); 2],
     };
     let seen = blanks.iter().zip(surfaces);
     let seen = seen.map(|(blank, field)| SeenFrom {

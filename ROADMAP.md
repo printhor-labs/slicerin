@@ -292,8 +292,8 @@ Independent tasks, ordered by expected benefit:
 - [x] Drilling, including peck cycles.
 - [x] Ramps along the path, also around a circle; tabs.
 - [x] `morphology`: what a cutter removes along a curve, on a field of heights. This is complete for three axes.
-- [ ] Jerk limits in the speed planning. Left for later by decision of the project owner (2026-12-27): the G-code only has speeds, so they
-      would only improve the estimate of the time.
+- [x] Jerk limits in the speed planning (decision 0003), as Printhor plans them. The G-code only has speeds, so they make the estimated
+      time and the preview true.
 - [x] Verification: no rapid through stock, no gouging, spindle state; export blocked on failure.
 
 **Done when**

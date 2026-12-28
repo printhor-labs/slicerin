@@ -343,9 +343,12 @@ only accepts a `Verified` one.
 2. At a corner, the jump `J` of the velocity is spread over a time `2h`. That takes the acceleration `J / 2h` and leaves the
    path by `‖J‖ h / 4`, so the allowed deviation gives the largest speed there.
 3. A backward and a forward pass lower the speed where the machine could not brake or accelerate in time.
+4. If the machine has a limit of jerk, this plan is only a ceiling. Below it, ramps with constant jerk cross as many stretches as they
+   need (`kinematics/smooth.rs`).
 
 The result includes a certificate: a bound, computed with intervals, of the deviation from the path and of the use of each
-limit. Jerk is not limited yet.
+limit. The limit of jerk counts along the path and not at corners. It changes the estimated time and the preview, never the
+G-code.
 
 ### Output
 

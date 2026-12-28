@@ -776,6 +776,35 @@ fn some_settings_can_change_alone() {
 }
 
 #[test]
+fn a_limit_of_jerk_changes_the_time_and_not_the_gcode() {
+    let mut session = Session::default();
+    import(&mut session, "a.stl");
+    let mut plan = |firmware: &str, jerk: f64| {
+        let changes = serde_json::json!({ "machine": {
+            "firmware": firmware, "max_jerk_xy_mm_s3": jerk, "max_jerk_z_mm_s3": jerk,
+        } });
+        session.run(&adjust(changes), &()).unwrap();
+        let plan = session.run(&PlanObjects::default(), &()).unwrap().plan;
+        session.run(&WriteGcode { plan }, &()).unwrap()
+    };
+    let [free, smooth, smoother] = [0.0, 20_000.0, 2000.0].map(|jerk| plan("marlin", jerk));
+    assert_eq!(free.report.jerk_use, 0.0);
+    for limited in [&smooth, &smoother] {
+        let used = limited.report.jerk_use;
+        assert!(used > 0.5 && used < 1.0 + 1e-6, "{used}");
+        assert_eq!(limited.text, free.text);
+        assert!(limited.report.acceleration_use < 1.0 + 1e-6);
+    }
+    assert!(free.report.duration_s < smooth.report.duration_s);
+    assert!(smooth.report.duration_s < smoother.report.duration_s);
+
+    // The average jerk of Printhor is two thirds of its largest one.
+    let printhor = plan("printhor", 3000.0).report.duration_s;
+    let same = smoother.report.duration_s;
+    assert!((printhor - same).abs() < 1e-6 * same, "{printhor}, {same}");
+}
+
+#[test]
 fn an_object_turns_about_an_axis() {
     let mut session = Session::default();
     let object = import(&mut session, "step.stl");
