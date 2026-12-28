@@ -510,7 +510,7 @@ pub(super) const TEXTS: &[(&str, &str)] = &[
     ("Nearest", "Más cercana"),
     ("As near as possible to where the nozzle comes from. It is the fastest.", "Lo más cerca posible de donde viene la boquilla. Es la más rápida."),
     ("Min bead width", "Ancho mínimo de línea"),
-    ("Width of the narrowest bead, in mm, but at most the usual width. Narrow places get beads between this width and about twice as much. Narrower places are left out.", "Ancho de la línea más estrecha, en mm, como máximo el ancho normal. Las zonas estrechas llevan líneas de entre este ancho y cerca del doble. Las más estrechas se omiten."),
+    ("Width of the narrowest bead, in mm, but at most the usual width. Narrow places get beads between this width and about twice as much. Narrower places are left out. It must be at least half the diameter of the nozzle.", "Ancho de la línea más estrecha, en mm, como máximo el ancho normal. Las zonas estrechas llevan líneas de entre este ancho y cerca del doble. Las más estrechas se omiten. Debe ser al menos la mitad del diámetro de la boquilla."),
     ("Arc tolerance", "Tolerancia de los arcos"),
     ("Straight sides of the model become arcs where both are at most this far apart, in mm. It makes round parts round again. Bézier curves may be this far from the path too. Zero keeps the sides.", "Los lados rectos del modelo pasan a ser arcos si no se separan más que esto, en mm. Así las piezas redondas vuelven a ser redondas. Las curvas Bézier también pueden separarse esto del recorrido. Con cero se conservan los lados."),
     ("Infill pattern", "Patrón de relleno"),

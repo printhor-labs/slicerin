@@ -203,7 +203,7 @@ pub struct ProcessSettings {
     /// Where the walls start and end.
     pub seam: Seam,
     /// Width of the narrowest bead, in mm, but at most the usual width. Narrow places get beads between this width and
-    /// about twice as much. Narrower places are left out.
+    /// about twice as much. Narrower places are left out. It must be at least half the diameter of the nozzle.
     pub min_bead_width_mm: f64,
     /// Straight sides of the model become arcs where both are at most this far apart, in mm.
     /// It makes round parts round again. Bézier curves may be this far from the path too. Zero keeps the sides.
@@ -337,6 +337,8 @@ impl FdmSettings {
         let or_large = |value: f64| if value > SMALL { value } else { LARGE };
         let nozzle = or_large(machine.nozzle_diameter_mm);
         let highest = or_large(process.bead_width_mm).min(nozzle);
+        // A wider hole cannot draw the plastic out so thin. A wrong diameter has its own error.
+        let narrowest = if nozzle < LARGE { 0.5 * nozzle } else { SMALL };
         let hottest = 500.0;
         let count = |value: u32| f64::from(value);
         let checks = [
@@ -566,7 +568,7 @@ impl FdmSettings {
             (
                 "process.min_bead_width_mm",
                 process.min_bead_width_mm,
-                0.01,
+                narrowest,
                 100.0,
             ),
             (
@@ -709,6 +711,22 @@ mod tests {
         // Only the value that is wrong is reported.
         let narrow = wrong(|settings| settings.process.bead_width_mm = 0.0);
         assert_eq!(narrow, ["process.bead_width_mm"]);
+    }
+
+    #[test]
+    fn the_narrowest_bead_must_suit_the_nozzle() {
+        let with = |nozzle: f64, narrowest: f64| {
+            wrong(|settings| {
+                settings.machine.nozzle_diameter_mm = nozzle;
+                settings.process.min_bead_width_mm = narrowest;
+            })
+        };
+        assert_eq!(with(0.4, 0.2), [""; 0]);
+        assert_eq!(with(0.4, 0.19), ["process.min_bead_width_mm"]);
+        assert_eq!(with(0.8, 0.3), ["process.min_bead_width_mm"]);
+        assert_eq!(with(0.8, 0.4), [""; 0]);
+        // A wrong nozzle says nothing about the narrowest bead.
+        assert!(!with(0.0, 0.3).contains(&"process.min_bead_width_mm"));
     }
 
     #[test]

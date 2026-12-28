@@ -88,10 +88,11 @@ impl<'a> LayerPlanner<'a> {
     }
 
     pub fn layer(&self, index: usize) -> Result<LayerPlan, RegionError> {
-        let (layer, section) = (self.layers[index], &self.sections[index]);
+        let section = &self.sections[index];
         let bead = Bead {
             width: self.settings.process.bead_width_mm,
-            height: layer.height(),
+            // Not the difference of two heights, whose rounding could make a bead higher than wide.
+            height: self.settings.layer_heights().of(index),
         };
         let covered = self.covered(index)?;
         let parts = section.parts().iter().cloned().map(Region2::from);

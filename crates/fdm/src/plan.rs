@@ -416,7 +416,7 @@ mod tests {
 
     use slicerin_cam::monitor::{Evidence, Severity};
     use slicerin_kernel::Curve as _;
-    use slicerin_motion::{Statistics, verify};
+    use slicerin_motion::{Engagement, Statistics, verify};
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -934,6 +934,23 @@ mod tests {
 
         let result = planned(&boxes(&[blade]), &FdmSettings::default(), &());
         assert_eq!(result, Err(PlanError::Nothing { width: 0.45 }));
+    }
+
+    /// The difference of two heights is not exactly the height of a layer.
+    #[test]
+    fn beads_may_be_as_wide_as_high() {
+        let mut settings = FdmSettings::default();
+        settings.process.layer_height_mm = 0.2;
+        settings.process.first_layer_height_mm = 0.2;
+        settings.process.bead_width_mm = 0.2;
+        let program = planned(&cube(3.0), &settings, &()).unwrap();
+        for work in work(&program) {
+            let Engagement::Deposit { height, .. } = work.engagement else {
+                panic!("{work:?}");
+            };
+            assert_eq!(height, 0.2);
+        }
+        verify(&program, &settings.machine(), &Tolerance::default()).unwrap();
     }
 
     #[test]

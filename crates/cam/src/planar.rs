@@ -61,6 +61,12 @@ impl Layer {
 }
 
 impl LayerHeights {
+    /// The height of a layer, counted from zero, in mm. It is exactly the one that was asked for, while the
+    /// difference between both sides of a [`Layer`] is rounded.
+    pub fn of(&self, index: usize) -> f64 {
+        if index == 0 { self.first } else { self.other }
+    }
+
     /// The layers between two heights, from bottom to top.
     ///
     /// A layer exists if its middle is below `top`. So the height of the result differs
