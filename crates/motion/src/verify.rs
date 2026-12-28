@@ -694,7 +694,7 @@ fn find_problems<'a>(
                 _ => problems.push(Problem::WrongTool { step }),
             },
             Step::Event(event) => {
-                if let Err(value) = check_event(*event) {
+                if let Err(value) = check_event(event) {
                     problems.push(Problem::Event { step, value });
                 }
                 match (event, &machine.head) {
@@ -720,7 +720,7 @@ fn find_problems<'a>(
                         has_tool = true;
                     }
                     (Event::Turn(turn), Head::Spindle { blanks, swing, .. }) => {
-                        if blanks.iter().all(|blank| blank.turn != *turn) {
+                        if blanks.iter().all(|blank| blank.turn != **turn) {
                             problems.push(Problem::UnknownSide { step });
                         }
                         angles = turn.angles;
@@ -732,7 +732,7 @@ fn find_problems<'a>(
                         if let Some(position) = ways.find(|way| !area.contains(*way)) {
                             problems.push(Problem::OutOfReach { step, position });
                         }
-                        (stands, place) = (*turn, turn.in_machine(tool.as_ref()));
+                        (stands, place) = (**turn, turn.in_machine(tool.as_ref()));
                         let needed = turn.center.z + swing;
                         // Without a position, it is not known where the tool is.
                         let height = last.map_or(f64::NEG_INFINITY, |last| last.z);
@@ -753,7 +753,7 @@ fn find_problems<'a>(
                     }
                     _ => {}
                 }
-                nozzle.update(*event);
+                nozzle.update(event);
                 match event {
                     Event::Home => last = None,
                     Event::Retract | Event::Prime => {
@@ -1025,14 +1025,14 @@ fn simulate(
 }
 
 /// Returns the value if it is out of range.
-fn check_event(event: Event) -> Result<(), f64> {
-    let (value, largest) = match event {
+fn check_event(event: &Event) -> Result<(), f64> {
+    let (value, largest) = match *event {
         Event::Temperature { celsius, .. } => (celsius, 1000.0),
         Event::Fan(speed) => (speed, 1.0),
         Event::Dwell(seconds) => (seconds, 86_400.0),
         Event::Spindle(speed) => (speed, 1e6),
-        Event::Tool(tool) => (tool.length - tool.cutting_length, 1000.0),
-        Event::Turn(turn) => {
+        Event::Tool(ref tool) => (tool.length - tool.cutting_length, 1000.0),
+        Event::Turn(ref turn) => {
             let known = turn.angles.iter().flatten();
             (known.map(|angle| angle.abs()).fold(0.0, f64::max), 36_000.0)
         }
@@ -1055,12 +1055,12 @@ struct Nozzle {
 }
 
 impl Nozzle {
-    fn update(&mut self, event: Event) {
+    fn update(&mut self, event: &Event) {
         if let Event::Temperature {
             heater: Heater::Nozzle,
             celsius,
             wait,
-        } = event
+        } = *event
         {
             // Without waiting, it may already have cooled down, but not yet heated up.
             self.certain = if wait {
@@ -1096,7 +1096,7 @@ fn plan(
                 planner.run(&steps[first..index], machine, max_gap)?;
                 let rest = steps[index..].iter();
                 let leans = rest.map_while(|step| match step {
-                    Step::Lean(lean) => Some(*lean),
+                    Step::Lean(lean) => Some(**lean),
                     _ => None,
                 });
                 let leans: Vec<Lean> = leans.collect();
@@ -1118,7 +1118,7 @@ fn plan(
         planner.run(&steps[first..index], machine, max_gap)?;
         planner.wait(wait);
         if let Step::Event(Event::Turn(turn)) = step {
-            planner.stands = *turn;
+            planner.stands = **turn;
         }
         first = index + 1;
     }
@@ -1373,7 +1373,7 @@ mod tests {
     fn the_filament_must_be_ready() {
         let line = || work(Line::new(at(0.0, 0.0), at(9.0, 0.0)).into());
         let [retract, prime] =
-            [Event::Retract, Event::Prime].map(|event| move || Step::Event(event));
+            [Event::Retract, Event::Prime].map(|event| move || Step::Event(event.clone()));
         let filament = |step, retracted| Problem::Filament { step, retracted };
         let hot = || heat(200.0, true);
         assert_eq!(problems(vec![hot(), retract(), prime(), line()]), []);
@@ -1618,7 +1618,7 @@ mod tests {
             let slot = Line::new(at(-6.0, 20.0, -20.0), at(46.0, 20.0, -20.0));
             route.work(slot.into(), 20.0, engagement, Role::Rough);
             route.travel(at(46.0, 20.0, height), 50.0);
-            route.event(Event::Turn(sides[1]));
+            route.event(Event::Turn(Box::new(sides[1])));
             // From the front the slot is open, from 17 to 23 mm behind it.
             route.travel(at(20.0, 46.0, 5.0), 50.0);
             route.travel(at(20.0, 46.0, -10.0), 50.0);
@@ -1816,7 +1816,7 @@ mod tests {
                 },
                 steps: vec![
                     move_to([0.0, 0.0, 85.0], [0.0, 0.0, 80.0]),
-                    Step::Event(Event::Turn(turn)),
+                    Step::Event(Event::Turn(Box::new(turn))),
                     Step::Event(Event::Tool(tool)),
                     Step::Event(Event::Spindle(9000.0)),
                 ],
@@ -1833,12 +1833,12 @@ mod tests {
                 width: 6.0,
                 depth: 1.0,
             };
-            self.steps.push(Step::Lean(Lean {
+            self.steps.push(Step::Lean(Box::new(Lean {
                 motion: TableMotion::new(table, self.center, self.at, to),
                 counted: COUNTED,
                 seconds,
                 work: is_work.then_some((mill, Role::Finish)),
-            }));
+            })));
             self.at = to;
         }
 

@@ -6,9 +6,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Diagnostic;
 use slicerin_kernel::{Affine3, Curve, Line, Point2, Point3, Tolerance, Vec3};
-use slicerin_motion::{
-    Clock, Engagement, Event, Heater, Lean, Role, Step, Tool, Travel, Turn, Verified, Work,
-};
+use slicerin_motion::{Clock, Engagement, Event, Heater, Role, Step, Tool, Travel, Verified, Work};
 
 /// The line of a cutter is drawn with this share of its width, or it would hide the others.
 pub(crate) const PATH_SHARE: f64 = 0.12;
@@ -173,7 +171,7 @@ impl Preview {
         for (index, (step, end)) in program.steps.iter().zip(&timeline.ends).enumerate() {
             let start = std::mem::replace(&mut start, end.time);
             if let Step::Event(event) = step
-                && tools.update(*event)
+                && tools.update(event)
             {
                 preview.changes.push(Change {
                     movements: preview.movements.len() as u32,
@@ -242,11 +240,11 @@ impl Preview {
             }
             let (engagement, kind) = match step {
                 Step::Work(work) => (Some(work.engagement), kind(work.role)),
-                Step::Lean(Lean {
-                    work: Some((engagement, role)),
-                    ..
-                }) => (Some(*engagement), kind(*role)),
-                Step::Travel(_) | Step::Lean(_) | Step::Event(_) => (None, Self::TRAVEL),
+                Step::Lean(lean) => match lean.work {
+                    Some((engagement, role)) => (Some(engagement), kind(role)),
+                    None => (None, Self::TRAVEL),
+                },
+                Step::Travel(_) | Step::Event(_) => (None, Self::TRAVEL),
             };
             let pieces = points.len().saturating_sub(1) as f64;
             for (index, pair) in points.windows(2).enumerate() {
@@ -555,9 +553,9 @@ impl Preview {
 
 impl Tools {
     /// Returns whether something changed.
-    fn update(&mut self, event: Event) -> bool {
+    fn update(&mut self, event: &Event) -> bool {
         let before = *self;
-        match event {
+        match *event {
             Event::Temperature {
                 heater, celsius, ..
             } => match heater {
@@ -571,7 +569,7 @@ impl Tools {
             Event::Spindle(speed) => self.spindle_rpm = speed,
             Event::Coolant(is_on) => self.has_coolant = is_on,
             Event::Tool(tool) => self.tool = tool.number,
-            Event::Turn(Turn { angles, .. }) => self.angles = angles,
+            Event::Turn(ref turn) => self.angles = turn.angles,
             Event::Dwell(_) | Event::Home => {}
         }
         *self != before

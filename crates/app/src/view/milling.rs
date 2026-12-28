@@ -1,8 +1,10 @@
 //! The material and the tool of a milling program at the moment that the user looks at.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use slicerin_engine::{MaterialField, Moment, Point3, Remains, Removal, Rotation3, Vec3};
+use web_time::Instant;
 
 use super::render::{BeadOptions, Material, Shape};
 use super::tool::ToolShape;
@@ -78,8 +80,9 @@ impl Milling {
         Arc::ptr_eq(&self.sliced, sliced)
     }
 
-    /// Goes towards what the options show. Returns whether it is there; if not, the next frame goes on.
-    pub fn follow(&mut self, options: &BeadOptions) -> bool {
+    /// Goes towards what the options show, for about some time. Returns whether it is there; if not, the next frame goes
+    /// on.
+    pub fn follow(&mut self, options: &BeadOptions, time: Duration) -> bool {
         let preview = &self.sliced.preview;
         let layer = options.layers[1];
         let moment = options.moment.or_else(|| {
@@ -95,7 +98,11 @@ impl Milling {
         if self.shown == Some(moment) {
             return true;
         }
-        let is_there = self.removal.go_to(preview, moment);
+        let start = Instant::now();
+        let mut is_there = self.removal.go_to(preview, moment);
+        while !is_there && start.elapsed() < time {
+            is_there = self.removal.go_to(preview, moment);
+        }
         self.drawn.update(self.removal.material());
         self.shown = is_there.then_some(moment);
         is_there
@@ -172,7 +179,7 @@ mod tests {
             nozzle: None,
         };
         let mut volume_at = |options: &BeadOptions| {
-            while !milling.follow(options) {}
+            while !milling.follow(options, Duration::ZERO) {}
             let heights = milling.material().unwrap().heights;
             heights
                 .iter()
@@ -231,11 +238,11 @@ mod tests {
             moment: Some(preview.moment_at(0.5 * preview.clock.duration())),
             nozzle: None,
         };
-        while !milling.follow(&options) {}
+        while !milling.follow(&options, Duration::ZERO) {}
         let half = milling.surface();
         // A little later, most of it is still the same, and does not go to the graphics card again.
         options.moment = Some(preview.moment_at(0.5 * preview.clock.duration() + 0.5));
-        while !milling.follow(&options) {}
+        while !milling.follow(&options, Duration::ZERO) {}
         let later = milling.surface();
         let is_same = |shape: &&Shape| {
             half.iter()
@@ -245,5 +252,12 @@ mod tests {
         assert!(same > later.len() / 2, "{same} of {}", later.len());
         assert!(same < later.len());
         assert_eq!(milling.tool(options.moment.unwrap()).len(), 3);
+
+        // With more time, it needs fewer frames.
+        options.moment = None;
+        let mut slow = Milling::new(&sliced).unwrap();
+        assert!(!slow.follow(&options, Duration::ZERO));
+        let mut quick = Milling::new(&sliced).unwrap();
+        assert!(quick.follow(&options, Duration::from_secs(600)));
     }
 }

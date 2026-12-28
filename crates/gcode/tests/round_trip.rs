@@ -325,7 +325,9 @@ G1 X40 E0.29692 F2400
     assert_eq!(text, expected);
     let commands = parse(&text, DIAMETER).unwrap();
     let found = commands.iter().filter_map(|command| match command {
-        Command::Event(event @ (Event::Home | Event::Retract | Event::Prime)) => Some(*event),
+        Command::Event(event @ (Event::Home | Event::Retract | Event::Prime)) => {
+            Some(event.clone())
+        }
         _ => None,
     });
     assert!(found.eq(events));

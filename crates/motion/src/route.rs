@@ -47,7 +47,7 @@ impl Route {
     /// Moves all axes at once. The movement must start where the tool is.
     pub fn lean(&mut self, lean: Lean) {
         self.position = Some(lean.motion.position(1.0).tip);
-        self.steps.push(Step::Lean(lean));
+        self.steps.push(Step::Lean(Box::new(lean)));
     }
 
     /// Changes the state of the machine.

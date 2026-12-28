@@ -26,7 +26,9 @@ pub enum Step {
     /// Moves while it works.
     Work(Work),
     /// Moves all axes at once, so that the tool leans in another way at the end.
-    Lean(Lean),
+    ///
+    /// It is in a box, because it is much larger than the others and rare.
+    Lean(Box<Lean>),
     /// Changes the state of the machine.
     Event(Event),
 }
@@ -156,7 +158,7 @@ pub struct Profile {
 }
 
 /// A change in the state of the machine.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
     /// Sets the temperature of a heater.
@@ -190,7 +192,9 @@ pub enum Event {
     /// follow are the way of the tool as before, in the coordinates of the machine, which do not turn.
     ///
     /// If a head tilts the tool instead ([`Turn::tilt`]), all this is the same in the frame that tilts with it.
-    Turn(Turn),
+    ///
+    /// It is in a box for the same reason as [`Step::Lean`].
+    Turn(Box<Turn>),
 }
 
 /// A position of the rotary axes of a machine.
@@ -458,6 +462,16 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
     use super::*;
+
+    /// A print has millions of steps, and a browser has little memory.
+    #[test]
+    fn rare_steps_do_not_make_all_of_them_large() {
+        let [step, work] = [size_of::<Step>(), size_of::<Work>()];
+        assert!(
+            step <= work + size_of::<f64>(),
+            "{step} bytes, {work} for work"
+        );
+    }
 
     #[test]
     fn a_round_bead_is_a_cylinder() {

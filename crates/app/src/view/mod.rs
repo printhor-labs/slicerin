@@ -7,6 +7,7 @@ mod tool;
 mod turn;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use eframe::egui::{self, CursorIcon, PointerButton, Rect, Response, Sense, Ui, pos2, vec2};
 use eframe::egui_wgpu::RenderState;
@@ -326,7 +327,11 @@ impl View {
             self.milling = Milling::new(sliced);
         }
         let milling = self.milling.as_mut()?;
-        if options.shows_model && !milling.follow(&options) {
+        // Each frame is drawn as a whole, which takes long without a graphics card. Then it also does more work, so that
+        // the material does not need minutes.
+        let frame = ui.input(|input| input.unstable_dt);
+        let time = Duration::from_secs_f32((0.5 * frame).clamp(0.01, 0.1));
+        if options.shows_model && !milling.follow(&options, time) {
             ui.ctx().request_repaint();
         }
         let tool = options.moment.map(|moment| milling.tool(moment));

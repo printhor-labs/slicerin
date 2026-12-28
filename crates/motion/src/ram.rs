@@ -101,7 +101,7 @@ pub(crate) fn check(program: &Program, stock: &HeightField, problems: &mut Vec<P
                         .flat_map(|way| way.pivots(0.5 * CONTACT))
                         .collect();
                 }
-                stands = *turn;
+                stands = **turn;
                 back = turn.place().inverse().unwrap_or(Affine3::IDENTITY);
                 arm = stands.arm(tool.as_ref());
             }

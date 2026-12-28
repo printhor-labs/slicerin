@@ -78,8 +78,22 @@ jobs:
           fail-on-error: false
 
   test-wasm:
+    name: test-wasm (${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Together these are all packages with tests for wasm. One job for all of them takes too long.
+        include:
+          - group: kernel
+            packages: -p slicerin-kernel
+          - group: mill
+            packages: -p slicerin-mill
+          - group: tests
+            packages: -p slicerin-tests
+          - group: others
+            packages: -p slicerin-app -p slicerin-cam -p slicerin-cut -p slicerin-engine -p slicerin-fdm -p slicerin-formats -p slicerin-gcode -p slicerin-mcp -p slicerin-motion -p slicerin-reconstruct
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
@@ -88,7 +102,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen@0.2.130
-      - run: cargo test --locked -p slicerin-app -p slicerin-cam -p slicerin-cut -p slicerin-engine -p slicerin-fdm -p slicerin-formats -p slicerin-gcode -p slicerin-kernel -p slicerin-mcp -p slicerin-mill -p slicerin-motion -p slicerin-reconstruct -p slicerin-tests --target wasm32-unknown-unknown
+      - run: cargo test --locked ${{ matrix.packages }} --target wasm32-unknown-unknown
 
   # The time and memory of slicing in wasm must stay within the budgets of
   # docs/decisions/0008-performance.md, and for scans of 0013-point-clouds.md.

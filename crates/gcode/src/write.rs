@@ -326,7 +326,7 @@ pub fn write_with_lines(
             Step::Travel(travel) => writer.follow(&travel.curve, travel.speed, None),
             Step::Work(work) => writer.work(work),
             Step::Lean(lean) => writer.lean(lean),
-            Step::Event(event) => writer.event(*event),
+            Step::Event(event) => writer.event(event),
         }
         lines += count(&writer.text[before..]);
         ends.push(lines);
@@ -658,12 +658,12 @@ impl Writer {
     ///
     /// - [Klipper: G-codes](https://www.klipper3d.org/G-Codes.html)
     /// - [Marlin: M109](https://marlinfw.org/docs/gcode/M109.html)
-    fn event(&mut self, event: Event) {
+    fn event(&mut self, event: &Event) {
         if let Event::Tool(tool) = event {
-            self.tool = Some(tool);
-            self.place = self.stands.in_machine(Some(&tool));
+            self.tool = Some(*tool);
+            self.place = self.stands.in_machine(Some(tool));
         }
-        let line = match event {
+        let line = match *event {
             Event::Temperature {
                 heater,
                 celsius,
@@ -723,7 +723,7 @@ impl Writer {
                      and go on"
                 )
             }
-            Event::Turn(turn) => return self.turn(turn),
+            Event::Turn(ref turn) => return self.turn(**turn),
             Event::Retract => return self.move_filament(-1),
             Event::Prime => return self.move_filament(1),
         };

@@ -646,7 +646,7 @@ pub fn plan(
                     let up = Point3::new(place.x, place.y, turn_height);
                     way.route.travel(up, way.travel);
                 }
-                way.route.event(Event::Turn(side.turn));
+                way.route.event(Event::Turn(Box::new(side.turn)));
                 levels.push(side.parts.max().z);
                 if visits > 0 {
                     material.turn(index);
@@ -766,7 +766,7 @@ fn upright(way: &mut Way, material: &mut Material, first: &Side, height: f64) {
         way.route
             .travel(Point3::new(place.x, place.y, height), way.travel);
     }
-    way.route.event(Event::Turn(first.turn));
+    way.route.event(Event::Turn(Box::new(first.turn)));
     way.clearance = height;
     material.turn(0);
 }
@@ -802,7 +802,7 @@ fn room_for_head(
             Step::Event(Event::Turn(next)) => {
                 let ways = next.movements_from(Some(&turn), last, tool.as_ref(), tolerance);
                 places.extend(ways.iter().map(|way| way.axes(1.0).tip));
-                turn = *next;
+                turn = **next;
             }
             Step::Event(_) => {}
         }
@@ -1713,7 +1713,7 @@ mod tests {
         let plan = super::super::plan(&input, &settings, &()).unwrap();
         verify(&plan.program, &plan.machine, &TOLERANCE).unwrap();
         let events = plan.program.steps.iter().filter_map(|step| match step {
-            Step::Event(event) => Some(*event),
+            Step::Event(event) => Some(event.clone()),
             _ => None,
         });
         let events: Vec<Event> = events.collect();
