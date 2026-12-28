@@ -148,19 +148,11 @@ pub fn finish(
     };
     let size = bench.stock.size();
     let longest = size.x.max(size.y).max(size.z);
-    let degrees = [rotary.first_speed_deg_s, rotary.table_speed_deg_s];
     let leaning = Leaning {
         parts: Obstacles::new(bench.parts.iter().map(|solid| (solid, Vec3::ZERO))),
         holding: Obstacles::new(bench.holding.iter().map(|solid| (solid, Vec3::ZERO))),
         bounds: bench.all,
         step: (longest / MOST_SAMPLES).max(0.25),
-        speed: degrees.map(f64::to_radians),
-        acceleration: [rotary.acceleration_deg_s2.to_radians(); 2],
-        jerk: [settings
-            .machine
-            .controller
-            .planned_jerk(rotary.jerk_deg_s3)
-            .to_radians(); 2],
     };
     let seen = blanks.iter().zip(surfaces);
     let seen = seen.map(|(blank, field)| SeenFrom {
@@ -1068,13 +1060,14 @@ impl Planner<'_> {
         }
         let motion = self.motion(from, to);
         let limits = self.bench.settings.limits().speed;
+        let rotary = self.bench.settings.rotary_limits().speed;
         let go = motion.axes(1.0).tip - motion.axes(0.0).tip;
         let turn = [0, 1].map(|axis| (to.angles[axis] - from.angles[axis]).abs());
         let mut seconds = (go.x.abs() / limits.x)
             .max(go.y.abs() / limits.y)
             .max(go.z.abs() / limits.z)
-            .max(turn[0] / self.leaning.speed[0])
-            .max(turn[1] / self.leaning.speed[1]);
+            .max(turn[0] / rotary[0])
+            .max(turn[1] / rotary[1]);
         let mut engagement = None;
         if let Some((speed, role)) = work {
             let ball = [0.0, 1.0].map(|share| {

@@ -194,6 +194,15 @@ impl TiltingHead {
         turned.inverse()
     }
 
+    /// How the work itself is turned in the machine, compared with all angles at zero: only by the axes that the head
+    /// does not have.
+    pub fn turn_of_work(&self, table: &RotaryTable, angles: [f64; 2]) -> Rotation3 {
+        match self.axes {
+            HeadAxes::First => self.tilt(table, angles) * table.rotation(angles),
+            HeadAxes::All => Rotation3::IDENTITY,
+        }
+    }
+
     /// From a place of the tip in the frame that tilts with the head to where the linear axes are. These count the place
     /// of the tip as if the head were upright, so with all angles at zero both are the same.
     ///
@@ -406,6 +415,16 @@ impl TableMotion {
 
     fn pivot(&self) -> f64 {
         self.head.map_or(0.0, |head| head.pivot)
+    }
+
+    /// How the work itself is turned in the machine, compared with all angles at zero. What a head turns does not
+    /// count.
+    pub fn turn_of_work(&self, share: f64) -> Rotation3 {
+        let angles = self.position(share).angles;
+        self.head.map_or_else(
+            || self.table.rotation(angles),
+            |head| head.turn_of_work(&self.table, angles),
+        )
     }
 
     /// The tip and the direction of the tool as seen from the work, in its coordinates with all angles at zero.

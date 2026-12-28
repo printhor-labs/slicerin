@@ -16,7 +16,7 @@ use crate::document::ObjectId;
 use crate::operations::PlanId;
 use crate::recipe::{DimensionError, ScanJob};
 
-/// How many problems of a program are described. There may be one for each step.
+/// How many kinds of problems of a program are described.
 const DESCRIBED: usize = 5;
 
 /// Why a step of a recipe is not possible.
@@ -386,10 +386,35 @@ fn lines(problems: &[InvalidSetting]) -> String {
 }
 
 fn first(problems: &[Problem]) -> String {
-    let described = problems.iter().take(DESCRIBED);
-    let mut text = described.map(ToString::to_string).collect::<Vec<_>>();
-    if problems.len() > DESCRIBED {
-        text.push(format!("and {} more", problems.len() - DESCRIBED));
+    let mut text = Vec::new();
+    let mut known: Vec<&Problem> = Vec::new();
+    let mut count = 0;
+    for problem in problems {
+        let kind = std::mem::discriminant(problem);
+        let mut others = known.iter().rev();
+        let line = match others.find(|one| std::mem::discriminant(**one) == kind) {
+            None => problem.to_string(),
+            // The others of a kind usually follow from the first one, but each tool has its own length.
+            Some(_) => match problem {
+                Problem::Shaft { tool, needed, .. } => {
+                    format!(
+                        "the same for tool {tool}, whose cutting part needs at least {needed:.1} mm"
+                    )
+                }
+                Problem::Holder { tool, needed, .. } | Problem::Spindle { tool, needed, .. } => {
+                    format!("the same for tool {tool}, which needs at least {needed:.1} mm")
+                }
+                _ => continue,
+            },
+        };
+        known.push(problem);
+        count += 1;
+        if count <= DESCRIBED {
+            text.push(line);
+        }
+    }
+    if count > DESCRIBED {
+        text.push(format!("and {} more", count - DESCRIBED));
     }
     text.join("\n")
 }

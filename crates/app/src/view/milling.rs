@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use slicerin_engine::{MaterialField, Moment, Point3, Remains, Removal, Rotation3, Vec3};
+use eframe::egui::Color32;
+use slicerin_engine::{
+    MaterialField, Moment, Point3, Region, Remains, Removal, Rotation3, Turned, Vec3, Wanted,
+};
 use web_time::Instant;
 
 use super::render::{BeadOptions, Material, Shape};
@@ -17,6 +20,7 @@ pub struct Milling {
     sliced: Arc<Sliced>,
     removal: Removal,
     drawn: Drawn,
+    look: Look,
     /// The moment of what is drawn, if it is complete. Inside, `None` is the end of the program.
     shown: Option<Option<Moment>>,
     /// The last tool that was drawn, with its number.
@@ -30,34 +34,105 @@ enum Drawn {
     /// The surface in each cube of the material, and the material that it belongs to.
     Surface {
         of: MaterialField,
-        cubes: Vec<Arc<Vec<[Point3; 3]>>>,
+        cubes: Vec<Coloured>,
+        look: Look,
     },
 }
 
+/// The surface in a cube, one list for each colour.
+type Coloured = Vec<(Color32, Arc<Vec<[Point3; 3]>>)>;
+
+/// What the user wants to see of the material of a part that is turned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Look {
+    shows_outer: bool,
+    shows_difference: bool,
+}
+
+/// How many colours there are between a little and much material left over.
+const SHADES: u8 = 4;
+
+/// The surface in a cube, with colours that tell how it differs from the parts.
+fn coloured(field: &MaterialField, cube: usize, look: Look, wanted: Option<&Wanted>) -> Coloured {
+    let triangles = field.surface(cube);
+    let is_plain = look.shows_outer && !look.shows_difference;
+    let Some(wanted) = wanted.filter(|_| !is_plain) else {
+        let is_empty = triangles.is_empty();
+        let all = (theme::MATERIAL, Arc::new(triangles));
+        return if is_empty { Vec::new() } else { vec![all] };
+    };
+    let [right, little, much, hidden, deep] = theme::DIFFERENCE;
+    let (allowed, most) = (wanted.allowed(), wanted.much());
+    let color = |[a, b, c]: &[Point3; 3]| {
+        let middle = *a + ((*b - *a) + (*c - *a)) / 3.0;
+        let region = wanted.region(middle);
+        if region == Region::Outer {
+            return look.shows_outer.then_some(theme::MATERIAL);
+        }
+        if !look.shows_difference {
+            return Some(theme::MATERIAL);
+        }
+        let excess = wanted.distance(middle);
+        Some(if excess < -allowed {
+            deep
+        } else if excess <= allowed {
+            right
+        } else if region == Region::Hidden {
+            hidden
+        } else {
+            let share = ((excess - allowed) / (most - allowed)).clamp(0.0, 1.0);
+            let steps = f64::from(SHADES);
+            little.lerp_to_gamma(much, ((share * steps).round() / steps) as f32)
+        })
+    };
+    let mut found: Vec<(Color32, Vec<_>)> = Vec::new();
+    for triangle in triangles {
+        let Some(color) = color(&triangle) else {
+            continue;
+        };
+        match found.iter_mut().find(|(known, _)| *known == color) {
+            Some((_, list)) => list.push(triangle),
+            None => found.push((color, vec![triangle])),
+        }
+    }
+    let found = found.into_iter();
+    found.map(|(color, list)| (color, Arc::new(list))).collect()
+}
+
 impl Drawn {
-    fn new(material: &Remains) -> Self {
+    fn new(material: &Remains, look: Look, wanted: Option<&Wanted>) -> Self {
         match material {
             Remains::Lines(field) => Self::Heights(Arc::new(field.heights().to_vec())),
             Remains::Field(field) => Self::Surface {
                 of: field.clone(),
                 cubes: (0..field.cubes())
-                    .map(|cube| Arc::new(field.surface(cube)))
+                    .map(|cube| coloured(field, cube, look, wanted))
                     .collect(),
+                look,
             },
         }
     }
 
     /// Follows the material. Only the cubes that changed get a new surface.
-    fn update(&mut self, material: &Remains) {
-        if let (Self::Surface { of, cubes }, Remains::Field(field)) = (&mut *self, material) {
+    fn update(&mut self, material: &Remains, look: Look, wanted: Option<&Wanted>) {
+        if let (
+            Self::Surface {
+                of,
+                cubes,
+                look: old,
+            },
+            Remains::Field(field),
+        ) = (&mut *self, material)
+            && *old == look
+        {
             for (cube, triangles) in cubes.iter_mut().enumerate() {
                 if field.has_changed(of, cube) {
-                    *triangles = Arc::new(field.surface(cube));
+                    *triangles = coloured(field, cube, look, wanted);
                 }
             }
             *of = field.clone();
         } else {
-            *self = Self::new(material);
+            *self = Self::new(material, look, wanted);
         }
     }
 }
@@ -66,8 +141,13 @@ impl Milling {
     /// The material before the program, or `None` if nothing is milled.
     pub fn new(sliced: &Arc<Sliced>) -> Option<Self> {
         let removal = Removal::new(&sliced.preview)?;
+        let look = Look {
+            shows_outer: true,
+            shows_difference: false,
+        };
         Some(Self {
-            drawn: Drawn::new(removal.material()),
+            drawn: Drawn::new(removal.material(), look, None),
+            look,
             sliced: Arc::clone(sliced),
             removal,
             shown: None,
@@ -95,15 +175,21 @@ impl Milling {
                 ..Moment::default()
             })
         });
-        if self.shown == Some(moment) {
+        let look = Look {
+            shows_outer: options.shows_outer,
+            shows_difference: options.shows_difference,
+        };
+        if self.shown == Some(moment) && self.look == look {
             return true;
         }
+        self.look = look;
         let start = Instant::now();
         let mut is_there = self.removal.go_to(preview, moment);
         while !is_there && start.elapsed() < time {
             is_there = self.removal.go_to(preview, moment);
         }
-        self.drawn.update(self.removal.material());
+        let wanted = preview.turned.as_ref().and_then(Turned::wanted);
+        self.drawn.update(self.removal.material(), look, wanted);
         self.shown = is_there.then_some(moment);
         is_there
     }
@@ -123,12 +209,11 @@ impl Milling {
         let Drawn::Surface { cubes, .. } = &self.drawn else {
             return Vec::new();
         };
-        let cubes = cubes.iter().filter(|triangles| !triangles.is_empty());
-        let shapes = cubes.map(|triangles| Shape {
+        let shapes = cubes.iter().flatten().map(|(color, triangles)| Shape {
             triangles: Arc::clone(triangles),
             place: Point3::ORIGIN,
             rotation: Rotation3::IDENTITY,
-            color: theme::MATERIAL,
+            color: *color,
         });
         shapes.collect()
     }
@@ -154,7 +239,7 @@ impl Milling {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use slicerin_engine::{Profile, RotaryAxes};
+    use slicerin_engine::{FinishPattern, Profile, RotaryAxes, RotaryPlace};
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -202,6 +287,55 @@ mod tests {
         assert_eq!(tool.len(), 3);
         assert_eq!(Some(tool[0].place), preview.position(middle));
         assert_eq!(tool[0].rotation, Rotation3::IDENTITY);
+    }
+
+    /// Only what the machine really turns may turn in the scene.
+    #[test]
+    fn the_axes_turn_what_carries_them() {
+        for place in [
+            RotaryPlace::Table,
+            RotaryPlace::HeadAndTable,
+            RotaryPlace::Head,
+        ] {
+            let mut job = crate::job::tests::job();
+            let settings = &mut job.file.settings;
+            settings.profile = Profile::Mill;
+            let mill = &mut settings.mill;
+            (mill.rotary.axes, mill.rotary.place) = (RotaryAxes::Ac, place);
+            // The ball goes around the part while the axes turn, so all of them are needed.
+            mill.process.finish = FinishPattern::Leaning;
+            mill.finisher.corner_radius_mm = mill.finisher.diameter_mm / 2.0;
+            mill.machine.max_height_mm = 600.0;
+            (mill.machine.bed_width_mm, mill.machine.bed_depth_mm) = (900.0, 900.0);
+            (mill.cutter.cutting_length_mm, mill.cutter.length_mm) = (40.0, 80.0);
+            (mill.finisher.cutting_length_mm, mill.finisher.length_mm) = (40.0, 80.0);
+            let sliced = crate::job::slice(&job, &()).unwrap();
+            assert_eq!(sliced.summary.problem, None, "{place:?}");
+            let preview = &sliced.preview;
+            let turned = preview.turned.as_ref().unwrap();
+            let (mut spindle, mut table, mut work) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for index in 0..200 {
+                let time = preview.clock.duration() * f64::from(index) / 200.0;
+                let moment = preview.moment_at(time);
+                let place = turned.place(moment);
+                let axis = place * turned.axis(moment);
+                spindle = spindle.max((axis - Vec3::Z).norm());
+                table = table.max((place * Vec3::Z - Vec3::Z).norm());
+                work = work.max((place * Vec3::X - Vec3::X).norm());
+            }
+            // Between both ends of a piece, places and directions are only nearly right.
+            let (still, turns) = (2e-3, 0.5);
+            let found = format!("{place:?}: {spindle} {table} {work}");
+            match place {
+                RotaryPlace::Table => assert!(spindle < still && table > turns, "{found}"),
+                RotaryPlace::HeadAndTable => {
+                    assert!(spindle > turns && table < still && work > turns, "{found}");
+                }
+                RotaryPlace::Head => {
+                    assert!(spindle > turns && table < still && work < still, "{found}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -259,5 +393,121 @@ mod tests {
         assert!(!slow.follow(&options, Duration::ZERO));
         let mut quick = Milling::new(&sliced).unwrap();
         assert!(quick.follow(&options, Duration::from_secs(600)));
+    }
+
+    /// A job of a machine with a cradle and a table. The opening of the part is only reached from the side.
+    fn turned_job() -> crate::job::Job {
+        let mut job = crate::job::tests::job_of(include_bytes!("../../../../fixtures/gate.stl"));
+        let settings = &mut job.file.settings;
+        settings.profile = Profile::Mill;
+        let mill = &mut settings.mill;
+        mill.rotary.axes = RotaryAxes::Ac;
+        mill.machine.max_height_mm = 600.0;
+        (mill.machine.bed_width_mm, mill.machine.bed_depth_mm) = (900.0, 900.0);
+        (mill.cutter.cutting_length_mm, mill.cutter.length_mm) = (40.0, 80.0);
+        (mill.finisher.cutting_length_mm, mill.finisher.length_mm) = (40.0, 80.0);
+        job
+    }
+
+    #[test]
+    fn the_axes_turn_as_fast_as_they_can_and_never_jump() {
+        const TICK: f64 = 0.02;
+        for place in [
+            RotaryPlace::Table,
+            RotaryPlace::HeadAndTable,
+            RotaryPlace::Head,
+        ] {
+            let mut job = turned_job();
+            job.file.settings.mill.rotary.place = place;
+            let rotary = job.file.settings.mill.rotary.clone();
+            let sliced = crate::job::slice(&job, &()).unwrap();
+            assert_eq!(sliced.summary.problem, None, "{place:?}");
+            let preview = &sliced.preview;
+            let turned = preview.turned.as_ref().unwrap();
+            let turning = (0..preview.movements.len()).filter(|index| preview.is_turning(*index));
+            let turning: Vec<usize> = turning.collect();
+            assert!(!turning.is_empty(), "{place:?}");
+            let fastest = [rotary.first_speed_deg_s, 0.0, rotary.table_speed_deg_s];
+            for index in turning {
+                let movement = preview.movements[index];
+                let count = ((movement.end - movement.start) / TICK).ceil();
+                let at = |tick: u32| {
+                    movement.start + (movement.end - movement.start) * f64::from(tick) / count
+                };
+                let state = |tick: u32| {
+                    let time = at(tick);
+                    let moment = preview.moment_at(time);
+                    let place = turned.place(moment);
+                    let tip = place * preview.position(moment).unwrap();
+                    (
+                        tip,
+                        place * turned.axis(moment),
+                        place * Vec3::X,
+                        place * Vec3::Z,
+                    )
+                };
+                let most = TICK * (fastest[0] + fastest[2]).to_radians();
+                for tick in 1..count as u32 {
+                    let (before, now) = (state(tick - 1), state(tick));
+                    assert!((now.1 - before.1).norm() < 1.2 * most, "{place:?}");
+                    assert!((now.2 - before.2).norm() < 1.2 * most, "{place:?}");
+                    assert!((now.3 - before.3).norm() < 1.2 * most, "{place:?}");
+                    // A tip that is 500 mm away from the axes would be this fast.
+                    assert!(now.0.distance(before.0) < 500.0 * most, "{place:?}");
+                }
+                // The angles that the user reads go on too.
+                let middle = preview.tools_at(at(count as u32 / 2)).angles;
+                let end = preview.tools_at(movement.end).angles;
+                assert_ne!(middle, end, "{place:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn colours_compare_a_turned_part_with_the_material() {
+        let sliced = Arc::new(crate::job::slice(&turned_job(), &()).unwrap());
+        assert_eq!(sliced.summary.problem, None);
+        let preview = &sliced.preview;
+        let mut milling = Milling::new(&sliced).unwrap();
+        let mut look_at = |shows_outer, shows_difference, moment| {
+            let options = BeadOptions {
+                layers: [0, preview.layers.len() - 1],
+                by_speed: false,
+                speeds: [0.0, 1.0],
+                travels: false,
+                shows_model: true,
+                shows_outer,
+                shows_difference,
+                moment,
+                nozzle: None,
+            };
+            while !milling.follow(&options, Duration::ZERO) {}
+            let mut found: Vec<(Color32, usize)> = Vec::new();
+            for shape in milling.surface() {
+                let count = shape.triangles.len();
+                match found.iter_mut().find(|(color, _)| *color == shape.color) {
+                    Some((_, sum)) => *sum += count,
+                    None => found.push((shape.color, count)),
+                }
+            }
+            found
+        };
+        let all = |found: &[(Color32, usize)]| found.iter().map(|(_, count)| count).sum::<usize>();
+        let of = |found: &[(Color32, usize)], wanted: Color32| {
+            let one = found.iter().find(|(color, _)| *color == wanted);
+            one.map_or(0, |(_, count)| *count)
+        };
+        let [right, _, much, _, deep] = theme::DIFFERENCE;
+        let whole = look_at(true, false, None);
+        assert_eq!(whole.len(), 1);
+        // What holds the part is around it.
+        assert!(all(&look_at(false, false, None)) < all(&whole));
+        let end = look_at(false, true, None);
+        assert!(2 * of(&end, right) > all(&end), "{end:?}");
+        assert!(20 * of(&end, deep) < all(&end), "{end:?}");
+        let start = look_at(true, true, Some(Moment::default()));
+        assert!(of(&start, much) > of(&start, right), "{start:?}");
+        // Back to the end, it is the same.
+        assert_eq!(look_at(false, true, None), end);
     }
 }

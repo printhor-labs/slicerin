@@ -1,12 +1,14 @@
 //! How the material changes while a milling program runs, to draw it.
 
 use slicerin_kernel::{
-    Bounds3, Cutter, HeightField, MaterialField, Point3, ToolBody, ToolMotion, ToolPose, Vec3,
+    Affine3, Bounds3, Cutter, HeightField, MaterialField, Point3, Rotation3, ToolBody, ToolMotion,
+    ToolPose, Vec3,
 };
 use slicerin_motion::{Event, Step, Tool, Verified};
 
 use crate::session::Plan;
 use crate::view::{Moment, Preview};
+use crate::wanted::Wanted;
 
 /// How much is at most looked at in one call of [`Removal::go_to`], in lines of a [`HeightField`]. This takes some
 /// hundredths of a second in a browser.
@@ -15,11 +17,20 @@ const LINES_AT_ONCE: f64 = 3e6;
 /// A sample of a [`MaterialField`] takes as long as this many lines.
 const SAMPLE: f64 = 6.0;
 
+/// What is thinner than this is not drawn, in mm.
+const FILM: f64 = 0.01;
+
 /// The most states of the material that are kept to go back.
 const MOST_STATES: f64 = 48.0;
 
 /// The most samples along the longest side of a [`MaterialField`] that is drawn.
 const MOST_SAMPLES: f64 = 110.0;
+
+/// The distance between two samples of a [`MaterialField`] that is drawn, in mm.
+pub(crate) fn step_of(stock: Bounds3) -> f64 {
+    let size = stock.size();
+    size.x.max(size.y).max(size.z) / MOST_SAMPLES
+}
 
 /// The tools of a program.
 pub(crate) fn tools_of(verified: &Verified) -> Vec<Tool> {
@@ -81,19 +92,52 @@ pub struct Turned {
     tools: Vec<Tool>,
     /// The direction from the tip to the spindle at the start and at the end of each piece: six numbers.
     axes: Vec<f32>,
+    /// The point about which the machine turns the part.
+    center: Point3,
+    /// How it does so, for each piece where this changes.
+    turns: Vec<Turning>,
+    wanted: Option<Wanted>,
 }
+
+/// How a machine turns the part during a piece. It stays at the end of it until the next one of these.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Turning {
+    pub piece: u32,
+    pub from: Rotation3,
+    pub to: Rotation3,
+}
+
+/// How many numbers describe a [`Turning`] in a list.
+const TURNING: usize = 9;
 
 impl Turned {
     /// `None` if nothing is milled.
-    pub(crate) fn new(verified: &Verified, plan: &Plan, axes: Vec<f32>) -> Option<Self> {
+    pub(crate) fn new(
+        verified: &Verified,
+        plan: &Plan,
+        axes: Vec<f32>,
+        (center, turns): (Point3, Vec<Turning>),
+    ) -> Option<Self> {
         let up = Vec3::Z * plan.lift;
         let stock = plan.stock?;
         Some(Self {
+            wanted: Wanted::new(verified, plan, stock),
             stock: Bounds3::from_point(stock.min() + up)
                 .union(Bounds3::from_point(stock.max() + up)),
             tools: tools_of(verified),
             axes,
+            center: center + up,
+            turns,
         })
+    }
+
+    /// What there should be in the end, to compare the material with it.
+    pub fn wanted(&self) -> Option<&Wanted> {
+        self.wanted.as_ref()
+    }
+
+    pub(crate) fn wanted_mut(&mut self) -> Option<&mut Wanted> {
+        self.wanted.as_mut()
     }
 
     /// The tool with a number.
@@ -118,22 +162,64 @@ impl Turned {
         between(from, to, moment.share.into())
     }
 
+    /// From the coordinates of the preview to where the machine has the part at a moment. Only the axes below the part
+    /// turn it. With this, the tool points where the spindle really does: always up, unless the head tilts.
+    pub fn place(&self, moment: Moment) -> Affine3 {
+        let next = self
+            .turns
+            .partition_point(|turn| turn.piece <= moment.piece);
+        let Some(turn) = next.checked_sub(1).map(|index| self.turns[index]) else {
+            return Affine3::IDENTITY;
+        };
+        let share = if turn.piece == moment.piece {
+            moment.share.into()
+        } else {
+            1.0
+        };
+        Affine3::rotation_about(self.center, turned_between(turn.from, turn.to, share))
+    }
+
     /// Everything as two lists of numbers, to send it to another thread.
     pub fn to_lists(&self) -> (Vec<f64>, Vec<f32>) {
         let (min, max) = (self.stock.min(), self.stock.max());
         let mut numbers = vec![min.x, min.y, min.z, max.x, max.y, max.z];
+        numbers.extend([self.center.x, self.center.y, self.center.z]);
+        numbers.extend([self.tools.len() as f64, self.turns.len() as f64]);
         numbers.extend(tools_to_list(&self.tools));
-        (numbers, self.axes.clone())
+        numbers.extend(self.turns.iter().flat_map(|turn| -> [f64; TURNING] {
+            let ([a, b, c, d], [e, f, g, h]) = (turn.from.quaternion(), turn.to.quaternion());
+            [f64::from(turn.piece), a, b, c, d, e, f, g, h]
+        }));
+        let mut values = self.axes.clone();
+        if let Some(wanted) = &self.wanted {
+            wanted.write(&mut numbers, &mut values);
+        }
+        (numbers, values)
     }
 
     /// What [`to_lists`](Self::to_lists) wrote, or `None` for anything else.
-    pub fn from_lists(numbers: &[f64], axes: &[f32]) -> Option<Self> {
-        let (&[x, y, z, right, back, top], tools) = numbers.split_first_chunk::<6>()?;
+    pub fn from_lists(numbers: &[f64], values: &[f32]) -> Option<Self> {
+        let (&[x, y, z, right, back, top, u, v, w, count, turned], rest) =
+            numbers.split_first_chunk::<11>()?;
+        let (tools, turns) = rest.split_at_checked((count as usize).checked_mul(TOOL)?)?;
+        let (turns, wanted) = turns.split_at_checked((turned as usize).checked_mul(TURNING)?)?;
+        let (axes, wanted) = Wanted::read(wanted, values)?;
+        let (turns, _) = turns.as_chunks::<TURNING>();
+        let turns = turns.iter().map(|&[piece, a, b, c, d, e, f, g, h]| {
+            Some(Turning {
+                piece: piece as u32,
+                from: Rotation3::from_quaternion([a, b, c, d])?,
+                to: Rotation3::from_quaternion([e, f, g, h])?,
+            })
+        });
         let corners = [Point3::new(x, y, z), Point3::new(right, back, top)];
         Some(Self {
             stock: Bounds3::from_points(corners)?,
             tools: tools_from_list(tools)?,
             axes: axes.to_vec(),
+            center: Point3::new(u, v, w),
+            turns: turns.collect::<Option<_>>()?,
+            wanted,
         })
     }
 }
@@ -142,6 +228,20 @@ impl Turned {
 fn between(from: Vec3, to: Vec3, share: f64) -> Vec3 {
     let axis = from + (to - from) * share;
     axis.normalized().unwrap_or(from)
+}
+
+/// A rotation between two that are close to each other.
+///
+/// # References
+///
+/// - [Slerp](https://en.wikipedia.org/wiki/Slerp), of which this is the usual approximation for small angles
+fn turned_between(from: Rotation3, to: Rotation3, share: f64) -> Rotation3 {
+    let (a, b) = (from.quaternion(), to.quaternion());
+    let product: f64 = a.iter().zip(b).map(|(a, b)| a * b).sum();
+    // Both signs are the same rotation.
+    let sign = if product < 0.0 { -1.0 } else { 1.0 };
+    let mixed = [0, 1, 2, 3].map(|i| a[i] + (sign * b[i] - a[i]) * share);
+    Rotation3::from_quaternion(mixed).unwrap_or(to)
 }
 
 /// The material at some moment.
@@ -208,12 +308,12 @@ impl Removal {
             }
             (None, Some(turned)) => {
                 let (min, max) = (turned.stock.min(), turned.stock.max());
-                let size = max - min;
-                let step = size.x.max(size.y).max(size.z) / MOST_SAMPLES;
+                let step = step_of(turned.stock);
                 let outside = |place: Point3| {
                     let (low, high) = (min - place, place - max);
                     let sides = [low.x, low.y, low.z, high.x, high.y, high.z];
-                    sides.into_iter().fold(f64::NEG_INFINITY, f64::max)
+                    // Where a cutter went down to a side of the material, no film may remain.
+                    sides.into_iter().fold(f64::NEG_INFINITY, f64::max) + FILM
                 };
                 let field = MaterialField::new(turned.stock, step, outside)?;
                 (Remains::Field(field), None)

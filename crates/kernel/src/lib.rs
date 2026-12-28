@@ -79,9 +79,9 @@ pub use kinematics::{
 };
 pub use morphology::{
     Approximated, Bite, Ceiling, Contact, CurveOffset, Cutter, CutterSurface, Deformation,
-    EdgeKind, FaceSpot, Finish, Footprint, HeightField, Join, Lattice, LatticeKind, MaterialField,
-    Obstacles, SeenFrom, SharpLine, Sheet, SolidFace, Sweep, Thread, ToolBody, ToolMotion,
-    ToolPose,
+    DistanceGrid, EdgeKind, FaceSpot, Finish, Footprint, HeightField, Join, Lattice, LatticeKind,
+    MaterialField, Obstacles, SeenFrom, SharpLine, Sheet, SolidFace, Sweep, Thread, ToolBody,
+    ToolMotion, ToolPose,
 };
 pub use numeric::{Exact, Interval, Orientation};
 pub use primitives::{

@@ -61,6 +61,7 @@ impl Viewer {
                 summary: Summary {
                     plan: plan.summary,
                     report: plan.report,
+                    problem: None,
                 },
                 preview: plan.preview,
                 occurrences: plan.occurrences,

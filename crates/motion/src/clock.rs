@@ -32,6 +32,18 @@ pub struct Timeline {
     pub clock: Clock,
     /// The end of each step. Each one starts where the previous one ends.
     pub ends: Vec<Instant>,
+    /// How the rotary axes turn while nothing else happens, in order.
+    pub slews: Vec<Slew>,
+}
+
+/// How the rotary axes go to another position.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Slew {
+    /// The number of the step.
+    pub step: usize,
+    /// The motion since the start of the step. Its distance is not a length but the share of the way that is done,
+    /// from 0 to 1.
+    pub clock: Clock,
 }
 
 impl Clock {

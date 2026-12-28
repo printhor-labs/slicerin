@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::settings::{Controller, InvalidSetting, check};
 use slicerin_kernel::{Cutter, HeadAxes, MotionLimits, Point3, RotaryAxis, RotaryTable, Vec3};
-use slicerin_motion::{Counted, Nose, Ram, Tilt, Tool, Turn};
+use slicerin_motion::{Counted, Nose, Ram, RotaryLimits, Tilt, Tool, Turn, TurnedAxes};
 
 /// Everything that milling depends on, apart from the part.
 ///
@@ -464,9 +464,11 @@ impl RotarySettings {
         };
         Some(Turn {
             angles: self.counted().map(|counted| counted.map(written)),
-            tilt: self.head().map(|axes| Tilt {
+            axes: Some(TurnedAxes {
                 table: *table,
                 angles,
+            }),
+            tilt: self.head().map(|axes| Tilt {
                 axes,
                 to_holder: self.pivot_mm,
                 ram: self.ram(),
@@ -685,6 +687,16 @@ impl MillSettings {
             ("mill.process.lead_angle_deg", process.lead_angle_deg, 0.0, 45.0),
         ];
         check(checks)
+    }
+
+    pub(crate) fn rotary_limits(&self) -> RotaryLimits {
+        let rotary = &self.rotary;
+        let jerk = self.machine.controller.planned_jerk(rotary.jerk_deg_s3);
+        RotaryLimits {
+            speed: [rotary.first_speed_deg_s, rotary.table_speed_deg_s].map(f64::to_radians),
+            acceleration: [rotary.acceleration_deg_s2.to_radians(); 2],
+            jerk: [jerk.to_radians(); 2],
+        }
     }
 
     pub(crate) fn limits(&self) -> MotionLimits {

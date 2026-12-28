@@ -721,6 +721,105 @@ fn the_interface_speaks_spanish() {
     assert!(user.sees("bad.stl: no se puede leer el archivo STL"));
 }
 
+/// The texts and controls that cover each other. The window must be so high that nothing scrolls.
+fn overlaps(user: &User) -> Vec<String> {
+    use eframe::egui::accesskit::Role;
+    let mut found = Vec::new();
+    let mut pending = vec![user.harness.root()];
+    while let Some(node) = pending.pop() {
+        let own = node.accesskit_node();
+        let is_seen = matches!(
+            own.role(),
+            Role::Label
+                | Role::Heading
+                | Role::Button
+                | Role::ComboBox
+                | Role::SpinButton
+                | Role::CheckBox
+                | Role::TextInput
+        );
+        if is_seen && node.rect().is_positive() {
+            // Two that only touch are fine.
+            let name = own.label().or(own.value()).unwrap_or_default();
+            found.push((node.rect().shrink(1.0), format!("{:?} {name}", own.role())));
+        } else {
+            pending.extend(node.children());
+        }
+    }
+    let mut overlaps = Vec::new();
+    for (index, (rect, name)) in found.iter().enumerate() {
+        for (other, other_name) in &found[index + 1..] {
+            if rect.intersects(*other) {
+                overlaps.push(format!("{name} {rect} / {other_name} {other}"));
+            }
+        }
+    }
+    overlaps
+}
+
+#[test]
+fn no_text_covers_another() {
+    let mut all = Vec::new();
+    for (tag, width) in [("es", 1200.0), ("en", 1200.0), ("es", 360.0), ("en", 360.0)] {
+        let mut user = User::with_language(tag);
+        user.asked.borrow_mut().has_camera = width < 400.0;
+        user.harness.set_size(vec2(width, 9000.0));
+        user.harness.run();
+        user.open(&[("step.stl", STEP)]);
+        let texts = |texts: [&'static str; 2]| texts[usize::from(tag == "en")];
+        for (profile, pages) in [
+            (
+                ["Impresión 3D", "3D printing"],
+                [["Filamento", "Filament"], ["Proceso", "Process"]],
+            ),
+            (
+                ["Corte láser", "Laser cutting"],
+                [["Plancha", "Sheet"], ["Proceso", "Process"]],
+            ),
+            (
+                ["Fresado", "Milling"],
+                [["Herramientas", "Tools"], ["Proceso", "Process"]],
+            ),
+        ] {
+            let role = eframe::egui::accesskit::Role::Button;
+            let go = |user: &mut User, name: &str| {
+                let tab = user.harness.get_all_by_role_and_label(role, name).next();
+                tab.unwrap().click();
+                user.harness.run();
+            };
+            let mut look = |user: &User, page: &str| {
+                let found = overlaps(user).into_iter();
+                all.extend(found.map(|one| format!("{tag} {width} {} {page}: {one}", profile[1])));
+            };
+            look(&user, "Model");
+            go(&mut user, texts(["Máquina", "Machine"]));
+            go(&mut user, texts(profile));
+            look(&user, "Machine");
+            for page in pages {
+                go(&mut user, texts(page));
+                look(&user, page[1]);
+            }
+            let is_print = profile[1] == "3D printing";
+            let [tab, start] = if is_print {
+                [["Laminar", "Slice"]; 2]
+            } else {
+                [
+                    ["Recorrido", "Path"],
+                    ["Calcular el recorrido", "Calculate the path"],
+                ]
+            };
+            go(&mut user, texts(tab));
+            look(&user, "Result before");
+            let button = user.harness.get_all_by_role_and_label(role, texts(start));
+            button.last().unwrap().click();
+            user.harness.run();
+            user.finish_job();
+            look(&user, "Result");
+        }
+    }
+    assert!(all.is_empty(), "{}", all.join("\n"));
+}
+
 #[test]
 fn a_new_version_does_not_take_the_work_away() {
     let mut user = User::new();
@@ -829,8 +928,12 @@ fn an_error_of_milling_says_what_to_do_and_can_be_copied() {
     user.click("Path");
     user.click("Calculate the path");
     let job = user.asked.borrow().jobs.last().unwrap().clone();
-    let error = slice(&job, &()).unwrap_err();
-    user.hear(Message::Job(job.run, JobEvent::Failed(error.to_string())));
+    let sliced = slice(&job, &()).unwrap();
+    assert!(sliced.gcode.is_empty() && !sliced.preview.is_empty());
+    user.hear(Message::Job(job.run, JobEvent::Done(Box::new(sliced))));
+    // The path is there up to where it fails, but no G-code.
+    assert!(user.sees("The path is not safe") && user.sees("Play"));
+    assert!(!user.sees("Download G-code") && !user.sees("Removed material"));
     assert!(user.sees("it sticks 35.0 mm out of its holder"));
     assert!(user.sees("it needs at least 40.2 mm"));
     user.harness.get_by_label("Copy").click();

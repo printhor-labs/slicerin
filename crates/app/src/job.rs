@@ -92,7 +92,7 @@ pub struct Sliced {
     pub preview: Preview,
     /// All its diagnostics, one by one.
     pub occurrences: Vec<Occurrence>,
-    /// The text for the machine.
+    /// The text for the machine. Empty if the program is not safe.
     pub gcode: Vec<u8>,
 }
 
@@ -103,6 +103,9 @@ pub struct Summary {
     pub plan: PlanSummary,
     /// What it needs.
     pub report: Report,
+    /// Why the program is not safe. Then the result ends before the first step that is wrong, only to look at it, and
+    /// there is no G-code.
+    pub problem: Option<String>,
 }
 
 /// What a run says.
@@ -134,7 +137,7 @@ pub trait JobRunner {
     fn cancel(&mut self);
 }
 
-/// Does a job.
+/// Does a job. The result of a program that is not safe has a [`problem`](Summary::problem).
 pub fn slice(job: &Job, monitor: &dyn Monitor) -> Result<Sliced, OperationError> {
     let mut session = open(job, monitor)?;
     let [planning, writing] = halves(&session, monitor);
@@ -226,13 +229,32 @@ fn write(
     plan: PlanSummary,
     monitor: &dyn Monitor,
 ) -> Result<Sliced, OperationError> {
-    let (Gcode { text, report }, preview) = session.write_watched(plan.plan, monitor)?;
+    /// The share of the verification. The rest is only needed to show where a program fails.
+    const VERIFIED: f64 = 0.8;
+    let [verifying, showing] =
+        [[0.0, VERIFIED], [VERIFIED, 1.0]].map(|range| Portion::new(monitor, range));
+    let (report, preview, gcode, problem) = match session.write_watched(plan.plan, &verifying) {
+        Ok((Gcode { text, report }, preview)) => (report, preview, text, None),
+        Err(OperationError::Unsafe(problems)) => {
+            let shown = session.preview_until_problem(plan.plan, &problems, &showing)?;
+            let error = OperationError::Unsafe(problems);
+            let Some((report, preview)) = shown else {
+                return Err(error);
+            };
+            (report, preview, String::new(), Some(error.to_string()))
+        }
+        Err(error) => return Err(error),
+    };
     let occurrences = session.occurrences(plan.plan)?.to_vec();
     Ok(Sliced {
         occurrences,
-        summary: Summary { plan, report },
+        summary: Summary {
+            plan,
+            report,
+            problem,
+        },
         preview,
-        gcode: text.into_bytes(),
+        gcode: gcode.into_bytes(),
     })
 }
 
@@ -340,7 +362,10 @@ pub(crate) mod tests {
 
     /// A part with many layers.
     pub(crate) fn job() -> Job {
-        let model = include_bytes!("../../../fixtures/step.stl");
+        job_of(include_bytes!("../../../fixtures/step.stl"))
+    }
+
+    pub(crate) fn job_of(model: &[u8]) -> Job {
         let mut session = Session::default();
         let request = ImportModel {
             name: "step.stl".to_owned(),
@@ -355,7 +380,7 @@ pub(crate) mod tests {
         Job {
             run: 1,
             file: session.run(&SaveJob {}, &()).unwrap(),
-            models: vec![Arc::from(&model[..])],
+            models: vec![Arc::from(model)],
             surfaces: Vec::new(),
             task: Task::Slice,
         }

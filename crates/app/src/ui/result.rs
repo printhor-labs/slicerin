@@ -5,7 +5,7 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, ProgressBar, RichText, Slider, Ui};
 use slicerin_engine::{
     CONTACT, Controller, Diagnostic, DiagnosticCode, DiagnosticGroup, DiagnosticPlace, Evidence,
-    Occurrence, Point3, Preview, Profile, Role, RotaryPlace, Severity, Tools,
+    Occurrence, Point3, Preview, Profile, Role, RotaryPlace, Severity, Tools, Turned,
 };
 
 use super::printer::PrinterPage;
@@ -152,6 +152,11 @@ impl ResultPage {
         } else {
             range
         };
+        if sliced.summary.problem.is_some() {
+            // The user wants to see where it fails. From there, “Play” starts at the beginning.
+            self.is_path = true;
+            self.walk.go_to_end(&sliced.preview);
+        }
     }
 
     /// Goes to where the printer is now, if the user wants to see that.
@@ -183,7 +188,10 @@ impl ResultPage {
         }
         self.printer.use_settings(studio.settings());
         let is_printing = self.printer.is_working();
-        let can_print = is_current && self.printer.fits(studio.settings());
+        let is_safe = studio
+            .result()
+            .is_none_or(|sliced| sliced.summary.problem.is_none());
+        let can_print = is_current && is_safe && self.printer.fits(studio.settings());
         let is_near = self.printer.is_connected() || is_current && self.printer.is_possible;
         if is_printing {
             card(ui, self.printer.title(), |ui| {
@@ -202,7 +210,9 @@ impl ResultPage {
             return request;
         };
         let title = if is_print(&sliced) { "Print" } else { "Work" };
-        card(ui, title, |ui| totals(ui, &sliced));
+        if is_safe {
+            card(ui, title, |ui| totals(ui, &sliced));
+        }
         self.diagnostics(ui, &sliced);
         card(ui, "Colours", |ui| {
             self.colours(ui, &sliced);
@@ -214,7 +224,7 @@ impl ResultPage {
         if is_current && !is_near {
             // It only says why this is not possible here.
             card(ui, self.printer.title(), |ui| {
-                self.printer.show(ui, is_current);
+                self.printer.show(ui, can_print);
             });
         }
         request
@@ -449,8 +459,8 @@ impl ResultPage {
     }
 
     fn colours(&mut self, ui: &mut Ui, sliced: &Sliced) {
-        if self.shows_remains && self.options.shows_difference && sliced.preview.milled.is_some() {
-            difference_colours(ui);
+        if self.shows_remains && self.options.shows_difference && can_compare(&sliced.preview) {
+            difference_colours(ui, &sliced.preview);
             return;
         }
         let options = &mut self.options;
@@ -499,20 +509,12 @@ impl ResultPage {
         match sliced.summary.plan.profile {
             Profile::Printer => {}
             Profile::Laser => return, // The path lies on the sheet, and nothing is below.
-            Profile::Mill if sliced.preview.is_turned() => {
-                let choice = ui.checkbox(&mut self.shows_remains, tr("Simulated result"));
-                choice.on_hover_text(tr(
-                    "What the cutters leave of the material, up to the place where you are. The part stands \
-                     still, and the tool goes around it.",
-                ));
-                return;
-            }
             Profile::Mill => {
                 let choice = ui.checkbox(&mut self.shows_remains, tr("Simulated result"));
                 choice.on_hover_text(tr(
                     "What the cutters leave of the material, up to the place where you are.",
                 ));
-                ui.add_enabled_ui(self.shows_remains, |ui| {
+                ui.add_enabled_ui(self.shows_remains && can_compare(&sliced.preview), |ui| {
                     let options = &mut self.options;
                     let outer = ui.checkbox(&mut options.shows_outer, tr("Outer surface"));
                     outer.on_hover_text(tr(
@@ -981,6 +983,11 @@ fn movement(ui: &mut Ui, walk: &Walk, sliced: &Sliced, is_cold: bool) {
             Profile::Printer => "Travel, without printing",
             Profile::Laser | Profile::Mill => "Travel, without cutting",
         };
+        let travel = if preview.is_turning(moment.movement) {
+            "The axes turn"
+        } else {
+            travel
+        };
         let text = role.map_or(travel, |role| name(*role));
         (theme::KINDS[kind.min(Preview::TRAVEL)], text.to_owned())
     };
@@ -1134,7 +1141,17 @@ fn actions(ui: &mut Ui, studio: &Studio, is_current: bool) -> Option<Request> {
         return request;
     }
     let obstacle = studio.obstacle();
-    if is_current {
+    let is_unsafe = studio
+        .result()
+        .is_some_and(|sliced| sliced.summary.problem.is_some());
+    if is_current && is_unsafe {
+        warning(
+            ui,
+            "The path is not safe, so there is no G-code. The scene shows it up to where it fails: press “Play” to see \
+             it from the start.",
+        );
+        ui.horizontal_wrapped(|ui| discard(ui, &mut request));
+    } else if is_current {
         ui.horizontal_wrapped(|ui| {
             if ui.add(theme::primary(&tr("Download G-code"))).clicked() {
                 request = Some(Request::SaveGcode);
@@ -1278,17 +1295,33 @@ fn totals(ui: &mut Ui, sliced: &Sliced) {
 }
 
 /// What the colours of the difference mean.
-fn difference_colours(ui: &mut Ui) {
+fn difference_colours(ui: &mut Ui, preview: &Preview) {
     let [right, little, much, hidden, deep] = theme::DIFFERENCE;
-    key(
-        ui,
-        right,
-        &tr(&format!("Like the part, within {CONTACT} mm")),
-    );
+    let wanted = preview.turned.as_ref().and_then(Turned::wanted);
+    let (allowed, most, out_of_reach) = match wanted {
+        Some(wanted) => (
+            format!("{:.2}", wanted.allowed()),
+            format!("{:.1}", wanted.much()),
+            "Left over, out of reach from every side",
+        ),
+        None => (
+            CONTACT.to_string(),
+            MUCH.to_string(),
+            "Left over, out of reach from above",
+        ),
+    };
+    let like = tr(&format!("Like the part, within {allowed} mm"));
+    key(ui, right, &like);
     key(ui, little, &tr("A little material left over"));
-    key(ui, much, &tr(&format!("{MUCH} mm left over, or more")));
-    key(ui, hidden, &tr("Left over, out of reach from above"));
+    key(ui, much, &tr(&format!("{most} mm left over, or more")));
+    key(ui, hidden, &tr(out_of_reach));
     key(ui, deep, &tr("Cut too deep"));
+}
+
+/// Whether the scene can show how the material differs from the part.
+fn can_compare(preview: &Preview) -> bool {
+    let turned = preview.turned.as_ref();
+    preview.milled.is_some() || turned.is_some_and(|turned| turned.wanted().is_some())
 }
 
 /// A colour and what it means.

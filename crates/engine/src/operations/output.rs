@@ -4,16 +4,17 @@ use std::f64::consts::FRAC_PI_4;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use slicerin_cam::monitor::Monitor;
+use slicerin_cam::monitor::{Monitor, Portion};
 use slicerin_cam::settings::Controller;
 use slicerin_fdm::Firmware;
 use slicerin_gcode::{Dialect, Retraction, write_with_lines};
 use slicerin_kernel::Tolerance;
-use slicerin_motion::{Role, Verified};
+use slicerin_motion::{Event, Problem, Program, Role, Step, Verified};
 
 use super::{Effect, Operation, PlanId};
 use crate::error::OperationError;
 use crate::milled::{Difference, difference};
+use crate::removal::Turned;
 use crate::session::{Plan, Session};
 use crate::settings::Profile;
 use crate::view::Preview;
@@ -177,6 +178,19 @@ fn gcode(
     Ok((Gcode { text, report }, lines))
 }
 
+/// The steps of a program before one of them, with the beam or the spindle turned off after them.
+fn until(program: &Program, step: usize) -> Program {
+    let mut steps = program.steps[..step].to_vec();
+    let last = steps.iter().rev().find_map(|step| match step {
+        Step::Event(Event::Beam(true)) => Some(Some(Event::Beam(false))),
+        Step::Event(Event::Spindle(speed)) if *speed > 0.0 => Some(Some(Event::Spindle(0.0))),
+        Step::Event(Event::Beam(_) | Event::Spindle(_)) => Some(None),
+        _ => None,
+    });
+    steps.extend(last.flatten().map(Step::Event));
+    Program { steps }
+}
+
 impl Session {
     /// The result of [`WriteGcode`] and what [`preview`](Self::preview) returns. Both need the
     /// verified plan, which takes most of the time, so this is almost twice as fast.
@@ -195,5 +209,45 @@ impl Session {
         let (gcode, lines) = gcode(plan, &verified, &self.tolerance)?;
         let preview = Preview::new(&verified, plan, &lines, &self.tolerance);
         Ok((gcode, preview))
+    }
+
+    /// What a plan does before the first of the problems that made it [`Unsafe`](OperationError::Unsafe), to show the
+    /// user where it fails. This part is verified like any other program, but nothing writes it as G-code. `None` if
+    /// nothing moves before that, or if the problems are not about a step.
+    pub fn preview_until_problem(
+        &self,
+        plan: PlanId,
+        problems: &[Problem],
+        monitor: &dyn Monitor,
+    ) -> Result<Option<(Report, Preview)>, OperationError> {
+        /// Some problems are only looked for when there are no others.
+        const ATTEMPTS: usize = 4;
+        let first = |problems: &[Problem]| problems.iter().filter_map(Problem::first_step).min();
+        let mut plan = self.find_plan(plan)?.clone();
+        let mut end = first(problems);
+        for attempt in 0..ATTEMPTS {
+            let Some(step) = end.filter(|step| *step < plan.program.steps.len()) else {
+                break;
+            };
+            plan.program = until(&plan.program, step);
+            let own = Portion::step(monitor, attempt, ATTEMPTS);
+            match plan.verify(&self.tolerance, &own) {
+                Ok(verified) => {
+                    let mut preview = Preview::new(&verified, &plan, &[], &self.tolerance);
+                    let turned = preview.turned.as_mut();
+                    if let Some(wanted) = turned.and_then(Turned::wanted_mut) {
+                        wanted.without_outer();
+                    }
+                    // Without the layers that it does not reach.
+                    let count = preview.layers.partition_point(|end| *end < preview.len());
+                    preview.layers.truncate(count + 1);
+                    let report = report(&verified, &plan);
+                    return Ok((!preview.is_empty()).then_some((report, preview)));
+                }
+                Err(OperationError::Unsafe(problems)) => end = first(&problems),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 }

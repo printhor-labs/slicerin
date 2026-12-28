@@ -9,7 +9,7 @@ use slicerin_engine::{
     ChangeSettings, InvalidSetting, Operation as _, Profile, Settings, catalogue,
 };
 
-use super::{Page, card};
+use super::{Page, card, text_width};
 use crate::language::tr;
 use crate::studio::Studio;
 use crate::theme;
@@ -228,8 +228,9 @@ impl Field {
         let description = tr(&self.description);
         let mut after = before.clone();
         let mut is_done = false;
-        // On a phone the button to reset goes below, or there would be no space for the name.
-        let is_touched = theme::is_touched(ui);
+        // On a phone the button to reset goes below, or there would be no space for the name. The same is so for a
+        // choice, whose text may be long.
+        let is_below = theme::is_touched(ui) || self.kind == Kind::Choice;
         let is_usual = before == usual;
         let reset = |ui: &mut Ui| {
             let reset = ui.add_visible(!is_usual, egui::Button::new(tr("Reset")).small());
@@ -244,9 +245,17 @@ impl Field {
                 theme::MUTED
             };
             // Long names take two lines, so that they leave room for the rest.
-            let rest = if is_touched { 124.0 } else { 182.0 };
-            let size = egui::vec2((ui.available_width() - rest).max(90.0), 30.0);
-            let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+            let spacing = ui.spacing().item_spacing.x;
+            let whole = ui.available_width();
+            let width = self.width(ui, &before).min(whole - NARROWEST - spacing);
+            let mut rest = width + spacing;
+            if !is_below {
+                // How long the word is depends on the language.
+                let padding = 2.0 * ui.spacing().button_padding.x;
+                rest += text_width(ui, &tr("Reset"), egui::TextStyle::Button) + padding + spacing;
+            }
+            let size = egui::vec2((whole - rest).max(NARROWEST), 30.0);
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
             let label = ui.allocate_ui_with_layout(size, layout, |ui| {
                 ui.set_min_width(size.x);
                 let name = RichText::new(tr(&self.label)).color(color);
@@ -261,17 +270,17 @@ impl Field {
             let layout = egui::Layout::right_to_left(egui::Align::Center);
             ui.with_layout(layout, |ui| {
                 // The place of the button is always kept, so that nothing jumps.
-                if !is_touched && reset(ui) {
+                if !is_below && reset(ui) {
                     after = usual.clone();
                     is_done = true;
                 }
-                let edited = self.edit(ui, &mut after, problem.is_some());
+                let edited = self.edit(ui, &mut after, problem.is_some(), width);
                 let edited = edited.labelled_by(label.id).on_hover_text(&description);
                 // While the pointer drags the value, the change has not ended.
                 is_done |= edited.changed() && !edited.dragged() || edited.drag_stopped();
             });
         });
-        if is_touched && !is_usual {
+        if is_below && !is_usual {
             let layout = egui::Layout::right_to_left(egui::Align::Min);
             ui.with_layout(layout, |ui| {
                 if reset(ui) {
@@ -301,9 +310,20 @@ impl Field {
         is_done
     }
 
-    fn edit(&self, ui: &mut Ui, value: &mut Value, is_wrong: bool) -> egui::Response {
+    /// The width of the control with a value, in points.
+    fn width(&self, ui: &Ui, value: &Value) -> f32 {
+        if self.kind != Kind::Choice {
+            return NUMBER;
+        }
+        let text = tr(&capitalized(value.as_str().unwrap_or_default()));
+        let spacing = ui.spacing();
+        let frame = 2.0 * spacing.button_padding.x + spacing.icon_width + spacing.icon_spacing;
+        (text_width(ui, &text, egui::TextStyle::Button) + frame + 1.0).max(NUMBER)
+    }
+
+    fn edit(&self, ui: &mut Ui, value: &mut Value, is_wrong: bool, width: f32) -> egui::Response {
         if self.kind == Kind::Choice {
-            return self.choose(ui, value);
+            return self.choose(ui, value, width);
         }
         if self.kind == Kind::Flag {
             let mut flag = value.as_bool().unwrap_or_default();
@@ -329,7 +349,7 @@ impl Field {
             } else {
                 format!(" {}", self.unit)
             });
-        let response = theme::number(ui, 104.0, speed, widget);
+        let response = theme::number(ui, width, speed, widget);
         if response.changed() {
             *value = if self.kind == Kind::Count {
                 (visible.clamp(0.0, f64::from(u32::MAX)).round() as u32).into()
@@ -340,11 +360,12 @@ impl Field {
         response
     }
 
-    fn choose(&self, ui: &mut Ui, value: &mut Value) -> egui::Response {
+    fn choose(&self, ui: &mut Ui, value: &mut Value, width: f32) -> egui::Response {
         let current = value.as_str().unwrap_or_default().to_owned();
         let mut chosen = None;
         let choice = egui::ComboBox::from_id_salt(&self.name)
-            .width(104.0)
+            .width(width)
+            .truncate()
             .selected_text(tr(&capitalized(&current)));
         let shown = choice.show_ui(ui, |ui| {
             for (name, description) in &self.options {
@@ -375,6 +396,11 @@ impl Field {
         }
     }
 }
+
+/// The width of the field for a number, in points.
+const NUMBER: f32 = 104.0;
+/// The least width for the name of a setting, in points.
+const NARROWEST: f32 = 90.0;
 
 /// A comment of the code without its line breaks.
 fn one_line(text: &str) -> String {

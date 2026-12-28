@@ -413,6 +413,10 @@ impl SlicerinApp {
         let Some(sliced) = self.studio.result().filter(|_| is_current) else {
             return self.studio.complain("Slice the parts first.");
         };
+        if let Some(problem) = &sliced.summary.problem {
+            let problem = problem.clone();
+            return self.studio.complain(problem);
+        }
         if !self.result_page.printer.fits(self.studio.settings()) {
             let text = "Another kind of machine is connected. Disconnect it first.";
             return self.studio.complain(text);
@@ -568,7 +572,10 @@ impl SlicerinApp {
                             }
                             JobEvent::Done(sliced) => {
                                 let summary = serde_json::to_value(&sliced.summary);
-                                self.answer_waiting(summary.map_err(|error| error.to_string()));
+                                self.answer_waiting(match &sliced.summary.problem {
+                                    Some(problem) => Err(problem.clone()),
+                                    None => summary.map_err(|error| error.to_string()),
+                                });
                             }
                         }
                     }
@@ -1165,6 +1172,10 @@ impl SlicerinApp {
             Request::SaveGcode => {
                 let is_current = self.studio.is_result_current();
                 match self.studio.result().filter(|_| is_current) {
+                    Some(sliced) if sliced.summary.problem.is_some() => {
+                        let problem = sliced.summary.problem.clone().unwrap_or_default();
+                        self.studio.complain(problem);
+                    }
                     Some(sliced) => {
                         let name = format!("{}.gcode", self.studio.base_name());
                         self.host.save_file(&name, &sliced.gcode);

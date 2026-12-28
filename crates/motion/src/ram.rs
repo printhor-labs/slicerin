@@ -71,6 +71,7 @@ pub(crate) fn check(program: &Program, stock: &HeightField, problems: &mut Vec<P
     let mut arm = Vec3::ZERO;
     let mut last: Option<Point3> = None;
     let mut worst: Option<(usize, Point3, f64)> = None;
+    let mut first = None;
     for (step, action) in program.steps.iter().enumerate() {
         let mut way: Vec<Point3> = Vec::new();
         match action {
@@ -108,16 +109,18 @@ pub(crate) fn check(program: &Program, stock: &HeightField, problems: &mut Vec<P
             Step::Event(_) => {}
         }
         for pair in way.windows(2) {
-            if let Some((place, depth)) = room.deepest(pair[0], pair[1])
-                && worst.is_none_or(|(_, _, known)| depth > known)
-            {
-                worst = Some((step, place, depth));
+            if let Some((place, depth)) = room.deepest(pair[0], pair[1]) {
+                first.get_or_insert(step);
+                if worst.is_none_or(|(_, _, known)| depth > known) {
+                    worst = Some((step, place, depth));
+                }
             }
         }
     }
     if let Some((step, position, depth)) = worst {
         problems.push(Problem::Ram {
             step,
+            first: first.unwrap_or(step),
             position,
             depth,
         });

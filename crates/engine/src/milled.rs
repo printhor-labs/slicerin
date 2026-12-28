@@ -171,7 +171,7 @@ fn outer(blank: &Blank, left: &HeightField, bottom: f32) -> Vec<bool> {
 }
 
 /// The material of a plan, seen from each side that is milled. Empty if nothing is.
-fn blanks(plan: &Plan) -> &[Blank] {
+pub(crate) fn blanks(plan: &Plan) -> &[Blank] {
     match &plan.machine.head {
         Head::Spindle { blanks, .. } => blanks,
         Head::Extruder { .. } | Head::Laser => &[],

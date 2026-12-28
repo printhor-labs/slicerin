@@ -37,6 +37,7 @@ mod settings;
 mod sheet;
 mod stages;
 mod view;
+mod wanted;
 
 pub use document::{Form, ObjectId};
 pub use error::{CallError, OperationError, RecipeError};
@@ -93,3 +94,4 @@ pub use slicerin_mill::{
 pub use slicerin_motion::{CONTACT, Clock, Instant, Role, Tool};
 pub use stages::{StageFile, stage_files};
 pub use view::{Change, Moment, Movement, Preview, Tools};
+pub use wanted::{Region, Wanted};

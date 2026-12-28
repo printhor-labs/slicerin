@@ -948,12 +948,15 @@ impl Studio {
                 let (job, models) = (run.job.clone(), std::mem::take(&mut run.models));
                 self.run = None;
                 let sliced = Arc::<Sliced>::from(sliced);
+                match &sliced.summary.problem {
+                    Some(problem) => self.complain(problem.clone()),
+                    None => self.say("The G-code is ready."),
+                }
                 self.result = Some(SlicedJob {
                     job,
                     models,
                     sliced,
                 });
-                self.say("The G-code is ready.");
                 return true;
             }
         }

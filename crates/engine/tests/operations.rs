@@ -9,7 +9,7 @@ use slicerin_engine::{
     CompareAlternatives, CreateDocument, DrawLayer, DrawObjects, Effect, ForgetTool, ImportModel,
     InspectObject, KeepTool, KeptTool, LayObject, ListObjects, ListTools, Measurements, Monitor,
     NewPlacement, ObjectId, OpenJob, OperationError, PlaceObject, Placement, PlanId, PlanObjects,
-    Point2, Preview, RedoChange, RemoveObject, SaveJob, SectionObject, Session, Settings,
+    Point2, Preview, Profile, RedoChange, RemoveObject, SaveJob, SectionObject, Session, Settings,
     SuggestOrientations, ToolLibrary, ToolPlace, TurnObject, UndoChange, UseTool, VerifyPlan,
     WriteGcode, catalogue,
 };
@@ -207,6 +207,52 @@ fn an_unsafe_plan_is_not_written() {
     let error = session.run(&VerifyPlan { plan }, &()).unwrap_err();
     assert!(matches!(error, OperationError::Unsafe(_)), "{error}");
     assert!(error.to_string().contains("cannot reach"), "{error}");
+    // Each kind of problem is only told once.
+    assert_eq!(error.to_string().lines().count(), 1, "{error}");
+
+    // Nothing moves before the first problem.
+    let OperationError::Unsafe(problems) = error else {
+        unreachable!()
+    };
+    let shown = session.preview_until_problem(plan, &problems, &());
+    assert!(shown.unwrap().is_none());
+    assert!(session.run(&WriteGcode { plan }, &()).is_err());
+}
+
+#[test]
+fn an_unsafe_plan_is_shown_until_it_fails() {
+    let mut session = Session::default();
+    import(&mut session, "a.stl");
+    let mut settings = Settings {
+        profile: Profile::Mill,
+        ..Settings::default()
+    };
+    // The holder comes down to the material.
+    for (length, cutting) in [
+        (
+            &mut settings.mill.cutter.length_mm,
+            &mut settings.mill.cutter.cutting_length_mm,
+        ),
+        (
+            &mut settings.mill.finisher.length_mm,
+            &mut settings.mill.finisher.cutting_length_mm,
+        ),
+    ] {
+        (*length, *cutting) = (4.0, 3.0);
+    }
+    session.run(&ChangeSettings { settings }, &()).unwrap();
+    let plan = session.run(&PlanObjects::default(), &()).unwrap().plan;
+    let error = session.run(&VerifyPlan { plan }, &()).unwrap_err();
+    let OperationError::Unsafe(problems) = error else {
+        panic!("{error}");
+    };
+    let shown = session.preview_until_problem(plan, &problems, &());
+    let (report, preview) = shown.unwrap().unwrap();
+    assert!(!preview.is_empty() && report.duration_s > 0.0);
+    assert_eq!(preview.layers.last(), Some(&preview.len()));
+    let first = problems.iter().filter_map(|one| one.first_step()).min();
+    assert!(preview.movements.len() < first.unwrap());
+    assert!(session.run(&WriteGcode { plan }, &()).is_err());
 }
 
 #[test]

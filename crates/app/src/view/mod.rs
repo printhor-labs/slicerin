@@ -12,7 +12,7 @@ use std::time::Duration;
 use eframe::egui::{self, CursorIcon, PointerButton, Rect, Response, Sense, Ui, pos2, vec2};
 use eframe::egui_wgpu::RenderState;
 use slicerin_engine::{
-    Bounds3, InfiniteLine, Intersection, Point3, Rotation3, Severity, Vec3, WorkSpace,
+    Affine3, Bounds3, InfiniteLine, Intersection, Point3, Rotation3, Severity, Vec3, WorkSpace,
 };
 
 use crate::job::Sliced;
@@ -114,6 +114,8 @@ struct Milled {
     /// The material, in one of these two forms.
     surface: Vec<Shape>,
     material: Option<Material>,
+    /// From the coordinates of the preview to where the machine has the part.
+    place: Affine3,
 }
 
 impl View {
@@ -180,11 +182,14 @@ impl View {
         self.use_keys(ui, &response);
         self.interact(ui, &response, studio, !is_drawn);
         let machine = studio.settings().work_space();
-        let (content, has_tool) = match layers {
+        let (content, has_tool, place) = match layers {
             Some(layers) => self.layers(ui, layers, || models(studio)),
-            None => (Content::Parts(self.shapes(studio, &machine)), false),
+            None => {
+                let parts = Content::Parts(self.shapes(studio, &machine));
+                (parts, false, Affine3::IDENTITY)
+            }
         };
-        self.paint(ui, rect, &machine, &content);
+        self.paint(ui, rect, &machine, &content, place);
         if let Some(camera) = &self.camera {
             let painter = ui.painter().with_clip_rect(rect);
             if let Some(turning) = &self.turning {
@@ -194,9 +199,9 @@ impl View {
             }
         }
         let marks = layers.map_or(&[][..], |layers| layers.marks);
-        let pointed = self.show_marks(ui, &response, marks);
+        let pointed = self.show_marks(ui, &response, marks, place);
         if let Some(layers) = layers.filter(|_| !has_tool) {
-            self.show_nozzle(ui, rect, layers);
+            self.show_nozzle(ui, rect, layers, place);
         }
         show_focus(ui, &response);
         (response, pointed)
@@ -221,7 +226,7 @@ impl View {
             }
             self.camera = Some(camera);
         }
-        let (content, has_tool) = match layers {
+        let (content, has_tool, place) = match layers {
             Some(layers) => self.layers(ui, layers, || fixed.parts.clone()),
             None => {
                 let colored = |shape: &Shape| Shape {
@@ -231,28 +236,32 @@ impl View {
                 (
                     Content::Parts(fixed.parts.iter().map(colored).collect()),
                     false,
+                    Affine3::IDENTITY,
                 )
             }
         };
-        self.paint(ui, rect, &fixed.machine, &content);
+        self.paint(ui, rect, &fixed.machine, &content, place);
         let marks = layers.map_or(&[][..], |layers| layers.marks);
-        let pointed = self.show_marks(ui, &response, marks);
+        let pointed = self.show_marks(ui, &response, marks, place);
         if let Some(layers) = layers.filter(|_| !has_tool) {
-            self.show_nozzle(ui, rect, layers);
+            self.show_nozzle(ui, rect, layers, place);
         }
         show_focus(ui, &response);
         (response, pointed)
     }
 
-    /// What is drawn of a result, and whether a tool is among it. `models` are the parts that it was made
+    /// What is drawn of a result, whether a tool is among it, and how the machine has turned all of it. `models` are the parts that it was made
     /// from.
     fn layers(
         &mut self,
         ui: &Ui,
         layers: Layers,
         models: impl FnOnce() -> Vec<Shape>,
-    ) -> (Content, bool) {
+    ) -> (Content, bool, Affine3) {
         let milling = self.follow_milling(ui, layers);
+        let place = milling
+            .as_ref()
+            .map_or(Affine3::IDENTITY, |milled| milled.place);
         let has_tool = milling
             .as_ref()
             .is_some_and(|milled| !milled.tool.is_empty());
@@ -276,17 +285,25 @@ impl View {
             models,
             material,
         };
-        (content, has_tool)
+        (content, has_tool, place)
     }
 
-    /// Draws the scene with the graphics card, if there is one.
-    fn paint(&mut self, ui: &Ui, rect: Rect, machine: &WorkSpace, content: &Content) {
+    /// Draws the scene with the graphics card, if there is one. `place` moves everything but the machine.
+    fn paint(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        machine: &WorkSpace,
+        content: &Content,
+        place: Affine3,
+    ) {
         if let (Some(renderer), Some(camera)) = (&mut self.renderer, &self.camera) {
             let scale = ui.pixels_per_point();
             let size = [rect.width(), rect.height()].map(|side| (side * scale).round() as u32);
             let projection = camera.matrix(aspect(rect));
             let seen = Seen {
                 projection,
+                place,
                 eye: camera.position(),
                 light: camera.light(),
                 // A line of the grid is one pixel wide, but on a fine screen arrows need more.
@@ -302,14 +319,14 @@ impl View {
     }
 
     /// Draws the tip of the nozzle where the user follows it, always of the same size.
-    fn show_nozzle(&self, ui: &Ui, rect: Rect, layers: Layers) {
+    fn show_nozzle(&self, ui: &Ui, rect: Rect, layers: Layers, place: Affine3) {
         let Layers {
             sliced, options, ..
         } = layers;
         let moment = options.moment.or(options.nozzle);
         let point = moment.and_then(|at| sliced.preview.position(at));
         if let (Some(point), Some(camera)) = (point, &self.camera)
-            && let Some([x, y]) = camera.project(point, aspect(rect))
+            && let Some([x, y]) = camera.project(place * point, aspect(rect))
         {
             let from_center = vec2(x as f32, -y as f32) * rect.size() / 2.0;
             let tip = rect.center() + from_center;
@@ -335,8 +352,12 @@ impl View {
             ui.ctx().request_repaint();
         }
         let tool = options.moment.map(|moment| milling.tool(moment));
+        let turned = sliced.preview.turned.as_ref();
+        let moment = options.moment.or(options.nozzle);
+        let place = turned.zip(moment).map(|(turned, at)| turned.place(at));
         Some(Milled {
             tool: tool.unwrap_or_default(),
+            place: place.unwrap_or(Affine3::IDENTITY),
             surface: milling.surface(),
             material: milling.material(),
         })
@@ -344,11 +365,17 @@ impl View {
 
     /// Draws the marks over the scene, also those behind the part. Returns the one below the
     /// pointer.
-    fn show_marks(&self, ui: &Ui, response: &Response, marks: &[Mark]) -> Option<OccurrenceId> {
+    fn show_marks(
+        &self,
+        ui: &Ui,
+        response: &Response,
+        marks: &[Mark],
+        place: Affine3,
+    ) -> Option<OccurrenceId> {
         let (rect, camera) = (response.rect, self.camera.as_ref()?);
         let painter = ui.painter().with_clip_rect(rect);
         let placed = marks.iter().filter_map(|mark| {
-            let [x, y] = camera.project(mark.point, aspect(rect))?;
+            let [x, y] = camera.project(place * mark.point, aspect(rect))?;
             let from_center = vec2(x as f32, -y as f32) * rect.size() / 2.0;
             Some((mark, rect.center() + from_center))
         });

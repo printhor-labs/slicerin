@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use slicerin_kernel::{
-    Affine3, Bounds3, Certificate, Curve, Curve3, Cutter, HeightField, InvalidTolerance,
+    Affine3, Bounds3, Certificate, Curve, Curve3, Cutter, HeightField, InvalidTolerance, JointLeg,
     KinematicsError, Leg, MaterialField, MotionLimits, Point3, SeenFrom, TiltingHead, Tolerance,
     Vec3, plan_joints, plan_speed,
 };
@@ -12,8 +12,8 @@ use thiserror::Error;
 
 use crate::leaning;
 use crate::{
-    Engagement, Event, Heater, Instant, Lean, Leaning, Material, Program, Role, Step, Timeline,
-    Tool, Turn,
+    Clock, Engagement, Event, Heater, Instant, Lean, Leaning, Material, Program, Role,
+    RotaryLimits, Slew, Step, Timeline, Tool, Travel, Turn, Work,
 };
 
 /// Accuracy of lengths without a closed form, in mm.
@@ -56,6 +56,8 @@ pub enum Head {
         /// How far the work, and all that turns with it, reaches from the point where the rotary axes
         /// meet, in mm. The tool must be higher while they turn.
         swing: f64,
+        /// What the rotary axes can do. `None` if the machine has none.
+        rotary: Option<RotaryLimits>,
         /// What is needed to turn the work while it is cut. `None` if the machine cannot do that.
         leaning: Option<Arc<Leaning>>,
         /// The machine above the holder. `None` if its size is not known; then nothing checks it.
@@ -102,6 +104,13 @@ impl Head {
     fn leaning(&self) -> Option<&Leaning> {
         match self {
             Self::Spindle { leaning, .. } => leaning.as_deref(),
+            Self::Extruder { .. } | Self::Laser => None,
+        }
+    }
+
+    fn rotary(&self) -> Option<&RotaryLimits> {
+        match self {
+            Self::Spindle { rotary, .. } => rotary.as_ref(),
             Self::Extruder { .. } | Self::Laser => None,
         }
     }
@@ -372,6 +381,8 @@ pub enum Problem {
     Shaft {
         /// The step where most is missing.
         step: usize,
+        /// The first step where it touches something.
+        first: usize,
         /// Where.
         position: Point3,
         /// The number of the tool.
@@ -391,6 +402,8 @@ pub enum Problem {
     Spindle {
         /// The step where most is missing.
         step: usize,
+        /// The first step where it touches something.
+        first: usize,
         /// Where.
         position: Point3,
         /// The number of the tool.
@@ -409,6 +422,8 @@ pub enum Problem {
     Ram {
         /// The step where it is deepest.
         step: usize,
+        /// The first step where it hits something.
+        first: usize,
         /// Where, with all rotary axes at zero.
         position: Point3,
         /// How deep, in mm.
@@ -430,6 +445,8 @@ pub enum Problem {
     Holder {
         /// The step where most is missing.
         step: usize,
+        /// The first step where it touches something.
+        first: usize,
         /// Where.
         position: Point3,
         /// The number of the tool.
@@ -439,6 +456,45 @@ pub enum Problem {
         /// How far it must stick out for the whole program, in mm.
         needed: f64,
     },
+}
+
+impl Problem {
+    /// The first step that is wrong. Without that step and those after it, this problem is not there. `None` if it is
+    /// not about a step.
+    pub fn first_step(&self) -> Option<usize> {
+        match *self {
+            Self::Tolerance(_)
+            | Self::Machine(_)
+            | Self::RetractionTime { .. }
+            | Self::StillOn
+            | Self::TooLarge => None,
+            Self::Shaft { first, .. }
+            | Self::Spindle { first, .. }
+            | Self::Holder { first, .. }
+            | Self::Ram { first, .. } => Some(first),
+            Self::Speed { step, .. }
+            | Self::NotFinite { step }
+            | Self::Gap { step, .. }
+            | Self::OutOfReach { step, .. }
+            | Self::Bead { step, .. }
+            | Self::Cold { step, .. }
+            | Self::Filament { step, .. }
+            | Self::Event { step, .. }
+            | Self::WrongTool { step }
+            | Self::NotReady { step }
+            | Self::Turning { step }
+            | Self::Crash { step, .. }
+            | Self::Gouge { step, .. }
+            | Self::UnknownSide { step }
+            | Self::TurnTooLow { step, .. }
+            | Self::WrongAngles { step }
+            | Self::AnglesOutOfReach { step }
+            | Self::AfterLeaning { step }
+            | Self::HitsTable { step, .. }
+            | Self::LeansIntoMaterial { step, .. }
+            | Self::ToolWhileTilted { step } => Some(step),
+        }
+    }
 }
 
 impl<'a> Verified<'a> {
@@ -882,6 +938,8 @@ enum Above {
 struct Shortage {
     above: Above,
     step: usize,
+    /// The first step where something is missing.
+    first: usize,
     position: Point3,
     tool: u32,
     length: f64,
@@ -893,6 +951,7 @@ impl From<Shortage> for Problem {
         let Shortage {
             above,
             step,
+            first,
             position,
             tool,
             length,
@@ -903,6 +962,7 @@ impl From<Shortage> for Problem {
         match above {
             Above::Shaft => Self::Shaft {
                 step,
+                first,
                 position,
                 tool,
                 length,
@@ -910,6 +970,7 @@ impl From<Shortage> for Problem {
             },
             Above::Holder => Self::Holder {
                 step,
+                first,
                 position,
                 tool,
                 length,
@@ -917,6 +978,7 @@ impl From<Shortage> for Problem {
             },
             Above::Nose => Self::Spindle {
                 step,
+                first,
                 position,
                 tool,
                 length,
@@ -1024,6 +1086,7 @@ fn simulate(
                     let shortage = Shortage {
                         above,
                         step,
+                        first: step,
                         position: bite.place,
                         tool: tool.number,
                         length,
@@ -1033,7 +1096,10 @@ fn simulate(
                         .iter_mut()
                         .find(|known| known.above == above && known.tool == tool.number);
                     match known {
-                        Some(known) if known.needed < shortage.needed => *known = shortage,
+                        Some(known) if known.needed < shortage.needed => {
+                            let first = known.first;
+                            *known = Shortage { first, ..shortage };
+                        }
                         Some(_) => {}
                         None => shortages.push(shortage),
                     }
@@ -1108,6 +1174,8 @@ fn plan(
         certificate: Certificate::default(),
         now: Instant::default(),
         stands: Turn::NONE,
+        tip: None,
+        tool: None,
     };
     let steps = &program.steps;
     let mut first = 0;
@@ -1137,12 +1205,19 @@ fn plan(
                 | Event::Turn(_)
                 | Event::Spindle(_),
             ) => 0.0,
+            Step::Travel(Travel { curve, .. }) | Step::Work(Work { curve, .. }) => {
+                planner.tip = Some(curve.end());
+                continue;
+            }
             _ => continue,
         };
         planner.run(&steps[first..index], machine, max_gap)?;
-        planner.wait(wait);
-        if let Step::Event(Event::Turn(turn)) = step {
-            planner.stands = **turn;
+        match step {
+            Step::Event(Event::Turn(turn)) => planner.turn(index, turn, machine, max_gap)?,
+            _ => planner.wait(wait),
+        }
+        if let Step::Event(Event::Tool(tool)) = step {
+            planner.tool = Some(*tool);
         }
         first = index + 1;
     }
@@ -1151,6 +1226,12 @@ fn plan(
     Ok((planner.timeline, planner.certificate))
 }
 
+/// The rotary axes cannot move.
+const NO_SPEED: Problem = Problem::Machine(KinematicsError::InvalidLimit {
+    name: "speed of the rotary axes",
+    value: 0.0,
+});
+
 /// The motion up to now.
 struct Planner {
     timeline: Timeline,
@@ -1158,9 +1239,62 @@ struct Planner {
     now: Instant,
     /// How the work and the head are turned.
     stands: Turn,
+    /// Where the last curve ended.
+    tip: Option<Point3>,
+    /// The tool in the spindle.
+    tool: Option<Tool>,
 }
 
 impl Planner {
+    /// Turns the rotary axes as fast as they can. The linear axes follow a head that tilts.
+    fn turn(
+        &mut self,
+        step: usize,
+        turn: &Turn,
+        machine: &Machine,
+        tolerance: f64,
+    ) -> Result<(), Problem> {
+        let before = std::mem::replace(&mut self.stands, *turn);
+        let way = turn.way_from(&before);
+        let Some(rotary) = machine.head.rotary().filter(|_| way != [0.0; 2]) else {
+            self.wait(0.0);
+            return Ok(());
+        };
+        let limits = rotary.limits(&machine.motion);
+        let tip = self.tip.unwrap_or(turn.center);
+        let ways = turn.movements_from(Some(&before), tip, self.tool.as_ref(), tolerance);
+        let count = ways.len().max(1) as f64;
+        // No axis can be faster.
+        let slowest = (way[0].abs() / rotary.speed[0]).max(way[1].abs() / rotary.speed[1]);
+        let seconds = slowest / count;
+        let mut legs: Vec<_> = ways.iter().map(|way| way.leg(seconds)).collect();
+        if legs.is_empty() {
+            legs.push(JointLeg {
+                way: [0.0, 0.0, 0.0, way[0], way[1]],
+                seconds,
+                far: 0.0,
+            });
+        }
+        let plan = plan_joints(&legs, &limits).ok_or(NO_SPEED)?;
+        self.certificate = self.certificate.combined(plan.certificate);
+        let mut clock = Clock::default();
+        let mut now = Instant::default();
+        for phase in &plan.phases {
+            let [start, end] = phase.speeds.map(|speed| speed / (seconds * count));
+            now.speed = start;
+            clock.instants.push(now);
+            now = Instant {
+                time: now.time + phase.seconds,
+                distance: now.distance + phase.share / count,
+                speed: end,
+            };
+        }
+        clock.instants.push(now);
+        self.wait(now.time);
+        self.timeline.slews.push(Slew { step, clock });
+        Ok(())
+    }
+
     /// Steps without a stop between them.
     fn run(&mut self, steps: &[Step], machine: &Machine, max_gap: f64) -> Result<(), Problem> {
         let limits = self.stands.limits(&machine.motion);
@@ -1193,15 +1327,12 @@ impl Planner {
     fn lean(&mut self, leans: &[Lean], machine: &Machine) -> Result<(), Problem> {
         let limits = machine
             .head
-            .leaning()
-            .map(|leaning| leaning.limits(&machine.motion));
+            .rotary()
+            .map(|rotary| rotary.limits(&machine.motion));
         let legs: Vec<_> = leans.iter().map(Lean::leg).collect();
         let plan = limits.and_then(|limits| plan_joints(&legs, &limits));
         // The movements were already checked.
-        let plan = plan.ok_or(Problem::Machine(KinematicsError::InvalidLimit {
-            name: "speed of the rotary axes",
-            value: 0.0,
-        }))?;
+        let plan = plan.ok_or(NO_SPEED)?;
         self.certificate = self.certificate.combined(plan.certificate);
         let mut phases = plan.phases.iter().peekable();
         for (index, lean) in leans.iter().enumerate() {
@@ -1269,7 +1400,7 @@ mod tests {
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
     use super::*;
-    use crate::{Profile, Route, Travel, Work};
+    use crate::{Profile, Route};
 
     fn machine() -> Machine {
         let corners = [Point3::ORIGIN, Point3::new(200.0, 200.0, 180.0)];
@@ -1579,6 +1710,7 @@ mod tests {
                     part,
                 }]),
                 swing: 0.0,
+                rotary: None,
                 leaning: None,
                 nose: None,
             },
@@ -1594,6 +1726,7 @@ mod tests {
         let quarter = Rotation3::from_axis_angle(Vec3::X, -std::f64::consts::FRAC_PI_2).unwrap();
         let sides = [Rotation3::IDENTITY, quarter].map(|rotation| Turn {
             angles: [Some(rotation.angle().to_degrees()), None, None],
+            axes: None,
             rotation,
             center,
             tilt: None,
@@ -1620,6 +1753,7 @@ mod tests {
                 max_speed: 12_000.0,
                 blanks: Arc::new(blanks),
                 swing,
+                rotary: None,
                 leaning: None,
                 nose: None,
             },
@@ -1793,6 +1927,7 @@ mod tests {
             surface.cover(&part.0, part.1);
             let turn = Turn {
                 angles: [Some(0.0), None, Some(0.0)],
+                axes: None,
                 rotation: Rotation3::IDENTITY,
                 center,
                 tilt: None,
@@ -1813,9 +1948,6 @@ mod tests {
                 holding: Obstacles::new([(&plate.0, plate.1)]),
                 bounds: Bounds3::from_points(bounds).unwrap(),
                 step: 0.25,
-                speed: [1.0, 2.0],
-                acceleration: [10.0, 20.0],
-                jerk: [f64::INFINITY; 2],
             };
             let area = [-150.0, 150.0].map(|at| Point3::new(at, at, at));
             let start = Point3::new(0.0, 0.0, 80.0);
@@ -1833,6 +1965,11 @@ mod tests {
                         max_speed: 12_000.0,
                         blanks: Arc::new([blank]),
                         swing: 60.0,
+                        rotary: Some(RotaryLimits {
+                            speed: [1.0, 2.0],
+                            acceleration: [10.0, 20.0],
+                            jerk: [f64::INFINITY; 2],
+                        }),
                         leaning: Some(Arc::new(leaning)),
                         nose: None,
                     },

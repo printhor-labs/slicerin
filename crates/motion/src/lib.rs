@@ -14,12 +14,12 @@ mod ram;
 mod route;
 mod verify;
 
-pub use clock::{Clock, Instant, Timeline};
-pub use leaning::Leaning;
+pub use clock::{Clock, Instant, Slew, Timeline};
+pub use leaning::{Leaning, RotaryLimits};
 pub use material::Material;
 pub use program::{
     Counted, Engagement, Event, Heater, Lean, Profile, Program, Role, Step, Tilt, Tool, Travel,
-    Turn, Work,
+    Turn, TurnedAxes, Work,
 };
 pub use ram::{Ram, RamRoom};
 pub use route::Route;

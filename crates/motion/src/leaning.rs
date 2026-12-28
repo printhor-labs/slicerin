@@ -24,7 +24,12 @@ pub struct Leaning {
     pub bounds: Bounds3,
     /// The distance between the samples of the material, in mm.
     pub step: f64,
-    /// The highest speed of both rotary axes, in radians each second.
+}
+
+/// What the rotary axes of a machine can do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RotaryLimits {
+    /// The highest speed of both axes, in radians each second.
     pub speed: [f64; 2],
     /// Their highest acceleration, in radians each second squared.
     pub acceleration: [f64; 2],
@@ -32,7 +37,7 @@ pub struct Leaning {
     pub jerk: [f64; 2],
 }
 
-impl Leaning {
+impl RotaryLimits {
     /// The limits of all axes together.
     pub(crate) fn limits(&self, motion: &MotionLimits) -> JointLimits {
         let (v, a, j) = (motion.speed, motion.acceleration, motion.jerk);
@@ -43,13 +48,12 @@ impl Leaning {
             deviation: motion.deviation,
         }
     }
+}
 
+impl Leaning {
     /// Whether the values make sense.
     pub(crate) fn is_valid(&self) -> bool {
-        let all = self.speed.iter().chain(&self.acceleration);
-        all.chain([&self.step])
-            .all(|value| value.is_finite() && *value > 0.0)
-            && self.jerk.iter().all(|value| *value > 0.0)
+        self.step.is_finite() && self.step > 0.0
     }
 }
 

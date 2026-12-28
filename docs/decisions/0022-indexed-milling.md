@@ -32,11 +32,14 @@ Date: 2026-12-27.
 
 - A wall that another side made is known up to about one and a half lines of the simulation (0.15 to 0.4 mm). What is nearer to the part than that is
   taken for the part.
-- The time to turn is not in the estimate.
 - Each tool is taken only once: all sides are cleared, then drilled, then finished, and each phase begins at the side that is already up. This costs a
   few turns more, which take seconds, while a change by hand takes minutes. The finisher also meets less material, because all sides are open by then.
 - The scene shows the material and the tool with a field of distances of its own (`Turned` and `Removal` in `engine/src/removal.rs`), with at most
-  110 samples along the longest side. So an edge may look round by up to one of them. Colours for the difference from the part only exist for three axes.
+  110 samples along the longest side. So an edge may look round by up to one of them. Colours for the difference from the part come from
+  the distance to its surface at the same samples (`Wanted`), so what is within half of a sample counts as right.
+- The path is stored around the part as it stands at first. While the user follows it, the scene turns the part as the machine does (`Turned::place`), so
+  the tool only tilts if the head has that axis. `motion::verify` plans each turn with the limits of the rotary axes (`Slew`), so it is in the
+  estimate, and the preview has it as a movement in which the tip goes around the part.
 - The material must be centred on the table or the chuck.
 
 ## Alternatives

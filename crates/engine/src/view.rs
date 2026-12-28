@@ -5,14 +5,19 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Diagnostic;
-use slicerin_kernel::{Affine3, Curve, Line, Point2, Point3, Tolerance, Vec3};
-use slicerin_motion::{Clock, Engagement, Event, Heater, Role, Step, Tool, Travel, Verified, Work};
+use slicerin_kernel::{Affine3, Curve, Line, Point2, Point3, Rotation3, Tolerance, Vec3};
+use slicerin_motion::{
+    Clock, Engagement, Event, Heater, Role, Step, Tool, Travel, Turn, Verified, Work,
+};
 
 /// The line of a cutter is drawn with this share of its width, or it would hide the others.
 pub(crate) const PATH_SHARE: f64 = 0.12;
 
 /// The largest turn that is drawn as one straight piece, in radians.
 const TURNING: f64 = 0.1;
+
+/// The axes turn by about this much in a piece while nothing else moves, in radians.
+const SLEWING: f64 = 0.04;
 
 /// How thick lines are drawn that lay down no material, in mm.
 const PATH_HEIGHT: f64 = 0.05;
@@ -21,13 +26,14 @@ use crate::document::{ObjectId, Placed};
 use crate::error::OperationError;
 use crate::milled::Milled;
 use crate::operations::{Occurrence, PlanId, report};
-use crate::removal::Turned;
+use crate::removal::{Turned, Turning};
 use crate::scene::ScenePlan;
 use crate::session::{Plan, Session};
 
 /// The movements of a plan as straight pieces, in the coordinates of the machine.
 ///
 /// If the machine turns the part, they are where the tip of the tool goes around the part as it stands at first.
+/// [`Turned::place`] tells where the part really is.
 /// Each side is a layer, and all that is cut while the part turns is the last one.
 ///
 /// The numbers are in flat lists, so that they can go to a graphics card or to another
@@ -166,12 +172,27 @@ impl Preview {
         let is_turned = program.steps.iter().any(is_turn);
         let mut start = 0.0;
         let mut axes = Vec::new();
+        // How the machine turns the part, whenever it changes, and the point about which it does.
+        let mut turns: Vec<Turning> = Vec::new();
+        let (mut stands, mut center) = (Rotation3::IDENTITY, Point3::ORIGIN);
         // The number of pieces up to the last one with material.
         let mut worked = 0;
+        // Where the tip is, in the coordinates of the curves, and how the axes stand.
+        let mut tip = None;
+        let mut turn_before = Turn::NONE;
+        let mut slews = timeline.slews.iter().peekable();
+        let written = |index: usize| {
+            let up_to =
+                |step: Option<usize>| step.and_then(|step| lines.get(step)).copied().unwrap_or(0);
+            [up_to(index.checked_sub(1)), up_to(Some(index))]
+        };
         for (index, (step, end)) in program.steps.iter().zip(&timeline.ends).enumerate() {
             let start = std::mem::replace(&mut start, end.time);
+            let slew = slews.next_if(|slew| slew.step == index);
+            let slew = slew.zip(tip);
             if let Step::Event(event) = step
                 && tools.update(event)
+                && slew.is_none()
             {
                 preview.changes.push(Change {
                     movements: preview.movements.len() as u32,
@@ -180,13 +201,63 @@ impl Preview {
                 });
             }
             if let Step::Event(Event::Turn(turn)) = step {
-                back = turn.place().inverse().unwrap_or(Affine3::IDENTITY);
+                center = turn.center;
                 if !is_only_for_a_tool(&program.steps[index + 1..]) {
                     if sides > 0 {
                         preview.layers.push(preview.len());
                     }
                     sides += 1;
                 }
+                if let Some((slew, tip)) = slew {
+                    // The tip stands still in the coordinates of the curves, so it goes around the part. All pieces take
+                    // the same time.
+                    let way = turn.way_from(&turn_before);
+                    let count = ((way[0].abs() + way[1].abs()) / SLEWING).ceil().max(1.0);
+                    let duration = slew.clock.duration();
+                    let first = preview.movements.len() as u32;
+                    let mut from = turn_before;
+                    for piece in 1..=count as u32 {
+                        let time = duration * f64::from(piece) / count;
+                        let share = if f64::from(piece) < count {
+                            slew.clock.distance_at(time)
+                        } else {
+                            1.0
+                        };
+                        let to = turn.on_the_way(&turn_before, share);
+                        tools.angles = to.angles;
+                        preview.changes.push(Change {
+                            movements: first,
+                            time: start + time - duration / count,
+                            tools,
+                        });
+                        let backs = [from, to]
+                            .map(|turn| turn.place().inverse().unwrap_or(Affine3::IDENTITY));
+                        let [a, b]: [Point3; 2] = backs.map(|back| back * tip);
+                        let ends = [a.x, a.y, a.z + lift, b.x, b.y, b.z + lift, 0.0, 0.0, 0.0];
+                        turns.push(Turning {
+                            piece: preview.len(),
+                            from: from.turn_of_work(),
+                            to: to.turn_of_work(),
+                        });
+                        preview.pieces.extend(ends.map(|number| number as f32));
+                        preview.pieces.push(Self::TRAVEL as f32);
+                        axes.extend(backs.into_iter().flat_map(|back| {
+                            let axis = back * Vec3::Z;
+                            [axis.x, axis.y, axis.z].map(|side| side as f32)
+                        }));
+                        from = to;
+                    }
+                    preview.movements.push(Movement {
+                        pieces: preview.len(),
+                        start,
+                        end: end.time,
+                        distance: end.distance,
+                        lines: written(index),
+                    });
+                }
+                back = turn.place().inverse().unwrap_or(Affine3::IDENTITY);
+                stands = turn.turn_of_work();
+                turn_before = **turn;
             }
             if let Step::Lean(lean) = step {
                 let angles = lean.degrees(1.0);
@@ -216,7 +287,9 @@ impl Preview {
                 }
                 Step::Travel(Travel { curve, .. }) | Step::Work(Work { curve, .. }) => {
                     let samples = curve.flatten(tolerance.output);
-                    samples.iter().map(|sample| sample.point).collect()
+                    let points: Vec<Point3> = samples.iter().map(|sample| sample.point).collect();
+                    tip = points.last().copied();
+                    points
                 }
                 Step::Event(_) => continue,
             };
@@ -248,6 +321,17 @@ impl Preview {
             };
             let pieces = points.len().saturating_sub(1) as f64;
             for (index, pair) in points.windows(2).enumerate() {
+                if is_turned {
+                    let from = stands;
+                    if let Step::Lean(lean) = step {
+                        stands = lean.motion.turn_of_work((index as f64 + 1.0) / pieces);
+                    }
+                    let known = turns.last().map_or(Rotation3::IDENTITY, |last| last.to);
+                    if from != known || stands != known {
+                        let (piece, to) = (preview.len(), stands);
+                        turns.push(Turning { piece, from, to });
+                    }
+                }
                 let (width, height) = match engagement {
                     Some(Engagement::Deposit { width, height }) => {
                         (width.at((index as f64 + 0.5) / pieces), height)
@@ -287,18 +371,13 @@ impl Preview {
                 start,
                 end: end.time,
                 distance: end.distance,
-                lines: {
-                    let up_to = |step: Option<usize>| {
-                        step.and_then(|step| lines.get(step)).copied().unwrap_or(0)
-                    };
-                    [up_to(index.checked_sub(1)), up_to(Some(index))]
-                },
+                lines: written(index),
             });
         }
         preview.layers.resize(tops.len(), preview.len());
         preview.milled = Milled::new(verified, plan);
         if is_turned {
-            preview.turned = Turned::new(verified, plan, axes);
+            preview.turned = Turned::new(verified, plan, axes, (center, turns));
         }
         preview
     }
@@ -340,6 +419,12 @@ impl Preview {
     pub fn length(&self, movement: usize) -> f64 {
         let end = |index: usize| self.movements.get(index).map_or(0.0, |one| one.distance);
         end(movement) - movement.checked_sub(1).map_or(0.0, end)
+    }
+
+    /// Whether only the rotary axes turn during a movement, and the tool stands still.
+    pub fn is_turning(&self, movement: usize) -> bool {
+        let is_still = |one: &Movement| one.end > one.start && self.length(movement) == 0.0;
+        self.turned.is_some() && self.movements.get(movement).is_some_and(is_still)
     }
 
     /// The average speed of a movement, in mm/s: its length divided by its time, so it includes
@@ -389,15 +474,26 @@ impl Preview {
                 ..self.moment_after(movement)
             };
         }
+        let before = movement.checked_sub(1);
+        let first = before.map_or(0, |index| self.movements[index].pieces);
         let length = self.length(movement);
+        if length == 0.0 && current.end > current.start {
+            // Only the axes turn. All pieces take the same time.
+            let count = f64::from(current.pieces - first);
+            let done = (time - current.start) / (current.end - current.start) * count;
+            return Moment {
+                movement,
+                piece: first + (done as u32).min(current.pieces - first - 1),
+                share: done.fract() as f32,
+                is_waiting: false,
+            };
+        }
         let left = current.distance - self.clock.distance_at(time);
         let share = if length > 0.0 {
             (1.0 - left / length).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let before = movement.checked_sub(1);
-        let first = before.map_or(0, |index| self.movements[index].pieces);
         let chords = (first..current.pieces).map(|piece| {
             let [start, end] = self.ends(piece);
             start.distance(end)
@@ -433,6 +529,9 @@ impl Preview {
             Some(one) if lines > one.lines[0] => {
                 let [first, last] = one.lines.map(f64::from);
                 let share = (f64::from(lines) - first) / (last - first);
+                if self.length(done) == 0.0 {
+                    return one.start + (one.end - one.start) * share;
+                }
                 let wanted = one.distance - self.length(done) * (1.0 - share);
                 let (mut early, mut late) = (one.start, one.end);
                 for _ in 0..40 {

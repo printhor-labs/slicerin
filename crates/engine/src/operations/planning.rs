@@ -2,13 +2,16 @@
 
 use std::cell::RefCell;
 use std::fmt;
+use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Evidence, Monitor, Severity, Stage};
 use slicerin_cut::{Sheet, SheetPart};
 use slicerin_fdm::{FdmInput, FdmPart, LayerPlan, PlanError, Preparation};
-use slicerin_kernel::{Affine2, Bounds3, Frame, Point2, Point3, Solid, Tolerance, Vec2, Vec3};
+use slicerin_kernel::{
+    Affine2, Bounds3, Frame, Obstacles, Point2, Point3, Solid, Tolerance, Vec2, Vec3,
+};
 use slicerin_mill::{MillInput, MillPart};
 use slicerin_motion::{Machine, Program};
 
@@ -291,6 +294,7 @@ struct Finished {
     tops: Vec<f64>,
     lift: f64,
     stock: Option<Bounds3>,
+    parts: Option<Arc<Obstacles>>,
     origin: Vec3,
 }
 
@@ -335,6 +339,7 @@ impl PreparedPlan {
             tops: preparation.tops().collect(),
             lift: 0.0,
             stock: None,
+            parts: None,
             origin: Vec3::ZERO,
         }
     }
@@ -362,6 +367,7 @@ impl PreparedPlan {
                     // The beam is in focus on the surface of the sheet.
                     lift: *height,
                     stock: None,
+                    parts: None,
                     origin: Vec3::ZERO,
                 })
             }
@@ -382,6 +388,7 @@ impl PreparedPlan {
                     tops: plan.levels,
                     lift: -plan.stock.min().z,
                     stock: Some(plan.stock),
+                    parts: plan.parts.map(Arc::new),
                     origin: plan.origin - Point3::ORIGIN,
                 })
             }
@@ -560,6 +567,7 @@ fn keep(
         tops,
         lift,
         stock,
+        parts,
         origin,
     } = finished;
     let (diagnostics, occurrences) = group(diagnostics, |layer| {
@@ -581,6 +589,7 @@ fn keep(
         tops,
         lift,
         stock,
+        parts,
         origin,
         occurrences,
         document: session.document().clone(),

@@ -246,15 +246,37 @@ pub fn heading(ui: &mut Ui, text: &str) -> egui::Response {
     label
 }
 
-/// A name on the left, which is translated, and a value on the right.
+/// The width of a text in one line, in points.
+fn text_width(ui: &Ui, text: &str, style: egui::TextStyle) -> f32 {
+    let font = style.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, theme::TEXT);
+    galley.size().x
+}
+
+/// A name on the left, which is translated, and a value on the right, or below if there is no space.
 fn fact(ui: &mut Ui, name: &str, value: impl Into<String>) {
     ui.spacing_mut().interact_size.y = 20.0;
-    ui.horizontal(|ui| {
+    let (name, value) = (tr(name), value.into());
+    let widths = [&name, &value].map(|text| text_width(ui, text, egui::TextStyle::Body));
+    let fits = widths[0] + widths[1] + ui.spacing().item_spacing.x <= ui.available_width();
+    let name = RichText::new(name).color(theme::MUTED);
+    let show = |ui: &mut Ui| {
         landmark(ui, egui::Role::Paragraph, "");
-        ui.label(RichText::new(tr(name)).color(theme::MUTED));
-        let layout = egui::Layout::right_to_left(egui::Align::Center);
-        ui.with_layout(layout, |ui| ui.label(value.into()));
-    });
+        ui.label(name);
+        let layout = if fits {
+            egui::Layout::right_to_left(egui::Align::Center)
+        } else {
+            egui::Layout::top_down(egui::Align::Max)
+        };
+        ui.with_layout(layout, |ui| ui.label(value));
+    };
+    if fits {
+        ui.horizontal(show);
+    } else {
+        ui.vertical(show);
+    }
 }
 
 /// Something that the user should look at. It is translated here.

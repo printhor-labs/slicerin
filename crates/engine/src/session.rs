@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use slicerin_cam::monitor::Monitor;
-use slicerin_kernel::{Bounds3, Tolerance, Vec3};
+use slicerin_kernel::{Bounds3, Obstacles, Tolerance, Vec3};
 use slicerin_motion::{Machine, Program, Verified, verify_watched};
 
 use crate::document::{Document, Form, History, ObjectId};
@@ -54,6 +54,8 @@ pub(crate) struct Plan {
     pub lift: f64,
     /// The material before milling, in the coordinates of the program.
     pub stock: Option<Bounds3>,
+    /// The surface of the parts in the same coordinates, if the machine turns them.
+    pub parts: Option<Arc<Obstacles>>,
     /// Where the G-code has its origin, in the coordinates of the program.
     pub origin: Vec3,
     /// All its diagnostics.

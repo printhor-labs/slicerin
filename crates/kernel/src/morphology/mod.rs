@@ -3,6 +3,7 @@
 mod curve_offset;
 mod cutter;
 mod detail;
+mod distance_grid;
 mod edge_finish;
 mod faces;
 mod height_field;
@@ -23,6 +24,7 @@ mod tool_body;
 
 pub use curve_offset::CurveOffset;
 pub use cutter::{Cutter, CutterSurface};
+pub use distance_grid::DistanceGrid;
 pub use edge_finish::{EdgeKind, Finish, SharpLine};
 pub use faces::SolidFace;
 pub use height_field::{Bite, Ceiling, HeightField, SeenFrom};

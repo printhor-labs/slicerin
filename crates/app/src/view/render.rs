@@ -6,7 +6,9 @@ use bytemuck::{Pod, Zeroable, cast_slice};
 use eframe::egui::{Color32, TextureId};
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu::{self, util::DeviceExt as _};
-use slicerin_engine::{CONTACT, Milled, Moment, Point3, Preview, Rotation3, Vec3, WorkSpace};
+use slicerin_engine::{
+    Affine3, CONTACT, Milled, Moment, Point3, Preview, Rotation3, Vec3, WorkSpace,
+};
 
 use crate::theme;
 
@@ -65,6 +67,8 @@ pub struct Material {
 pub struct Seen {
     /// The matrix from the scene to the picture.
     pub projection: [[f32; 4]; 4],
+    /// Where the machine has turned everything but itself.
+    pub place: Affine3,
     /// Where the camera is.
     pub eye: Point3,
     /// The direction towards the light.
@@ -73,6 +77,37 @@ pub struct Seen {
     pub unit: f64,
     /// The same for a line of one point.
     pub point: f64,
+}
+
+impl Seen {
+    /// The same picture in the coordinates of what the machine has turned.
+    ///
+    /// # References
+    ///
+    /// - [Transformation matrix](https://en.wikipedia.org/wiki/Transformation_matrix)
+    fn seen_by_work(&self) -> Self {
+        let Some(back) = self.place.inverse() else {
+            return *self;
+        };
+        let column = |v: Vec3, w: f32| {
+            let v = [v.x, v.y, v.z].map(|value| value as f32);
+            let [x, y, z, shift] = self.projection;
+            [0, 1, 2, 3].map(|row| x[row] * v[0] + y[row] * v[1] + z[row] * v[2] + shift[row] * w)
+        };
+        let place = self.place;
+        Self {
+            projection: [
+                column(place * Vec3::X, 0.0),
+                column(place * Vec3::Y, 0.0),
+                column(place * Vec3::Z, 0.0),
+                column(place * Point3::ORIGIN - Point3::ORIGIN, 1.0),
+            ],
+            place: Affine3::IDENTITY,
+            eye: back * self.eye,
+            light: back * self.light,
+            ..*self
+        }
+    }
 }
 
 /// The place, the colour and the rotation of a part, for the graphics card.
@@ -156,8 +191,9 @@ struct Target {
 /// Everything on the graphics card.
 pub struct Renderer {
     state: RenderState,
-    uniforms: wgpu::Buffer,
-    group: wgpu::BindGroup,
+    /// For the machine, and for what it may turn.
+    uniforms: [wgpu::Buffer; 2],
+    groups: [wgpu::BindGroup; 2],
     lines: wgpu::RenderPipeline,
     part: wgpu::RenderPipeline,
     cut: wgpu::RenderPipeline,
@@ -175,7 +211,7 @@ pub struct Renderer {
     preview: Option<Loaded<crate::job::Sliced>>,
     material: Option<LoadedMatter>,
     /// What the current picture shows.
-    drawn: Option<(Uniforms, [u32; 2])>,
+    drawn: Option<([Uniforms; 2], [u32; 2])>,
 }
 
 impl Renderer {
@@ -183,11 +219,13 @@ impl Renderer {
     pub fn new(state: &RenderState) -> Self {
         let device = &state.device;
         let shader = device.create_shader_module(wgpu::include_wgsl!("scene.wgsl"));
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene"),
-            size: size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let uniforms = ["machine", "scene"].map(|label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size_of::<Uniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene"),
@@ -202,13 +240,15 @@ impl Renderer {
                 count: None,
             }],
         });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniforms.as_entire_binding(),
-            }],
+        let groups = uniforms.each_ref().map(|uniforms| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scene"),
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                }],
+            })
         });
         let pipeline = |kind: &Kind| kind.pipeline(device, &shader, &layout);
         Self {
@@ -282,7 +322,7 @@ impl Renderer {
             }),
             state: state.clone(),
             uniforms,
-            group,
+            groups,
             target: None,
             texture: None,
             bed: None,
@@ -306,14 +346,16 @@ impl Renderer {
         let limit = self.state.device.limits().max_texture_dimension_2d;
         let size = size.map(|length| length.clamp(1, limit));
         let is_new = self.load(machine, content);
-        let uniforms = uniforms(seen, content);
+        let uniforms = [*seen, seen.seen_by_work()].map(|seen| uniforms(&seen, content));
         let texture = self.prepare_target(size);
         if !is_new && self.drawn == Some((uniforms, size)) {
             return texture;
         }
         self.drawn = Some((uniforms, size));
         let queue = &self.state.queue;
-        queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
+        for (buffer, uniforms) in self.uniforms.iter().zip(&uniforms) {
+            queue.write_buffer(buffer, 0, bytemuck::bytes_of(uniforms));
+        }
         let mut encoder = self
             .state
             .device
@@ -349,7 +391,7 @@ impl Renderer {
             }),
             ..Default::default()
         });
-        pass.set_bind_group(0, &self.group, &[]);
+        pass.set_bind_group(0, &self.groups[0], &[]);
         if let Some((_, buffer, count)) = &self.bed {
             pass.set_pipeline(&self.lines);
             pass.set_vertex_buffer(0, buffer.slice(..));
@@ -360,6 +402,7 @@ impl Renderer {
             pass.set_vertex_buffer(0, arrows.slice(..));
             pass.draw(0..*count, 0..1);
         }
+        pass.set_bind_group(0, &self.groups[1], &[]);
         match (content, &self.preview) {
             (Content::Parts(shapes), _) => {
                 pass.set_pipeline(&self.part);
@@ -386,7 +429,9 @@ impl Renderer {
                 pass.set_pipeline(if is_whole { &self.part } else { &self.cut });
                 self.encode_shapes(&mut pass, models);
                 let [start, end] = pieces(&preview.preview, options);
-                if end > start && !(options.shows_difference && material.is_some()) {
+                let shows_material =
+                    material.is_some() || (options.shows_model && preview.preview.is_turned());
+                if end > start && !(options.shows_difference && shows_material) {
                     // The first instance is always zero, because WebGL has no other one.
                     let first = u64::from(start) * (Preview::STRIDE * size_of::<f32>()) as u64;
                     pass.set_pipeline(&self.beads);
@@ -1006,6 +1051,7 @@ mod tests {
         let preview = Arc::new(sliced);
         let seen = Seen {
             projection: [[0.0; 4]; 4],
+            place: Affine3::IDENTITY,
             eye: Point3::ORIGIN,
             light: Vec3::Z,
             unit: 1.0,
@@ -1038,6 +1084,41 @@ mod tests {
         // Nothing lies below the first layer, also before it begins.
         assert!(!look(0, true).0);
         assert!(look(0, true).1 == look(0, false).1);
+    }
+
+    #[test]
+    fn what_the_machine_turns_is_seen_where_it_is() {
+        let camera = crate::view::Camera::new(Point3::new(110.0, 110.0, 10.0), 40.0);
+        let turn = Rotation3::from_axis_angle(Vec3::new(1.0, 0.5, 0.2), 0.8).unwrap();
+        let place = Affine3::rotation_about(Point3::new(100.0, 90.0, -15.0), turn);
+        let seen = Seen {
+            projection: camera.matrix(1.5),
+            place,
+            eye: camera.position(),
+            light: camera.light(),
+            unit: 1.0,
+            point: 1.0,
+        };
+        let on_screen = |seen: &Seen, point: Point3| {
+            let point = [point.x, point.y, point.z, 1.0];
+            let row = |row: usize| -> f64 {
+                let columns = seen.projection.iter().zip(point);
+                columns
+                    .map(|(column, at)| f64::from(column[row]) * at)
+                    .sum()
+            };
+            [row(0) / row(3), row(1) / row(3), row(2) / row(3)]
+        };
+        let own = seen.seen_by_work();
+        for point in [Point3::ORIGIN, Point3::new(120.0, 80.0, 25.0)] {
+            let (a, b) = (on_screen(&seen, place * point), on_screen(&own, point));
+            assert!(
+                a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4),
+                "{a:?} {b:?}"
+            );
+        }
+        assert!((place * own.eye).distance(seen.eye) < 1e-9);
+        assert!((place * own.light - seen.light).norm() < 1e-9);
     }
 
     #[test]

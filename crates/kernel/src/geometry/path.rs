@@ -99,7 +99,8 @@ impl Path2 {
     }
 
     /// The parts between some lengths, in mm, which must be in order. Each one comes with the length
-    /// where it starts. Those without length are left out. `accuracy` is that of the lengths.
+    /// where it starts. Those without length are left out, as are those between lengths that differ by
+    /// less than `accuracy`, which is that of the lengths.
     ///
     /// # References
     ///
@@ -108,27 +109,37 @@ impl Path2 {
         let mut parts = Vec::new();
         let mut current: Vec<Curve2> = Vec::new();
         let (mut done, mut first) = (0.0, 0.0);
+        // Where the current part really starts: at a joint, if `first` is next to it.
+        let mut start = 0.0;
         let mut cuts = lengths.iter().copied().peekable();
         for curve in &self.curves {
             let length = curve.length(accuracy);
             let mut from = 0.0;
             while let Some(cut) = cuts.next_if(|cut| *cut < done + length) {
-                let at = if cut <= done + accuracy {
-                    0.0
+                first = if cut <= start + accuracy {
+                    // Nothing is between them.
+                    cut
                 } else {
-                    curve.parameter_at_length(cut - done, accuracy)
+                    let (at, place) = if cut <= done + accuracy {
+                        (0.0, done)
+                    } else if cut >= done + length - accuracy {
+                        (1.0, done + length)
+                    } else {
+                        (curve.parameter_at_length(cut - done, accuracy), cut)
+                    };
+                    current.extend(curve.trim(from, at));
+                    if !current.is_empty() {
+                        let curves = std::mem::take(&mut current);
+                        parts.push((first, Self { curves }));
+                    }
+                    (from, start) = (at.max(from), place);
+                    cut
                 };
-                current.extend(curve.trim(from, at));
-                if !current.is_empty() {
-                    let curves = std::mem::take(&mut current);
-                    parts.push((first, Self { curves }));
-                }
-                (from, first) = (at.max(from), cut);
             }
             current.extend(curve.trim(from, 1.0));
             done += length;
         }
-        if !current.is_empty() {
+        if !current.is_empty() && (done > start || parts.is_empty()) {
             parts.push((first, Self { curves: current }));
         }
         parts
@@ -275,6 +286,38 @@ mod tests {
         let turned = path.starting_near(Point2::new(9.0, 9.0));
         assert_eq!(turned.start(), corners[2]);
         assert!((turned.length(1e-6) - path.length(1e-6)).abs() < 1e-9);
+    }
+
+    /// Lengths that were added in another order differ in their last digits from those of the curves.
+    #[test]
+    fn a_division_next_to_a_joint_leaves_no_part_without_length() {
+        let corners = [
+            (134.5, 165.4),
+            (137.7, 161.9),
+            (141.3, 170.2),
+            (134.5, 165.4),
+        ];
+        let corners = corners.map(|(x, y)| Point2::new(x, y));
+        let sides = corners
+            .windows(2)
+            .map(|pair| Line::new(pair[0], pair[1]).into());
+        let path = Path2::new(sides.collect(), 0.0).unwrap();
+        let first = path.curves()[0].length(1e-3);
+        let whole = path.length(1e-3);
+        for (joint, count) in [(0.0, 1), (first, 2), (2.0, 2), (whole, 1)] {
+            for cuts in [
+                vec![joint.next_down()],
+                vec![joint],
+                vec![joint.next_up()],
+                vec![joint.next_down(), joint, joint.next_up()],
+            ] {
+                let parts = path.divided(&cuts, 1e-3);
+                assert_eq!(parts.len(), count, "{cuts:?}: {parts:?}");
+                let lengths = parts.iter().map(|part| part.1.length(1e-3));
+                assert!(lengths.clone().all(|length| length > 1e-3), "{parts:?}");
+                assert!((lengths.sum::<f64>() - whole).abs() < 1e-9);
+            }
+        }
     }
 
     #[test]

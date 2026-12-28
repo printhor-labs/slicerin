@@ -203,6 +203,9 @@ pub struct Turn {
     /// The angles of the axes A, B and C, in degrees and as the controller counts them. `None` for an
     /// axis that the machine does not have.
     pub angles: [Option<f64>; 3],
+    /// The rotary axes and their angles, to know how they get from one position to the next. `None` for a machine
+    /// without them.
+    pub axes: Option<TurnedAxes>,
     /// How the work is turned, compared with all axes at zero.
     pub rotation: Rotation3,
     /// The point where all axes meet. The axes of a head do not go through it, but the frame that tilts with the
@@ -213,13 +216,18 @@ pub struct Turn {
     pub tilt: Option<Tilt>,
 }
 
-/// How a head stands that tilts the tool.
+/// The rotary axes of a machine in some position.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct Tilt {
-    /// All rotary axes of the machine. Those of the head turn the other way here, as a table would.
+pub struct TurnedAxes {
+    /// All of them. Those of a head turn the other way here, as a table would.
     pub table: RotaryTable,
     /// Their angles in radians.
     pub angles: [f64; 2],
+}
+
+/// How a head stands that tilts the tool.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Tilt {
     /// Which of them the head has.
     pub axes: HeadAxes,
     /// How far the lower end of the holder of the tool is from the pivot, where the axes of the head meet, in mm.
@@ -243,6 +251,7 @@ impl Turn {
     /// The position in which nothing is turned, for a machine without rotary axes.
     pub const NONE: Self = Self {
         angles: [None; 3],
+        axes: None,
         rotation: Rotation3::IDENTITY,
         center: Point3::ORIGIN,
         tilt: None,
@@ -253,12 +262,50 @@ impl Turn {
         Affine3::rotation_about(self.center, self.rotation)
     }
 
+    /// How the work itself is turned in the machine. This only differs from [`rotation`](Self::rotation) if a head has
+    /// some of the axes.
+    pub fn turn_of_work(&self) -> Rotation3 {
+        let tilted = self.tilt.zip(self.axes);
+        tilted.map_or(self.rotation, |(tilt, axes)| {
+            tilt.head(None).turn_of_work(&axes.table, axes.angles)
+        })
+    }
+
+    /// The angles of both axes in radians. Zero for those that the machine does not have.
+    fn both(&self) -> [f64; 2] {
+        self.axes.map_or([0.0; 2], |axes| axes.angles)
+    }
+
+    /// How far both axes turn to get here from another position, in radians.
+    pub fn way_from(&self, before: &Self) -> [f64; 2] {
+        let (from, to) = (before.both(), self.both());
+        [to[0] - from[0], to[1] - from[1]]
+    }
+
+    /// The position after a share of the way from another one, from 0 to 1. Both axes begin and end together.
+    pub fn on_the_way(&self, before: &Self, share: f64) -> Self {
+        let Some(axes) = self.axes.filter(|_| share < 1.0) else {
+            return *self;
+        };
+        let between = |from: f64, to: f64| from + (to - from) * share;
+        let (from, to) = (before.both(), axes.angles);
+        let angles = [0, 1].map(|axis| between(from[axis], to[axis]));
+        Self {
+            angles: [0, 1, 2].map(|axis| {
+                self.angles[axis].map(|to| between(before.angles[axis].unwrap_or(0.0), to))
+            }),
+            axes: Some(TurnedAxes { angles, ..axes }),
+            rotation: axes.table.rotation(angles),
+            ..*self
+        }
+    }
+
     /// From the coordinates of the curves to where the linear axes of the machine have to be. This only differs if a
     /// head tilts the tool.
     pub fn in_machine(&self, tool: Option<&Tool>) -> Affine3 {
-        let tilt = self.tilt.map(|tilt| {
+        let tilt = self.tilt.zip(self.axes).map(|(tilt, axes)| {
             let head = tilt.head(tool);
-            head.place(&tilt.table, self.center, tilt.angles)
+            head.place(&axes.table, self.center, axes.angles)
         });
         tilt.unwrap_or(Affine3::IDENTITY)
     }
@@ -291,20 +338,19 @@ impl Turn {
         tool: Option<&Tool>,
         tolerance: f64,
     ) -> Vec<TableMotion> {
-        let Some(tilt) = self.tilt else {
+        let Some((tilt, axes)) = self.tilt.zip(self.axes) else {
             return Vec::new();
         };
-        let from = before.and_then(|before| before.tilt);
-        let from = from.map_or([0.0; 2], |from| from.angles);
+        let from = before.map_or([0.0; 2], Self::both);
         let angles = |share: f64| {
-            [0, 1].map(|index| from[index] + (tilt.angles[index] - from[index]) * share)
+            [0, 1].map(|index| from[index] + (axes.angles[index] - from[index]) * share)
         };
         let between = |start: f64, end: f64| {
             let [from, to] = [start, end].map(|share| TablePosition {
                 tip,
                 angles: angles(share),
             });
-            let motion = TableMotion::new(tilt.table, self.center, from, to);
+            let motion = TableMotion::new(axes.table, self.center, from, to);
             motion.with_head(Some(tilt.head(tool)))
         };
         let reach = tip.distance(self.center) + tilt.head(tool).pivot;
@@ -515,9 +561,8 @@ mod tests {
             angles: [None, Some(-tilt.to_degrees()), Some(28.65)],
             rotation: table.rotation(angles),
             center: Point3::new(5.0, 6.0, 7.0),
+            axes: Some(TurnedAxes { table, angles }),
             tilt: Some(Tilt {
-                table,
-                angles,
                 axes: HeadAxes::First,
                 to_holder: 120.0,
                 ram: None,
@@ -546,6 +591,19 @@ mod tests {
             assert!(way.position(0.5).tip.distance(tip) < 0.01);
         }
         assert_eq!(Turn::NONE.movements_from(None, tip, None, 0.01), []);
+    }
+
+    #[test]
+    fn axes_go_straight_on_between_two_positions() {
+        let (before, after) = (turn(0.0), turn(1.4));
+        assert_eq!(after.way_from(&before), [1.4, 0.0]);
+        assert_eq!(after.on_the_way(&before, 1.0), after);
+        let half = after.on_the_way(&before, 0.5);
+        assert_eq!(half.axes, turn(0.7).axes);
+        assert_eq!(half.rotation, turn(0.7).rotation);
+        assert!((half.angles[1].unwrap() + 0.7_f64.to_degrees()).abs() < 1e-12);
+        // Without axes there is nothing in between.
+        assert_eq!(Turn::NONE.on_the_way(&after, 0.5), Turn::NONE);
     }
 
     #[test]

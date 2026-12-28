@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Portion};
 use slicerin_kernel::{
-    Affine3, Arc2, Bounds2, Bounds3, Cutter, CutterSurface, Frame, HeightField, Join, Line, Path2,
-    Point2, Point3, Region2, Rotation3, Solid, SolidError, Surface, Vec3,
+    Affine3, Arc2, Bounds2, Bounds3, Cutter, CutterSurface, Frame, HeightField, Join, Line,
+    Obstacles, Path2, Point2, Point3, Region2, Rotation3, Solid, SolidError, Surface, Vec3,
 };
 use slicerin_motion::{
     Blank, CONTACT, Event, Head, Machine, Material, Program, RamRoom, Role, Route, Step, Tool, Turn,
@@ -768,6 +768,7 @@ pub fn plan(
                 max_speed: machine.max_spindle_rpm,
                 blanks: Arc::from(blanks),
                 swing: setup.swing,
+                rotary: Some(settings.rotary_limits()),
                 leaning,
                 nose: machine.nose(),
             },
@@ -775,6 +776,9 @@ pub fn plan(
         stock: setup.stock,
         levels,
         origin: setup.center,
+        parts: Some(Obstacles::new(
+            setup.parts.iter().map(|solid| (solid, Vec3::ZERO)),
+        )),
     })
 }
 
@@ -1849,10 +1853,9 @@ mod tests {
             );
             assert!(turns[0].is_upright());
             for turn in &turns {
-                let tilt = turn.tilt.unwrap();
                 // As it would be on a table, but the head shows the angle with the other sign.
                 let first = turn.angles[0].or(turn.angles[1]).unwrap();
-                assert!((first + tilt.angles[0].to_degrees()).abs() < 1e-9);
+                assert!((first + turn.axes.unwrap().angles[0].to_degrees()).abs() < 1e-9);
             }
         }
     }

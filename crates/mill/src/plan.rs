@@ -10,8 +10,8 @@ use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Portion, Stage}
 use slicerin_cam::settings::InvalidSetting;
 use slicerin_kernel::{
     Arc2, Bounds2, Bounds3, Curve, Cutter, CutterSurface, FillRule, HeightField, Join, Location,
-    Outline, Part, Path2, Point2, Point3, Region2, RegionError, Solid, SolidError, Tolerance, Vec2,
-    Vec3,
+    Obstacles, Outline, Part, Path2, Point2, Point3, Region2, RegionError, Solid, SolidError,
+    Tolerance, Vec2, Vec3,
 };
 use slicerin_motion::{Blank, Event, Head, Machine, Material, Program, Role, Route, Turn};
 use thiserror::Error;
@@ -79,6 +79,8 @@ pub struct MillPlan {
     pub levels: Vec<f64>,
     /// Where the G-code has its origin. With rotary axes it is the point where they meet.
     pub origin: Point3,
+    /// The surface of the parts with all rotary axes at zero, if the machine has such axes.
+    pub parts: Option<Obstacles>,
 }
 
 /// Why something cannot be milled.
@@ -324,6 +326,7 @@ pub fn plan(
             WorkOrigin::Bed => Point3::ORIGIN,
         },
         levels: job.levels,
+        parts: None,
     })
 }
 
@@ -872,6 +875,7 @@ impl<'a> Job<'a> {
                     part_volume,
                 }]),
                 swing: 0.0,
+                rotary: None,
                 leaning: None,
                 nose: machine.nose(),
             },
