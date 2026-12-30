@@ -51,7 +51,7 @@ Steps of the top, read from the G-code by a separate program: the spread of the 
 | Lens, nozzle 4 mm below a head of 60 mm (the usual settings) | 0.043 mm | 0.029 mm |
 | Roof of the 3DBenchy, layers of 0.4 mm, nozzle 4 mm below a head of 60 mm | 0.108 mm, 4 steps | 0.028 mm, no step |
 
-Time from the file to the G-code for a curved part of 80,000 triangles (`performance curved`): 6.3 s natively, and 8.2 s with 327 MiB in wasm, with the same
+Time from the file to the G-code for a curved part of 80,000 triangles (`performance curved`): 6.3 s natively, and 7.8 s with 264 MiB in wasm, with the same
 G-code (2.7 s and 4.1 s before surfaces gave way as a whole, because the equations are solved more often). The test allows 15 s and 512 MiB.
 
 ## Consequences
