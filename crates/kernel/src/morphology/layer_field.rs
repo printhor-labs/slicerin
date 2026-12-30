@@ -218,10 +218,11 @@ impl LayerField {
     /// A layer has the slope of the surface above it if `∇ ln ρ = ∇T / (T − b)`, where `T` is the height of the surface. So
     /// the logarithm of `ρ` is the solution of a problem of least squares, whose equations are linear: surfaces that are
     /// level or have less than the largest slope give the gradients, and between them it changes as little as possible.
-    /// Sides that are then too steep get more weight. What still is outside of the limits afterwards is
-    /// made smaller, so that they are always kept.
+    /// This is repeated with new weights. Sides that are too steep get more, and surfaces that cannot be followed get less, the
+    /// small ones first, so that the others are followed exactly. Where the head has no room, one end of the rise gives way.
+    /// What still is outside of the limits afterwards is made smaller, so that they are always kept.
     ///
-    /// Each group of solids that touch, seen from above, gets a factor of its own, with which the surfaces are where a layer
+    /// Each group of solids that touch, seen from above, gets a factor of its own, and each surface moves to where a layer
     /// ends.
     ///
     /// # References
@@ -258,9 +259,8 @@ impl LayerField {
         }
         // If the head has no room, either the low or the high end of a rise can give way. Which one keeps more surfaces
         // depends on the part.
-        let has_room = groups
-            .iter()
-            .all(|group| system.has_room(group, &logarithms, 1.0, &room));
+        let has_room = system.has_room(&groups, &logarithms, &room);
+        let has_room = has_room.into_iter().all(|has_room| has_room);
         let ends: &[End] = if has_room {
             &[End::Low]
         } else {
@@ -273,8 +273,8 @@ impl LayerField {
             values = system.clip(&values, &room, end);
             for group in &groups {
                 system.scale(group, &mut values);
-                system.make_room(group, &mut values, &room);
             }
+            system.make_room(&groups, &mut values, &room);
             let followed = system.followed(&values);
             if best.as_ref().is_none_or(|(most, ..)| followed > *most) {
                 best = Some((followed, values, system, end));
@@ -953,9 +953,11 @@ impl<'a> System<'a> {
     ///
     /// # References
     ///
-    /// - S. Geman and D. E. McClure (1987), *Statistical methods for tomographic image reconstruction*, Bulletin of the
-    ///   International Statistical Institute 52(4), 5–21
-    /// - [Iteratively reweighted least squares](https://en.wikipedia.org/wiki/Iteratively_reweighted_least_squares)
+    /// - M. J. Black and A. Rangarajan (1996), *On the unification of line processes, outlier rejection, and robust statistics
+    ///   with applications in early vision*, [doi:10.1007/BF00131148](https://doi.org/10.1007/BF00131148), with the function of
+    ///   Geman and McClure
+    /// - P. W. Holland and R. E. Welsch (1977), *Robust regression using iteratively reweighted least-squares*,
+    ///   [doi:10.1080/03610927708827533](https://doi.org/10.1080/03610927708827533)
     fn solve_and_weigh(&mut self, values: &mut [f64], round: usize) -> bool {
         self.solve(values);
         // At first everything counts, and then less and less of what is wrong. Small surfaces give way first, so that
@@ -1176,39 +1178,54 @@ impl<'a> System<'a> {
         true
     }
 
-    /// Whether no layer of a group rises into the head beside the nozzle if all changes are multiplied by `share`.
-    fn has_room(&self, group: &[usize], values: &[f64], share: f64, room: &Room) -> bool {
-        let values: Vec<f64> = values.iter().map(|value| value * share).collect();
-        [End::Low, End::High].into_iter().any(|end| {
-            let clipped = self.clip(&values, room, end);
-            group
-                .iter()
-                .all(|&node| (clipped[node] - values[node]).abs() <= 1e-9)
-        })
+    /// Whether no layer rises into the head beside the nozzle, for each group.
+    fn has_room(&self, groups: &[Vec<usize>], values: &[f64], room: &Room) -> Vec<bool> {
+        let clipped = [End::Low, End::High].map(|end| self.clip(values, room, end));
+        let is_kept = |group: &Vec<usize>, clipped: &[f64]| {
+            let mut nodes = group.iter();
+            nodes.all(|&node| (clipped[node] - values[node]).abs() <= 1e-9)
+        };
+        let groups = groups.iter();
+        groups
+            .map(|group| clipped.iter().any(|clipped| is_kept(group, clipped)))
+            .collect()
     }
 
-    /// Makes all changes smaller, so that no layer of a group rises into the head beside the nozzle. Usually there is
-    /// nothing left to do.
+    /// Makes all changes of a group smaller, so that none of its layers rises into the head beside the nozzle. Usually there
+    /// is nothing left to do.
     ///
     /// # References
     ///
     /// - [Bisection method](https://en.wikipedia.org/wiki/Bisection_method)
-    fn make_room(&self, group: &[usize], values: &mut [f64], room: &Room) {
-        if self.has_room(group, values, 1.0, room) {
+    fn make_room(&self, groups: &[Vec<usize>], values: &mut [f64], room: &Room) {
+        const HALVINGS: usize = 12;
+        let has_room = self.has_room(groups, values, room);
+        if has_room.iter().all(|&has_room| has_room) {
             return;
         }
-        let (mut low, mut high) = (0.0, 1.0);
-        for _ in 0..12 {
-            let middle = 0.5 * (low + high);
-            if self.has_room(group, values, middle, room) {
-                low = middle;
-            } else {
-                high = middle;
+        // Without any changes there is always room.
+        let mut shares: Vec<[f64; 2]> = has_room
+            .iter()
+            .map(|&has_room| if has_room { [1.0; 2] } else { [0.0, 1.0] })
+            .collect();
+        let scaled = |share: &dyn Fn(usize) -> f64| {
+            let mut scaled = values.to_vec();
+            for (index, group) in groups.iter().enumerate() {
+                for &node in group {
+                    scaled[node] *= share(index);
+                }
+            }
+            scaled
+        };
+        for _ in 0..HALVINGS {
+            let middle = |index: usize| (shares[index][0] + shares[index][1]) / 2.0;
+            let has_room = self.has_room(groups, &scaled(&middle), room);
+            for (share, has_room) in shares.iter_mut().zip(has_room) {
+                share[usize::from(!has_room)] = (share[0] + share[1]) / 2.0;
             }
         }
-        for &node in group {
-            values[node] *= low;
-        }
+        let smaller = scaled(&|index| shares[index][0]);
+        values.copy_from_slice(&smaller);
     }
 
     /// Adds a number to all values of a group: the one with which the layers are as thick as usual in the
@@ -1340,11 +1357,10 @@ impl<'a> System<'a> {
         }
         let mut moved = values.clone();
         self.settle(&mut moved, AGAIN, end, rooms);
-        let is_allowed = groups.iter().all(|group| {
-            let mut triangles = self.triangles_of(group);
-            triangles.all(|triangle| self.excess(triangle, &moved) <= 1.0)
-                && self.has_room(group, &moved, 1.0, rooms[0])
-        });
+        let mut has_room = self.has_room(groups, &moved, rooms[0]).into_iter();
+        let mut triangles = self.triangles.iter();
+        let is_allowed = has_room.all(|has_room| has_room)
+            && triangles.all(|triangle| self.excess(triangle, &moved) <= 1.0);
         if is_allowed {
             *values = moved;
         }

@@ -257,8 +257,13 @@ pub fn plan_speed(
         gap,
         ..Certificate::default()
     };
-    let mut phases = Vec::with_capacity(parts.len());
+    let mut phases = Vec::new();
     if limits.jerk == [f64::INFINITY; 3] {
+        // There are millions of them, and growing would need the memory for two copies at a time.
+        let counts = parts.iter().enumerate();
+        let counts =
+            counts.map(|(index, part)| part.phases(nodes[index], nodes[index + 1]).count());
+        phases.reserve_exact(counts.sum());
         for (index, part) in parts.iter().enumerate() {
             for phase in part.phases(nodes[index], nodes[index + 1]) {
                 certificate.add_phase(part, &phase, 0.0, &limits);
@@ -276,7 +281,9 @@ pub fn plan_speed(
                 jerk: part.jerk,
             }));
         }
-        let mut pieces = smooth::smoothed(&ceilings).into_iter().peekable();
+        let pieces = smooth::smoothed(&ceilings);
+        phases.reserve_exact(pieces.len());
+        let mut pieces = pieces.into_iter().peekable();
         let (mut ceiling, mut start) = (0, nodes[0]);
         for (index, part) in parts.iter().enumerate() {
             ceiling += part.phases(start, nodes[index + 1]).count();
@@ -541,6 +548,9 @@ impl<'a> Cutter<'a> {
         if let Some((last, speed)) = self.last.take() {
             self.cut(&last, speed, None);
         }
+        // Few stretches need all the parts for which there is room.
+        self.parts.shrink_to_fit();
+        self.joints.shrink_to_fit();
         (self.parts, self.joints)
     }
 

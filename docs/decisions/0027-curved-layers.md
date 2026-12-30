@@ -11,8 +11,8 @@ Status: accepted and implemented; not yet validated by printing.
    of its bead is linear, and the slope is constant on each triangle. Slope and height are therefore checked everywhere, not at samples.
 3. **The field comes from one sparse linear system.** A layer has the slope of the surface above it if `∇ ln ρ = ∇T / (T − b)`. This is linear in
    `ln ρ`, so it is solved with conjugate gradients in a fixed order, several times with new weights:
-   - **Surfaces give way completely or not at all.** The more the layers are wrong at a surface, the less it counts (Geman and McClure 1987). So a small one,
-     such as the end of a chimney, does not bend the large roof around it.
+   - **Surfaces give way completely or not at all.** The more the layers are wrong at a surface, the less it counts (Black and Rangarajan 1996), and
+     small ones give way first. So the end of a chimney does not bend the large roof around it.
    - **The head needs room only where there is material.** From a place with material up to `H` to one within the radius of the head with material up to
      `H'`, a layer rises by at most `min(H (eᵈ − 1), H' (1 − e⁻ᵈ))`, where `d` is the change of `ln ρ`. Where this is too much, one end gives way, the low or
      the high one. Both are calculated, and the one that follows more area is taken.
@@ -41,17 +41,18 @@ Status: accepted and implemented; not yet validated by printing.
 
 ## Measurements
 
-Steps of the top, read from the G-code by a separate program: the distance between the highest bead and the surface, on a lens of 100 × 80 mm with a radius
-of 250 mm, and layers of 0.2 mm.
+Steps of the top, read from the G-code by a separate program: the spread of the distance between the highest bead at each place and the surface
+(root of the mean square). The lens has 100 × 80 mm, a radius of 250 mm, and layers of 0.2 mm.
 
-| Layers | Mean square error |
-|---|---|
-| Flat | 0.0586 mm |
-| Curved, nozzle 15 mm below the head | 0.0013 mm |
-| Curved, nozzle 4 mm below a head of 60 mm (the usual settings) | 0.0442 mm |
+| Part and settings | Least squares, second version | Now |
+|---|---|---|
+| Lens, flat layers | 0.061 mm | 0.061 mm |
+| Lens, nozzle 15 mm below the head | 0.002 mm | 0.005 mm |
+| Lens, nozzle 4 mm below a head of 60 mm (the usual settings) | 0.043 mm | 0.029 mm |
+| Roof of the 3DBenchy, layers of 0.4 mm, nozzle 4 mm below a head of 60 mm | 0.108 mm, 4 steps | 0.028 mm, no step |
 
-Time from the file to the G-code for a curved part of 80,000 triangles (`performance curved`): 2.7 s natively, and 4.1 s with 321 MiB in wasm, with the same
-G-code. The test allows 15 s and 512 MiB.
+Time from the file to the G-code for a curved part of 80,000 triangles (`performance curved`): 6.3 s natively, and 8.2 s with 327 MiB in wasm, with the same
+G-code (2.7 s and 4.1 s before surfaces gave way as a whole, because the equations are solved more often). The test allows 15 s and 512 MiB.
 
 ## Consequences
 
@@ -64,6 +65,8 @@ G-code. The test allows 15 s and 512 MiB.
 
 ## References
 
+- M. J. Black, A. Rangarajan (1996), *On the unification of line processes, outlier rejection, and robust statistics with applications in early
+  vision*, [doi:10.1007/BF00131148](https://doi.org/10.1007/BF00131148)
 - J. Etienne et al. (2019), *CurviSlicer: Slightly curved slicing for 3-axis printers*,
   [doi:10.1145/3306346.3323022](https://doi.org/10.1145/3306346.3323022)
 - E. Ottonello, P.-A. Hugron, A. Parmiggiani, S. Lefebvre (2024), *QuickCurve: revisiting slightly non-planar 3D printing*,
