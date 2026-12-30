@@ -1,0 +1,37 @@
+name: Lint
+
+# Separate from CI, because the web app is published as soon as this passes (pages.yml).
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # Installs what rust-toolchain.toml asks for.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --target wasm32-unknown-unknown -- -D warnings
+      # The documentation of the crates for crates.io must have no broken links on docs.rs.
+      - run: cargo doc --locked --no-deps -p slicerin-kernel -p slicerin-motion -p slicerin-gcode -p slicerin-formats -p slicerin-reconstruct
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # The crates for crates.io must build from their packages alone.
+      - run: cargo publish --dry-run --locked -p slicerin-kernel -p slicerin-motion -p slicerin-gcode -p slicerin-formats -p slicerin-reconstruct

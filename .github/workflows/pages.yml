@@ -1,10 +1,10 @@
 name: Pages
 
-# Publishes the web app as a static site, after the CI workflow passes on the main branch. In the
-# settings of the repository, the source of Pages must be "GitHub Actions".
+# Publishes the web app as a static site, after the Lint workflow passes on the main branch. It does
+# not wait for the tests of CI. In the settings of the repository, the source of Pages must be "GitHub Actions".
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [Lint]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -24,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # The version that was tested.
+          # The version that was checked.
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
