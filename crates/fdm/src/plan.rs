@@ -5,15 +5,17 @@ use std::ops::Range;
 use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Stage};
 use slicerin_cam::planar::{self, Layer, LayerError};
 use slicerin_kernel::{
-    Frame, Path2, Point2, Point3, Region2, RegionError, Resolved, Solid, Tolerance, Vec3,
+    Frame, LayerField, Path2, Point2, Point3, Region2, RegionError, Resolved, Solid, SolidError,
+    Tolerance, Vec3,
 };
 use slicerin_motion::{Program, Role};
 use thiserror::Error;
 
+use crate::curved::{self, Curved};
 use crate::layer::{LayerPlan, LayerPlanner};
 use crate::prime;
 use crate::route::{Route, Task};
-use crate::settings::FdmSettings;
+use crate::settings::{FdmSettings, LayerShape};
 use crate::support;
 use slicerin_cam::settings::InvalidSetting;
 
@@ -83,6 +85,9 @@ pub enum PlanError {
         /// The layer, counted from zero.
         layer: usize,
     },
+    /// The parts cannot be moved to the space of the curved layers.
+    #[error("the layers cannot follow this part: {0}. Use flat layers")]
+    Curved(SolidError),
     /// The monitor asked to stop.
     #[error("the job was cancelled")]
     Cancelled,
@@ -124,6 +129,8 @@ pub struct Preparation {
     pub(crate) layers: Vec<Layer>,
     pub(crate) sections: Vec<Region2>,
     pub(crate) supports: Vec<Region2>,
+    /// The way back from the flat layers to the curved ones, if they are curved.
+    pub(crate) field: Option<LayerField>,
 }
 
 impl Preparation {
@@ -134,7 +141,29 @@ impl Preparation {
         monitor: &dyn Monitor,
     ) -> Result<Self, PlanError> {
         settings.validate().map_err(PlanError::Settings)?;
-        let top = check_size(input, settings)?;
+        let mut top = check_size(input, settings)?;
+        let curved = match settings.process.layer_shape {
+            LayerShape::Flat => None,
+            LayerShape::Conformal => curved::prepare(input, settings, monitor)?,
+        };
+        let (field, solids) = match curved {
+            Some(Curved { field, solids }) => (Some(field), solids),
+            None => (None, Vec::new()),
+        };
+        // The curved layers of these parts are flat.
+        let flat = solids.iter().map(|solid| FdmPart {
+            solid,
+            origin: Point3::ORIGIN,
+        });
+        let flat: Vec<FdmPart> = flat.collect();
+        let input = &FdmInput {
+            parts: if field.is_some() { &flat } else { input.parts },
+            ..*input
+        };
+        if field.is_some() {
+            let tops = solids.iter().map(|solid| solid.bounds().max().z);
+            top = tops.fold(0.0, f64::max);
+        }
         let layers = settings.layer_heights().layers(0.0, top)?;
         let sections = cut(input, &layers, settings.process.arc_tolerance_mm, monitor)?;
         let supports = support::supports(
@@ -150,6 +179,7 @@ impl Preparation {
             layers,
             sections,
             supports: supports.map_err(|source| PlanError::Region { layer: 0, source })?,
+            field,
         })
     }
 
@@ -206,7 +236,11 @@ impl Preparation {
             let width = self.settings.process.bead_width_mm;
             return Err(PlanError::Nothing { width });
         }
-        Ok(route.finish())
+        let program = route.finish();
+        Ok(match &self.field {
+            Some(field) => curved::lift(program, field, &self.settings, &self.tolerance),
+            None => program,
+        })
     }
 
     /// Prints a layer and returns whether there is something of the part in it.
@@ -948,7 +982,7 @@ mod tests {
             let Engagement::Deposit { height, .. } = work.engagement else {
                 panic!("{work:?}");
             };
-            assert_eq!(height, 0.2);
+            assert_eq!(height, slicerin_motion::Profile::constant(0.2));
         }
         verify(&program, &settings.machine(), &Tolerance::default()).unwrap();
     }

@@ -57,6 +57,9 @@ impl Route {
 
     /// The program.
     pub fn finish(self) -> Program {
-        Program { steps: self.steps }
+        Program {
+            steps: self.steps,
+            ..Program::default()
+        }
     }
 }

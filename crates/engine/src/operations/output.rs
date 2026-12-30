@@ -188,7 +188,9 @@ fn until(program: &Program, step: usize) -> Program {
         _ => None,
     });
     steps.extend(last.flatten().map(Step::Event));
-    Program { steps }
+    let layers = program.layers.iter().copied();
+    let layers = layers.take_while(|first| *first < steps.len()).collect();
+    Program { steps, layers }
 }
 
 impl Session {

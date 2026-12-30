@@ -18,15 +18,24 @@ Status: draft. The way from a model or a drawing to G-code for 3D printers, lase
 - [0010](decisions/0010-making-parts.md): recipes that people and AI clients can edit, and exact booleans of solids.
 - [0011](decisions/0011-finishing-and-reshaping.md): edges, threads, letters, paths and changes of surfaces.
 - [0012](decisions/0012-chat-with-claude.md): a chat with Claude in the app, with the key of the user.
+- [0013](decisions/0013-point-clouds.md): solids from the points of a scanner, and exported models.
+- [0014](decisions/0014-photos.md): objects from photos on a printed sheet.
 - [0016](decisions/0016-own-ai-server.md): a server of the user in the place of Claude, with simpler tools.
 - [0017](decisions/0017-exact-faces-and-work-away-from-the-page.md): exact faces of solids, and no long work on the thread of the interface.
 - [0018](decisions/0018-printing-by-usb.md): printing by USB, with a dry run and step by step.
 - [0019](decisions/0019-lasers-and-milling-machines.md): profiles for lasers and milling machines, drawings, and the simulation of a cutter.
 - [0020](decisions/0020-extension-for-claude-desktop.md): an extension for Claude Desktop, with a view in 3D in the conversation.
 - [0021](decisions/0021-bezier-curves-for-printhor.md): Bézier curves in the G-code for Printhor.
+- [0022](decisions/0022-indexed-milling.md): milling several sides with rotary axes (3+2).
+- [0023](decisions/0023-continuous-five-axes.md): milling with all five axes at once.
+- [0024](decisions/0024-heads-that-tilt.md): heads that tilt, planned as a table that turns the other way.
+- [0025](decisions/0025-triangles-propose-surfaces-confirm.md): triangles propose the topology and exact surfaces confirm it, the way to a B-rep and
+  STEP. It replaces what 0017 says about sections and coincident surfaces. Phases 0 to 2 of 6 exist.
+- [0026](decisions/0026-selection-repair-and-cuts.md): one selection in the session that decides what can be done, repair, and cuts.
+- [0027](decisions/0027-curved-layers.md): curved layers (CLFDM) as one field over the plane, which planning does not know about.
 
 Slicerin turns geometry into machine motion. It targets FDM printing first, then cutting (laser, plasma, drag knife) and
-milling, at first with 3 axes and later with 5. It is written in Rust and runs entirely in the browser as WebAssembly:
+milling with three to five axes. It is written in Rust and runs entirely in the browser as WebAssembly:
 no server, no uploads. It also creates objects and reconstructs them from scans and photos, and lets an AI service
 operate it if the user chooses to.
 
@@ -278,7 +287,8 @@ cones on one surface get the same division into triangles (`boolean/shared.rs`).
 **Selection and repair.** `morphology/selection.rs` finds a surface, a border, a ring or a hole from a point, and makes the plug of a hole;
 `passage.rs` finds windows and doors, whose other side is not closed.
 `repair.rs` divides what is not manifold, closes holes and turns parts that face the wrong way
-([decision 0026](decisions/0026-selection-repair-and-cuts.md)).
+([decision 0026](decisions/0026-selection-repair-and-cuts.md)). The selection is geometry, never numbers of triangles, and belongs to the `Session` of
+`engine`, not to the document.
 
 **Union, intersection and difference.** `boolean/solids.rs` cuts all triangles at each other with exact numbers, triangulates each
 face again, and keeps the pieces that have the wanted volume on one side only, which it finds from the winding numbers of both
@@ -326,7 +336,7 @@ pub struct Work {
 }
 
 pub enum Engagement {
-    Deposit { width: Profile, height: f64 },
+    Deposit { width: Profile, height: Profile },
     Beam { power: f64, width: f64 },
     Mill { width: f64, .. },
 }
@@ -341,12 +351,13 @@ For FDM, a bead of width `w` and height `h` has the cross-section `A = h(w - h) 
 ### Verification
 
 `motion::verify` checks a `Program` against a `Machine`: finite values, connected curves, the work area, a nozzle that is hot
-enough, filament that is not retracted, a beam or spindle in the right state, the simulation of a cutter, and the certificate below. It returns all problems, or a `Verified` program with its statistics. `gcode::write`
+enough, filament that is not retracted, a beam or spindle in the right state, a nozzle and a head that do not touch the print
+(`nozzle.rs`, only if the nozzle is ever lower than the print), the simulation of a cutter, and the certificate below. It returns all problems, or a `Verified` program with its statistics. `gcode::write`
 only accepts a `Verified` one.
 
 ### Kinematics
 
-`plan_speed` in `kernel::kinematics` assigns a speed to each point of the path within the speed and acceleration of each axis
+`plan_speed` in `kernel::kinematics` assigns a speed to each point of the path within the speed, acceleration and jerk of each axis
 ([decision 0003](decisions/0003-motion-and-output.md)):
 
 1. Curves are divided into stretches. The direction `d` and the curvature `k` of each one are enclosed in intervals. On each
@@ -483,6 +494,14 @@ leave uncovered, fills the rest with a pattern, and visits everything by the nea
 [0004](decisions/0004-printing-and-services.md) explains the widths and distances of the beads, and
 [0006](decisions/0006-print-quality.md) the seams, bridges, supports, patterns, travels and cooling. All objects of a
 document are planned together: their sections are united first, so later stages know nothing about objects.
+
+With `layer_shape = conformal` the layers follow the top of the part ([decision 0027](decisions/0027-curved-layers.md)). `LayerField` (`kernel::morphology`)
+moves the parts to a space in which these layers are flat, `fdm` plans there, and `fdm/src/curved.rs` moves the program back. `motion::verify`
+then follows what is printed on a field of heights (`Printed`) and refuses the program if the nozzle or the head touches it.
+
+Not all surfaces of a part can be followed at once: the level end of a chimney stands in a roof with a slope, and a bow may rise more than the room
+below the head. The field follows the largest area exactly and lets the rest give way completely, instead of making everything a little wrong. Each
+surface that it follows is where a layer ends. The limits of slope, height and room always hold, before `motion::verify` checks them again.
 
 ### Services and common models
 
@@ -684,7 +703,7 @@ program that fails verification is not exported.
 
 ## 12. Out of scope for now
 
-Direct machine control, and cloud features. STEP is a goal and comes with the B-rep
+Control of a machine beyond moving it by hand and sending it a program by USB, and cloud features. STEP is a goal and comes with the B-rep
 ([decision 0025](decisions/0025-triangles-propose-surfaces-confirm.md)).
 
 ## 13. Open decisions

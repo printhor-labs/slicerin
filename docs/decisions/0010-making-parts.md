@@ -1,7 +1,6 @@
 # 0010: Making and changing parts
 
 Status: accepted and implemented. Exact faces came with [0017](0017-exact-faces-and-work-away-from-the-page.md).
-Date: 2026-12-23.
 
 The most important purpose of the project is that an AI client can create, edit and manipulate models.
 

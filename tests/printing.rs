@@ -4,8 +4,8 @@
 
 use slicerin_engine::{
     Bytes, ChangeSettings, DiagnosticCode, Firmware, Gcode, ImportModel, InfillPattern,
-    InspectObject, ObjectId, OpenJob, PlanObjects, Role, SaveJob, Seam, Session, Settings,
-    WriteGcode,
+    InspectObject, LayerShape, ObjectId, OpenJob, PlanObjects, Role, SaveJob, Seam, Session,
+    Settings, WriteGcode,
 };
 use slicerin_gcode::{Command, Move, parse};
 use slicerin_kernel::{Bounds3, Curve};
@@ -182,6 +182,61 @@ fn thin_walls_match_their_golden_file() {
         settings.machine.arcs = true;
     });
     check("thin.gcode", include_str!("golden/thin.gcode"), &gcode);
+}
+
+/// A lens whose top is almost level, so that its layers can follow it.
+fn lens() -> Vec<u8> {
+    let (columns, rows) = (12_u32, 10_u32);
+    let top = |x: f32, y: f32| 4.0 - ((x - 12.0) * (x - 12.0) + (y - 10.0) * (y - 10.0)) / 160.0;
+    let at = |column: u32, row: u32, is_top: bool| {
+        let (x, y) = (2.0 * column as f32, 2.0 * row as f32);
+        [x, y, if is_top { top(x, y) } else { 0.0 }]
+    };
+    let mut triangles: Vec<[[f32; 3]; 3]> = Vec::new();
+    let mut quad = |[a, b, c, d]: [[f32; 3]; 4]| triangles.extend([[a, b, c], [a, c, d]]);
+    for column in 0..columns {
+        for row in 0..rows {
+            let corners = [(0, 0), (1, 0), (1, 1), (0, 1)];
+            let face = |is_top| corners.map(|(x, y)| at(column + x, row + y, is_top));
+            quad(face(true));
+            let [a, b, c, d] = face(false);
+            quad([a, d, c, b]);
+        }
+    }
+    let mut wall = |[from, to]: [(u32, u32); 2]| {
+        let [a, b] = [from, to].map(|(x, y)| at(x, y, false));
+        let [c, d] = [to, from].map(|(x, y)| at(x, y, true));
+        quad([a, b, c, d]);
+    };
+    for column in 0..columns {
+        wall([(column, 0), (column + 1, 0)]);
+        wall([(column + 1, rows), (column, rows)]);
+    }
+    for row in 0..rows {
+        wall([(columns, row), (columns, row + 1)]);
+        wall([(0, row + 1), (0, row)]);
+    }
+    let mut file = vec![0; 80];
+    file.extend((triangles.len() as u32).to_le_bytes());
+    for triangle in triangles {
+        file.extend([0; 12]);
+        for number in triangle.as_flattened() {
+            file.extend(number.to_le_bytes());
+        }
+        file.extend([0; 2]);
+    }
+    file
+}
+
+/// The layers of this print go up and down, and the browser has to make the same file.
+#[test]
+fn curved_layers_match_their_golden_file() {
+    let gcode = sliced(&lens(), |settings| {
+        coarse(settings);
+        settings.process.layer_shape = LayerShape::Conformal;
+        settings.machine.nozzle_length_mm = 10.0;
+    });
+    check("curved.gcode", include_str!("golden/curved.gcode"), &gcode);
 }
 
 /// The margin that `slicerin_fdm::plan` documents: 3 % less, or 1 % more.

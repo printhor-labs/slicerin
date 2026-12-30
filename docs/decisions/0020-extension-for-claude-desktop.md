@@ -1,7 +1,6 @@
 # 0020: An extension for Claude Desktop with a view in 3D
 
 Status: accepted and implemented. Tested in Chrome with the rules that Claude sends for such pages, and inside Claude Desktop on macOS; not yet on Windows.
-Date: 2026-12-27.
 
 ## Decision
 

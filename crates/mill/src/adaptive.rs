@@ -14,8 +14,8 @@
 use std::f64::consts::{PI, TAU};
 
 use slicerin_kernel::{
-    Arc2, Bounds2, Join, Line, Location, Outline, Path2, Point2, Region2, RegionError, Rotation2,
-    Tolerance, Vec2,
+    Arc2, Bounds2, Join, Line, Location, Locator, Outline, Path2, Point2, Region2, RegionError,
+    Rotation2, Tolerance, Vec2,
 };
 
 /// Squares of the grid in the radius of the cutter.
@@ -188,7 +188,7 @@ struct Pass {
 /// The work in one pocket.
 struct Work<'a> {
     task: &'a Task<'a>,
-    free: Outline,
+    free: Locator,
     /// All that is left.
     material: Grid,
     /// What is left and has to go. A film at the walls is not worth a pass, because the contours take it.
@@ -197,6 +197,9 @@ struct Work<'a> {
     deep: Grid,
     /// Points on the edge of the cutter, around its axis.
     edge: Vec<Vec2>,
+    /// The directions of [`STARTS`] in which the cutter may be beside a square, as bits, once they are known. They only
+    /// depend on the pocket, and most squares are asked for again after each pass.
+    open: Vec<Option<u32>>,
 }
 
 /// Clears a pocket. It returns nothing if there is no room to go down on a circle.
@@ -224,13 +227,15 @@ pub fn clear(task: &Task) -> Result<Clearing, RegionError> {
         let angle = f64::from(index) / f64::from(SAMPLES) * TAU;
         Rotation2::from_angle(angle).direction() * radius
     });
+    let open = vec![None; material.set.len()];
     let mut work = Work {
         task,
-        free: Outline::new(task.pocket, task.tolerance.fit),
+        free: Locator::new(Outline::new(task.pocket, task.tolerance.fit)),
         material,
         wanted,
         deep,
         edge: samples.collect(),
+        open,
     };
     Ok(work.run())
 }
@@ -280,13 +285,17 @@ impl Work<'_> {
         }
     }
 
-    /// The angle of the cutter that cuts when it goes on from a place: where there is material in front of
-    /// its edge.
-    fn contact(&self, place: Point2, heading: Vec2) -> f64 {
+    /// Whether at most this angle of the cutter cuts when it goes on from a place: where there is material in front
+    /// of its edge.
+    fn is_contact_below(&self, limit: f64, place: Point2, heading: Vec2) -> bool {
         let ahead = heading.normalized().unwrap_or(heading) * self.material.side;
         let front = self.edge.iter().filter(|edge| edge.dot(heading) > 0.0);
         let hits = front.filter(|edge| self.material.has(place + ahead + **edge));
-        hits.count() as f64 / f64::from(SAMPLES) * TAU
+        // Most directions are refused, and the first points beyond the limit already tell.
+        let mut angles = hits
+            .zip(1..)
+            .map(|(_, count)| f64::from(count) / f64::from(SAMPLES) * TAU);
+        angles.all(|angle| angle <= limit)
     }
 
     /// Whether the cutter touches nothing there that has to go.
@@ -298,8 +307,8 @@ impl Work<'_> {
     /// Whether the cutter may make a step.
     fn is_allowed(&self, from: Point2, step: Vec2) -> bool {
         let is_free = |place| self.free.locate(place) != Location::Outside;
-        self.contact(from + step, step) <= self.task.contact
-            && self.contact(from, step) <= MOMENT * self.task.contact
+        self.is_contact_below(self.task.contact, from + step, step)
+            && self.is_contact_below(MOMENT * self.task.contact, from, step)
             && is_free(from + step)
             && is_free(from + step / 2.0)
     }
@@ -355,14 +364,14 @@ impl Work<'_> {
         let count = (from.distance(to) / (STEP * self.task.radius))
             .ceil()
             .max(1.0);
-        self.free.contains_segment(Line::new(from, to))
+        self.free.outline().contains_segment(Line::new(from, to))
             && (0..=count as usize)
                 .all(|index| self.is_clear(from + (to - from) * (index as f64 / count)))
     }
 
     /// Places next to the nearest squares of material, and directions along the material. These squares are
     /// refused the next time.
-    fn starts(&self, from: Option<Point2>, refused: &mut [bool]) -> Vec<(Point2, Vec2)> {
+    fn starts(&mut self, from: Option<Point2>, refused: &mut [bool]) -> Vec<(Point2, Vec2)> {
         let grid = &self.wanted;
         let mut candidates: Vec<(f64, usize)> = Vec::new();
         for index in 0..grid.set.len() {
@@ -389,17 +398,24 @@ impl Work<'_> {
                 continue;
             }
             refused[index] = true;
-            let found = (0..STARTS).filter_map(|turn| {
+            let beside = |turn: u32| {
                 let away = Rotation2::from_angle(f64::from(turn) / f64::from(STARTS) * TAU);
                 let away = away.direction();
-                let place = square + away * (self.task.radius + grid.side);
-                let is_free = self.free.locate(place) != Location::Outside;
+                (square + away * (self.task.radius + grid.side), away)
+            };
+            let open = *self.open[index].get_or_insert_with(|| {
+                let is_free = |turn: &u32| self.free.locate(beside(*turn).0) != Location::Outside;
+                let free = (0..STARTS).filter(is_free);
+                free.fold(0, |open, turn| open | 1 << turn)
+            });
+            let free = (0..STARTS).filter(|turn| open >> turn & 1 == 1);
+            let found = free.filter_map(|turn| {
+                let (place, away) = beside(turn);
                 // The material is on the right of a direction if that is on the right of `away`.
                 let along = -away.perpendicular();
                 let heading = if self.task.is_right { along } else { -along };
-                let is_possible = is_free
-                    && self.is_clear(place)
-                    && self.contact(place, heading) <= self.task.contact;
+                let is_possible = self.is_clear(place)
+                    && self.is_contact_below(self.task.contact, place, heading);
                 is_possible.then_some((place, heading))
             });
             let found: Vec<_> = found.collect();

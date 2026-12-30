@@ -11,6 +11,7 @@ use slicerin_kernel::{
 use thiserror::Error;
 
 use crate::leaning;
+use crate::nozzle::PrintHead;
 use crate::{
     Clock, Engagement, Event, Heater, Instant, Lean, Leaning, Material, Program, Role,
     RotaryLimits, Slew, Step, Timeline, Tool, Travel, Turn, Work,
@@ -43,6 +44,9 @@ pub enum Head {
         deposit_temperature: f64,
         /// Time to retract the filament or to prime it again, in seconds.
         retraction_time: f64,
+        /// The shape of the head, to check that it touches nothing. `None` if it is not known; then programs with
+        /// layers that are not flat are refused.
+        print_head: Option<PrintHead>,
     },
     /// Burns with light.
     Laser,
@@ -271,6 +275,27 @@ pub enum Problem {
     /// The beam or the spindle is still on at the end.
     #[error("the beam or the spindle is still on at the end")]
     StillOn,
+    /// The nozzle or the head of a printer touches what is already printed.
+    #[error(
+        "the {} would hit the print by {depth:.2} mm at X {:.1}, Y {:.1}, Z {:.1} (step {step}). Allow less slope of the \
+         layers{}",
+        if *is_head { "print head" } else { "nozzle" },
+        position.x, position.y, position.z,
+        if *is_head { ", or use a longer nozzle" } else { ", or use a more pointed nozzle" }
+    )]
+    HeadHitsPrint {
+        /// The step.
+        step: usize,
+        /// Whether it is what is above the nozzle, and not the nozzle itself.
+        is_head: bool,
+        /// Where.
+        position: Point3,
+        /// How deep, in mm.
+        depth: f64,
+    },
+    /// Layers are not flat, but the shape of the head is not known or not possible.
+    #[error("the layers are not flat, so the shape of the nozzle and of the head must be known")]
+    NoHead,
     /// A fast movement goes through material.
     #[error(
         "a fast movement would go {depth:.2} mm deep into the material at X {:.1}, Y {:.1}, Z {:.1} \
@@ -467,6 +492,7 @@ impl Problem {
             | Self::Machine(_)
             | Self::RetractionTime { .. }
             | Self::StillOn
+            | Self::NoHead
             | Self::TooLarge => None,
             Self::Shaft { first, .. }
             | Self::Spindle { first, .. }
@@ -483,6 +509,7 @@ impl Problem {
             | Self::WrongTool { step }
             | Self::NotReady { step }
             | Self::Turning { step }
+            | Self::HeadHitsPrint { step, .. }
             | Self::Crash { step, .. }
             | Self::Gouge { step, .. }
             | Self::UnknownSide { step }
@@ -645,6 +672,18 @@ pub fn verify_watched<'a>(
     {
         crate::ram::check(program, &blank.stock, &mut problems);
     }
+    if problems.is_empty()
+        && let Head::Extruder { print_head, .. } = &machine.head
+    {
+        let progress = |share: f64| progress(MATERIAL * share);
+        crate::nozzle::check(
+            program,
+            print_head.as_ref(),
+            tolerance.output,
+            &mut problems,
+            &progress,
+        );
+    }
     if !problems.is_empty() {
         return Err(problems);
     }
@@ -738,9 +777,12 @@ fn find_problems<'a>(
                     if retracted {
                         problems.push(Problem::Filament { step, retracted });
                     }
-                    let width = width.start.min(width.end);
-                    let is_bead = height > 0.0 && width >= height && width.is_finite();
-                    if !is_bead {
+                    // Both change linearly, so what holds at the ends holds in between.
+                    let ends = [(width.start, height.start), (width.end, height.end)];
+                    let wrong = ends.into_iter().find(|&(width, height)| {
+                        !(height > 0.0 && width >= height && width.is_finite())
+                    });
+                    if let Some((width, height)) = wrong {
                         problems.push(Problem::Bead {
                             step,
                             width,
@@ -1415,6 +1457,7 @@ mod tests {
             head: Head::Extruder {
                 deposit_temperature: 180.0,
                 retraction_time: 0.5,
+                print_head: None,
             },
         }
     }
@@ -1436,7 +1479,7 @@ mod tests {
             speed: 50.0,
             engagement: Engagement::Deposit {
                 width: Profile::constant(0.4),
-                height: 0.2,
+                height: Profile::constant(0.2),
             },
             role: Role::OuterWall,
         })
@@ -1451,7 +1494,10 @@ mod tests {
     }
 
     fn problems(steps: Vec<Step>) -> Vec<Problem> {
-        let program = Program { steps };
+        let program = Program {
+            steps,
+            ..Program::default()
+        };
         let result = verify(&program, &machine(), &Tolerance::default());
         result.err().unwrap_or_default()
     }
@@ -1464,7 +1510,10 @@ mod tests {
             work(Line::new(at(20.0, 10.0), at(120.0, 10.0)).into()),
             Step::Event(Event::Dwell(3.0)),
         ];
-        let program = Program { steps };
+        let program = Program {
+            steps,
+            ..Program::default()
+        };
         let verified = verify(&program, &machine(), &Tolerance::default()).unwrap();
         let statistics = verified.statistics();
         assert!((statistics.travel - 10.0).abs() < 1e-9);
@@ -1546,6 +1595,7 @@ mod tests {
 
         let program = Program {
             steps: vec![retract(), prime()],
+            ..Program::default()
         };
         let verified = verify(&program, &machine(), &Tolerance::default()).unwrap();
         assert_eq!(verified.statistics().duration, 1.0);
@@ -1553,6 +1603,7 @@ mod tests {
             head: Head::Extruder {
                 deposit_temperature: 180.0,
                 retraction_time: f64::NAN,
+                print_head: None,
             },
             ..machine()
         };
@@ -1578,6 +1629,7 @@ mod tests {
             let Step::Work(mut work) = work(Line::new(at(0.0, 0.0), at(9.0, 0.0)).into()) else {
                 unreachable!()
             };
+            let height = Profile::constant(height);
             work.engagement = Engagement::Deposit { width, height };
             vec![heat(200.0, true), Step::Work(work)]
         };
@@ -1645,7 +1697,10 @@ mod tests {
             ..machine()
         };
         let problems = |steps: Vec<Step>| {
-            let program = Program { steps };
+            let program = Program {
+                steps,
+                ..Program::default()
+            };
             let result = verify(&program, &laser, &Tolerance::default());
             result.err().unwrap_or_default()
         };
@@ -1830,7 +1885,10 @@ mod tests {
             ];
             steps.extend(ways);
             steps.push(Step::Event(Event::Spindle(0.0)));
-            let program = Program { steps };
+            let program = Program {
+                steps,
+                ..Program::default()
+            };
             let verified = verify(&program, &machine, &Tolerance::default());
             verified.map(|verified| verified.statistics().removed)
         };
@@ -1869,6 +1927,7 @@ mod tests {
         let still = [Event::Tool(tool), Event::Spindle(9e3), Event::Tool(tool)];
         let still = Program {
             steps: still.map(Step::Event).to_vec(),
+            ..Program::default()
         };
         let still = verify(&still, &machine, &Tolerance::default()).unwrap_err();
         assert_eq!(still, [Problem::Turning { step: 2 }, Problem::StillOn]);
@@ -2011,7 +2070,10 @@ mod tests {
 
         fn check(mut self) -> Result<(Statistics, MaterialField), Vec<Problem>> {
             self.steps.push(Step::Event(Event::Spindle(0.0)));
-            let program = Program { steps: self.steps };
+            let program = Program {
+                steps: self.steps,
+                ..Program::default()
+            };
             let verified = verify(&program, &self.machine, &Tolerance::default())?;
             let material = verified.material().unwrap().clone();
             Ok((verified.statistics().clone(), material))

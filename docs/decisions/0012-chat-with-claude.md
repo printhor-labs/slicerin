@@ -1,7 +1,6 @@
 # 0012: Chat with Claude inside the app
 
 Status: accepted and implemented. Tested with the real API of Claude; the automated tests use stand-ins.
-Date: 2026-12-23.
 
 ## Decision
 
@@ -13,7 +12,7 @@ Date: 2026-12-23.
    operations is `GUIDE` in `engine`, shared with `mcp`; each host adds how it handles files.
 3. **The conversation knows nothing about the network or the interface** (`chat.rs`). `claude.rs` is the only module that connects,
    with the official SDK, which uses `fetch` in wasm. So everything is tested with a server that is not real, on both targets.
-4. **The key is remembered on this device**, unless the user unticks "Remember it on this device" (until 2026-12-27 it was the other way
+4. **The key is remembered on this device**, unless the user unticks "Remember it on this device" (before, it was the other way
    around; the owner did not want to write it in each visit). The same holds for the server of decision
    [0016](0016-own-ai-server.md). Both stay known when the user goes from one to the other or disconnects; without the tick they are
    deleted from the storage. The key is never in jobs, settings or logs, and only goes to Anthropic. The page says what leaves the device before the user connects, and nothing leaves it before that.

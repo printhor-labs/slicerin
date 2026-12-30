@@ -15,6 +15,9 @@ const GAP: f64 = 0.5;
 /// The most turns on a ramp. If it needs more, it is steeper.
 const MOST_TURNS: f64 = 50.0;
 
+/// The largest gap at a joint that stays as it is, in mm. `verify` refuses larger ones than those of the G-code.
+const OPEN: f64 = 0.005;
+
 /// How a tool is used.
 #[derive(Debug, Clone, Copy)]
 pub struct Feeds {
@@ -237,6 +240,12 @@ impl Way {
             done += curve.length(LENGTH_ACCURACY);
             let after = from + (to - from) * (done / length).min(1.0);
             for lifted in rising(curve, [before, after]) {
+                // Offsets of curves that are almost tangent do not meet exactly.
+                let start = lifted.start();
+                let place = self.route.position();
+                if place.is_some_and(|place| place.distance(start) > OPEN) {
+                    self.cut_to(start, speed, role);
+                }
                 self.route.work(lifted, speed, engagement, role);
             }
         }
@@ -312,6 +321,56 @@ fn rising(curve: &Curve2, [from, to]: [f64; 2]) -> Vec<Curve3> {
             lines
                 .map(|pair| Line::new(pair[0], pair[1]).into())
                 .collect()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use slicerin_kernel::Cutter;
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    use super::*;
+
+    /// Two arcs of an offset that are almost tangent may end a little before they meet.
+    #[test]
+    fn an_open_joint_is_closed() {
+        let lines = [
+            Line::new(Point2::new(0.0, 0.0), Point2::new(10.0, 0.0)),
+            Line::new(Point2::new(10.0, 0.015), Point2::new(10.0, 5.0)),
+        ];
+        let path = Path2::new(lines.map(Into::into).to_vec(), 0.02).unwrap();
+        let mut way = Way {
+            route: Route::default(),
+            clearance: 5.0,
+            travel: 50.0,
+            slope: 0.1,
+            feeds: Feeds {
+                tool: Tool {
+                    number: 1,
+                    cutter: Cutter::new(1.0, 0.0).unwrap(),
+                    cutting_length: 20.0,
+                    length: 40.0,
+                    holder_radius: 20.0,
+                },
+                spindle: 10_000.0,
+                feed: 10.0,
+                plunge: 5.0,
+                depth: 1.0,
+            },
+        };
+        way.arrive(Point2::ORIGIN, 0.0);
+        way.along(&path, [-1.0, -2.0], 10.0, Role::Cut);
+        let program = way.route.finish();
+        let curves: Vec<_> = program
+            .steps
+            .iter()
+            .filter_map(|step| step.motion())
+            .collect();
+        for pair in curves.windows(2) {
+            let gap = pair[0].0.end().distance(pair[1].0.start());
+            assert!(gap <= OPEN, "{gap}");
         }
     }
 }

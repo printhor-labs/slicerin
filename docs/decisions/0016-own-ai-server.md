@@ -1,7 +1,6 @@
 # 0016: A server of the user in the place of Claude
 
 Status: accepted and implemented. Tried with MiniCPM5 2.6B on a server of the local network, natively and in Chrome through the proxy of `trunk`.
-Date: 2026-12-26.
 
 ## Decision
 

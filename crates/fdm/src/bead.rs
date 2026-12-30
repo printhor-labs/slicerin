@@ -50,7 +50,7 @@ impl Bead {
     pub fn engagement(self) -> Engagement {
         Engagement::Deposit {
             width: Profile::constant(self.width),
-            height: self.height,
+            height: Profile::constant(self.height),
         }
     }
 

@@ -1,7 +1,6 @@
 # 0017: Exact faces, and no work on the thread of the interface
 
 Status: accepted and implemented. Partly replaced by [0025](0025-triangles-propose-surfaces-confirm.md): surfaces are now also used for sections and for faces that coincide.
-Date: 2026-12-26.
 
 ## Decision
 

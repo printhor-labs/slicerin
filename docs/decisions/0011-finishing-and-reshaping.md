@@ -1,7 +1,6 @@
 # 0011: Finishing and reshaping parts
 
 Status: accepted and implemented.
-Date: 2026-12-23.
 
 Almost every useful part needs round edges, threads or letters, and existing models need changes of their surface.
 

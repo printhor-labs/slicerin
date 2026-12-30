@@ -1,7 +1,6 @@
 # 0007: arcs, walls of variable width and several objects
 
 Status: accepted and implemented. Parts have been printed with Printhor, and its curved toolpaths validated.
-Date: 2026-12-23.
 
 ## Decision
 

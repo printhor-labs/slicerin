@@ -1,6 +1,6 @@
 # 0001: exact kernel, hybrid solids and services
 
-Status: accepted. Date: 2026-12-22. Implemented: exact numbers, points, planes and rotations, the exact arrangement of
+Status: accepted. Implemented: exact numbers, points, planes and rotations, the exact arrangement of
 `Region2`, and certified bounds of its crossings and offsets. Pending: points 2, 5, 6 and 7.
 
 ## Decision

@@ -208,7 +208,8 @@ impl Diagnostic {
             | DiagnosticCode::DroppedDetail
             | DiagnosticCode::LooseJoint
             | DiagnosticCode::UnprovenCrossing
-            | DiagnosticCode::LostCurves => Severity::Harmless,
+            | DiagnosticCode::LostCurves
+            | DiagnosticCode::NothingToFollow => Severity::Harmless,
             DiagnosticCode::Floating
                 if self.floating.is_some_and(|piece| {
                     !piece.is_printed && piece.joins == Some(self.layer + 1)
@@ -226,7 +227,8 @@ impl Diagnostic {
             | DiagnosticCode::UnevenPart
             | DiagnosticCode::HiddenSurface
             | DiagnosticCode::UnfinishedSurface
-            | DiagnosticCode::WeakHold => Severity::Warning,
+            | DiagnosticCode::WeakHold
+            | DiagnosticCode::PartlyFollowed => Severity::Warning,
         }
     }
 }
@@ -270,6 +272,10 @@ pub enum DiagnosticCode {
     UnfinishedSurface,
     /// The part hardly touches the material that holds it.
     WeakHold,
+    /// The layers should follow the top of the part, but flat ones are as good for it.
+    NothingToFollow,
+    /// The layers follow only a part of the top.
+    PartlyFollowed,
 }
 
 impl DiagnosticCode {
@@ -350,6 +356,14 @@ impl DiagnosticCode {
                 "Only a small area of the part is connected with the material in the chuck or on the \
                  table. It may break off while it is milled."
             }
+            Self::PartlyFollowed => {
+                "A part of the top keeps its steps, because the layers would be too thin, too thick or too steep there, or \
+                 would rise into the print head beside the nozzle."
+            }
+            Self::NothingToFollow => {
+                "Curved layers help where the top of the part is almost level but not flat. This part has no such \
+                 surface that is large enough, or its slope is more than the head allows, so its layers are flat."
+            }
         }
     }
 
@@ -397,6 +411,13 @@ impl DiagnosticCode {
             Self::WeakHold => {
                 Some("Turn the part so that a large flat face of it is at the table or the chuck.")
             }
+            Self::PartlyFollowed => Some(
+                "Measure how far the nozzle comes out below the head and how wide the head is, and put both into the \
+                 settings of the printer: the usual values are careful. Thinner and thicker layers also help.",
+            ),
+            Self::NothingToFollow => Some(
+                "Nothing has to be done. Turn the part or allow more slope to get curved layers.",
+            ),
         }
     }
 }
@@ -433,6 +454,10 @@ impl fmt::Display for DiagnosticCode {
             Self::HiddenSurface => "no side of the part reaches this surface",
             Self::UnfinishedSurface => "the finisher does not reach a part of the surface",
             Self::WeakHold => "the part hardly touches what holds it",
+            Self::PartlyFollowed => "the layers follow only a part of the top",
+            Self::NothingToFollow => {
+                "flat layers are as good for this part, so they are not curved"
+            }
         })
     }
 }

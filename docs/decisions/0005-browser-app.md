@@ -1,7 +1,6 @@
 # 0005: the browser app
 
 Status: accepted and implemented for one part per job.
-Date: 2026-12-23.
 
 ## Decision
 

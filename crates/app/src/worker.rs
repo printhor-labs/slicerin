@@ -435,6 +435,9 @@ const OCCURRENCES: u32 = 9;
 /// turns the part.
 const MILLED: [u32; 3] = [10, 11, 12];
 
+/// Where the lowest points of curved layers are.
+const FLOORS: u32 = 13;
+
 fn read_result(message: &Array) -> Option<Sliced> {
     let gcode: Uint8Array = message.get(3).dyn_into().ok()?;
     let pieces: Float32Array = message.get(4).dyn_into().ok()?;
@@ -515,6 +518,11 @@ fn read_result(message: &Array) -> Option<Sliced> {
             },
             milled,
             turned,
+            floors: message
+                .get(FLOORS)
+                .dyn_into::<Float64Array>()
+                .ok()?
+                .to_vec(),
         },
         gcode: gcode.to_vec(),
     })
@@ -692,6 +700,10 @@ fn send_result(
         message.push(&lines);
         message.push(&is_turned.into());
     }
+    // They have the same place whether the lists before them are there or not.
+    let floors = Float64Array::from(&preview.floors[..]);
+    buffers.push(&floors.buffer());
+    message.set(FLOORS, floors.into());
     scope.post_message_with_transfer(&message, &buffers)
 }
 

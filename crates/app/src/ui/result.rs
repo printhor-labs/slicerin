@@ -802,7 +802,7 @@ fn place_of<'a>(one: &Occurrence, sliced: &'a Sliced) -> Option<&'a DiagnosticPl
 fn point(diagnostic: &Diagnostic, preview: &Preview) -> Point3 {
     let position = diagnostic.position;
     let height = if preview.milled.is_none() {
-        preview.top(diagnostic.layer)
+        preview.height_at(diagnostic)
     } else {
         // A cutter goes down.
         preview.floor(diagnostic.layer)

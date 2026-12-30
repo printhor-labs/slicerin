@@ -1,7 +1,6 @@
 # 0015: Languages, accessible version, updates and Printhor
 
 Status: accepted and implemented. Not yet tried by people who use a screen reader.
-Date: 2026-12-24.
 
 ## Decision
 

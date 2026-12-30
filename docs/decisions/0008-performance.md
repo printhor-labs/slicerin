@@ -1,7 +1,6 @@
 # 0008: performance
 
 Status: accepted and implemented. The project owner agreed with the budgets.
-Date: 2026-12-23.
 
 ## Decision
 

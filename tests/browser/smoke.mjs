@@ -276,6 +276,34 @@ const WORKERS = `window.Worker = class extends Worker {
   }
 };`;
 
+/** A lens of 48 × 40 mm whose top is almost level, as an STL file. */
+function lensAsStl() {
+  const [columns, rows] = [24, 20];
+  const at = (x, y, isTop) => [2 * x, 2 * y, isTop ? 6 - ((2 * x - 24) ** 2 + (2 * y - 20) ** 2) / 400 : 0];
+  const quads = [];
+  for (let x = 0; x < columns; x++) {
+    for (let y = 0; y < rows; y++) {
+      const corners = [[x, y], [x + 1, y], [x + 1, y + 1], [x, y + 1]];
+      quads.push(corners.map(([x, y]) => at(x, y, true)), corners.toReversed().map(([x, y]) => at(x, y, false)));
+    }
+  }
+  const wall = (a, b) => quads.push([at(...a, false), at(...b, false), at(...b, true), at(...a, true)]);
+  for (let x = 0; x < columns; x++) {
+    wall([x, 0], [x + 1, 0]);
+    wall([x + 1, rows], [x, rows]);
+  }
+  for (let y = 0; y < rows; y++) {
+    wall([columns, y], [columns, y + 1]);
+    wall([0, y + 1], [0, y]);
+  }
+  const triangles = quads.flatMap(([a, b, c, d]) => [[a, b, c], [a, c, d]]);
+  const file = Buffer.alloc(84 + 50 * triangles.length);
+  file.writeUInt32LE(triangles.length, 80);
+  triangles.forEach((triangle, index) => triangle.flat().forEach((number, place) =>
+    file.writeFloatLE(number, 84 + 50 * index + 12 + 4 * place)));
+  return file;
+}
+
 async function main(browser, server) {
   const { send, run, errors, issues, finished, claude, asked: leaving } = browser;
   const address = `http://127.0.0.1:${server.address().port}/site/`;
@@ -627,6 +655,44 @@ async function main(browser, server) {
   const together = await downloaded("trio.gcode");
   execFileSync(cli, ["slice", join(FIXTURES, "trio.3mf"), "--settings", settings, "-o", expected]);
   check(together.equals(readFileSync(expected)), "several parts of a 3MF file give the same G-code too");
+
+  // Layers that follow the top of a lens, chosen in the page.
+  await press("z", "KeyZ", 90);
+  const lens = lensAsStl();
+  await drop("lens.stl", lens);
+  await says("lens.stl is on the bed");
+  await showText(true);
+  await useNamed("Process");
+  await useNamed("Layer shape: Flat");
+  await useNamed("Conformal");
+  await examine("the choice of curved layers");
+  await showText(false);
+  await picture("curved-settings");
+  await run("document.getElementById('app').focus()");
+  await press("Enter", "Enter", 13);
+  await says("The G-code is ready");
+  await picture("curved-layers");
+  await press("s", "KeyS", 83);
+  const curved = await downloaded("lens.gcode");
+  const model = join(folder, "lens.stl");
+  writeFileSync(model, lens);
+  const conformal = JSON.parse(readFileSync(settings));
+  conformal.process.layer_shape = "conformal";
+  const bent = join(folder, "conformal.json");
+  writeFileSync(bent, JSON.stringify(conformal));
+  execFileSync(cli, ["slice", model, "--settings", bent, "-o", expected]);
+  check(curved.equals(readFileSync(expected)), "curved layers give the G-code of the command line");
+  const rising = curved.toString().split("\n").filter((line) => /^G1 X\S+ .*Z\S+ E/.test(line));
+  check(rising.length > 100, "the nozzle goes up and down while it prints curved layers");
+  await showText(true);
+  await useNamed("Process");
+  // The shape of the layers, and then the lens.
+  await useNamed("Undo");
+  await until(() => run(`Boolean(${named("Layer shape: Flat")})`), "the layers are flat again");
+  await useNamed("Undo");
+  await showText(false);
+  await drop("trio.3mf", readFileSync(join(FIXTURES, "trio.3mf")));
+  await says("The 3 parts of trio.3mf are on the bed");
 
   // The other machines, with the same parts. Each one has its own pages.
   for (const [profile, choice, before, page, fact] of [

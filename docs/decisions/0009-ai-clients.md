@@ -1,7 +1,6 @@
 # 0009: AI clients
 
 Status: accepted and implemented.
-Date: 2026-12-23.
 
 ## Decision
 

@@ -19,6 +19,87 @@ pub struct Outline {
     tolerance: f64,
 }
 
+/// An [`Outline`] whose chords are sorted into rows, to locate very many points.
+///
+/// It gives the same answers as [`Outline::locate`], but only looks at the chords near the height of the point.
+#[derive(Debug, Clone)]
+pub struct Locator {
+    outline: Outline,
+    chords: Vec<Line<Point2>>,
+    /// Y where the first row begins.
+    bottom: f64,
+    /// The height of a row, in mm.
+    height: f64,
+    /// Where the chords of each row begin in `members`, and where the last ones end.
+    starts: Vec<usize>,
+    members: Vec<usize>,
+}
+
+/// The most rows of a [`Locator`].
+const MOST_ROWS: usize = 1024;
+
+impl Locator {
+    /// Sorts the chords of an outline into rows.
+    ///
+    /// # References
+    ///
+    /// - [Bucket (computing)](https://en.wikipedia.org/wiki/Bucket_(computing))
+    /// - [Point location](https://en.wikipedia.org/wiki/Point_location)
+    pub fn new(outline: Outline) -> Self {
+        let chords: Vec<_> = outline.chords().collect();
+        let ends = chords.iter().flat_map(|chord| [chord.start.y, chord.end.y]);
+        let (bottom, top) = ends.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), y| {
+            (low.min(y), high.max(y))
+        });
+        let count = chords.len().clamp(1, MOST_ROWS);
+        let mut locator = Self {
+            height: (top - bottom) / count as f64,
+            bottom,
+            outline,
+            chords,
+            starts: Vec::with_capacity(count + 1),
+            members: Vec::new(),
+        };
+        // More than `locate` looks around, so that rounding cannot leave a chord out.
+        let reach = 4.0 * locator.outline.tolerance;
+        let mut rows = vec![Vec::new(); count];
+        for (index, chord) in locator.chords.iter().enumerate() {
+            let (a, b) = (chord.start.y, chord.end.y);
+            let first = locator.row(a.min(b) - reach, count);
+            let last = locator.row(a.max(b) + reach, count);
+            for row in &mut rows[first..=last] {
+                row.push(index);
+            }
+        }
+        for row in rows {
+            locator.starts.push(locator.members.len());
+            locator.members.extend(row);
+        }
+        locator.starts.push(locator.members.len());
+        locator
+    }
+
+    /// The row at some height. What is below or above all rows belongs to the first or the last one.
+    fn row(&self, y: f64, count: usize) -> usize {
+        // It is zero if there is no height, also for a division by zero.
+        let row = ((y - self.bottom) / self.height).max(0.0) as usize;
+        row.min(count - 1)
+    }
+
+    /// The boundary as chords.
+    pub fn outline(&self) -> &Outline {
+        &self.outline
+    }
+
+    /// The same as [`Outline::locate`].
+    pub fn locate(&self, point: Point2) -> Location {
+        let row = self.row(point.y, self.starts.len() - 1);
+        let members = &self.members[self.starts[row]..self.starts[row + 1]];
+        let chords = members.iter().map(|index| self.chords[*index]);
+        locate_among(chords, point, self.outline.tolerance)
+    }
+}
+
 /// A stretch of a path that does not cross the boundary of a region.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stretch {
@@ -65,32 +146,7 @@ impl Outline {
     ///
     /// - [Point in polygon](https://en.wikipedia.org/wiki/Point_in_polygon#Winding_number_algorithm)
     pub fn locate(&self, point: Point2) -> Location {
-        let mut winding = 0;
-        // Most chords are far away, which their boxes tell without calculating a distance.
-        let reach = 2.0 * self.tolerance;
-        for chord in self.chords() {
-            let (a, b) = (chord.start, chord.end);
-            let is_far = point.x + reach < a.x.min(b.x)
-                || point.x - reach > a.x.max(b.x)
-                || point.y + reach < a.y.min(b.y)
-                || point.y - reach > a.y.max(b.y);
-            if !is_far {
-                let nearest = chord.closest(point, self.tolerance).point;
-                if point.distance(nearest) <= self.tolerance {
-                    return Location::Boundary;
-                }
-            }
-            if a.y <= point.y && b.y > point.y {
-                winding += i32::from(orientation(a, b, point) == Orientation::CounterClockwise);
-            } else if a.y > point.y && b.y <= point.y {
-                winding -= i32::from(orientation(a, b, point) == Orientation::Clockwise);
-            }
-        }
-        if winding > 0 {
-            Location::Inside
-        } else {
-            Location::Outside
-        }
+        locate_among(self.chords(), point, self.tolerance)
     }
 
     /// Whether a straight segment is inside the region and touches no chord. With respect to
@@ -290,6 +346,40 @@ impl Outline {
     }
 }
 
+/// Where a point is, from all chords that are near it or cross its height, in any order.
+fn locate_among(
+    chords: impl Iterator<Item = Line<Point2>>,
+    point: Point2,
+    tolerance: f64,
+) -> Location {
+    let mut winding = 0;
+    // Most chords are far away, which their boxes tell without calculating a distance.
+    let reach = 2.0 * tolerance;
+    for chord in chords {
+        let (a, b) = (chord.start, chord.end);
+        let is_far = point.x + reach < a.x.min(b.x)
+            || point.x - reach > a.x.max(b.x)
+            || point.y + reach < a.y.min(b.y)
+            || point.y - reach > a.y.max(b.y);
+        if !is_far {
+            let nearest = chord.closest(point, tolerance).point;
+            if point.distance(nearest) <= tolerance {
+                return Location::Boundary;
+            }
+        }
+        if a.y <= point.y && b.y > point.y {
+            winding += i32::from(orientation(a, b, point) == Orientation::CounterClockwise);
+        } else if a.y > point.y && b.y <= point.y {
+            winding -= i32::from(orientation(a, b, point) == Orientation::Clockwise);
+        }
+    }
+    if winding > 0 {
+        Location::Inside
+    } else {
+        Location::Outside
+    }
+}
+
 /// Adds a corner, unless the way is already there.
 fn push(way: &mut Vec<Point2>, corner: Point2) {
     if way.last() != Some(&corner) {
@@ -413,6 +503,31 @@ mod tests {
         let circle =
             |radius| Path2::from(Curve2::from(Arc2::circle(Point2::ORIGIN, radius).unwrap()));
         outline(&[circle(10.0), circle(5.0)])
+    }
+
+    proptest! {
+        #[test]
+        fn rows_do_not_change_where_a_point_is(
+            corners in proptest::collection::vec((-10.0..10.0_f64, -10.0..10.0_f64), 3..40),
+            points in proptest::collection::vec((-12.0..12.0_f64, -12.0..12.0_f64), 50),
+            tolerance in prop_oneof![Just(1e-3), Just(0.5)],
+        ) {
+            let region = Region2::from_loops(&[polygon(&corners)], FillRule::EvenOdd, &Tolerance::default());
+            let outline = Outline::new(&region.unwrap().region, tolerance);
+            let locator = Locator::new(outline.clone());
+            // Corners and the middles of chords are where rows could leave something out.
+            let middles = outline.chords().map(|chord| chord.start.lerp(chord.end, 0.5));
+            let special = outline.chords().map(|chord| chord.start).chain(middles);
+            for point in points.iter().map(|(x, y)| at(*x, *y)).chain(special) {
+                prop_assert_eq!(locator.locate(point), outline.locate(point), "{:?}", point);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_inside_of_no_rows() {
+        let locator = Locator::new(Outline::default());
+        assert_eq!(locator.locate(Point2::ORIGIN), Location::Outside);
     }
 
     /// The verification of a program only allows gaps as large as those of the path.

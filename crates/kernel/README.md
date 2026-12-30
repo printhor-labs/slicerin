@@ -26,7 +26,7 @@ Bézier curve, receive the largest admissible error, and region operations repor
 | Regions | Boolean operations, offsets (Minkowski sums with a disc), hatching, middle lines of narrow areas |
 | Solids | Assembly and repair of triangle meshes, boolean operations, plane sections, extrusion, revolution, sweeps, offsets, fillets, chamfers, threads, lattices, simplification |
 | Milling | Contact of cutters with solids, and removal of material on a field of heights |
-| Kinematics | Speed plans with limits of speed and acceleration for each axis, together with a certificate of the finished plan |
+| Kinematics | Speed plans with limits of speed, acceleration and jerk (S-curves) for each axis, together with a certificate of the finished plan |
 
 The crate has no knowledge of file formats, machines or user interfaces.
 

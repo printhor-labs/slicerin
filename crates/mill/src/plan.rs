@@ -4,6 +4,7 @@ mod contour;
 mod indexed;
 mod leaning;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Portion, Stage};
@@ -16,7 +17,7 @@ use slicerin_kernel::{
 use slicerin_motion::{Blank, Event, Head, Machine, Material, Program, Role, Route, Turn};
 use thiserror::Error;
 
-use crate::adaptive::{self, Task, Trip};
+use crate::adaptive::{self, Clearing, Task, Trip};
 use crate::finish::{self, Free};
 use crate::holes::{self, Hole};
 use crate::settings::{ClearingPattern, FinishPattern, MillSettings, RotaryAxes, WorkOrigin};
@@ -330,6 +331,17 @@ pub fn plan(
     })
 }
 
+/// The most pockets whose clearing is kept for the next levels.
+const KEPT: usize = 8;
+
+/// A pocket that was cleared, with the step between its lines and the radius of the cutter.
+struct Cleared {
+    pocket: Region2,
+    step: f64,
+    radius: f64,
+    clearing: Arc<Clearing>,
+}
+
 /// What does not change while planning.
 struct Job<'a> {
     settings: &'a MillSettings,
@@ -343,6 +355,8 @@ struct Job<'a> {
     /// The same for the lines of equal height of the finish.
     waterlines: Vec<f64>,
     holes: Vec<Hole>,
+    /// The last pockets. Along a vertical wall, each level has the same one as the level before.
+    cleared: RefCell<Vec<Cleared>>,
 }
 
 impl<'a> Job<'a> {
@@ -444,6 +458,7 @@ impl<'a> Job<'a> {
             surface,
             stock,
             holes,
+            cleared: RefCell::default(),
         })
     }
 
@@ -622,8 +637,6 @@ impl<'a> Job<'a> {
         let edges: Vec<&Path2> = pocket.loops().filter(|path| !is_wall(path)).collect();
         let is_cleared = self.settings.process.clearing == ClearingPattern::Adaptive
             && self.clear(way, pocket, &rings, step, levels)?;
-        // Edges that are not walls are cleared with the rest.
-        let keeps_edges = !is_cleared || edge_role != Role::Rough;
         if is_cleared {
             rings.clear();
         }
@@ -632,7 +645,8 @@ impl<'a> Job<'a> {
                 self.around(way, path, true, levels, Role::Rough, Some(&free), None);
             }
         }
-        for path in edges.into_iter().filter(|_| keeps_edges) {
+        // Clearing leaves a film at the edges, and the next level comes down fast beside it.
+        for path in edges {
             self.around(way, path, true, levels, edge_role, Some(&free), None);
         }
         Ok(free)
@@ -674,19 +688,27 @@ impl<'a> Job<'a> {
         [above, height]: [f64; 2],
     ) -> Result<bool, MillError> {
         let radius = way.feeds.tool.cutter.radius();
-        let (min, max) = (self.stock.min(), self.stock.max());
-        let corners = [min, max].map(|corner| Point2::new(corner.x, corner.y));
-        let clearing = adaptive::clear(&Task {
-            pocket,
-            rings,
-            step,
-            radius,
-            stock: Bounds2::from_point(corners[0]).union(Bounds2::from_point(corners[1])),
-            // The contact on a straight line.
-            contact: libm::acos((1.0 - step / radius).clamp(-1.0, 1.0)),
-            is_right: self.settings.process.climb,
-            tolerance: self.tolerance,
-        })?;
+        let known = self.cleared.borrow().iter().find_map(|known| {
+            let is_same = known.step == step && known.radius == radius && known.pocket == *pocket;
+            is_same.then(|| known.clearing.clone())
+        });
+        let clearing = match known {
+            Some(clearing) => clearing,
+            None => {
+                let clearing = Arc::new(self.cleared(pocket, rings, step, radius)?);
+                let mut cleared = self.cleared.borrow_mut();
+                if cleared.len() == KEPT {
+                    cleared.remove(0);
+                }
+                cleared.push(Cleared {
+                    pocket: pocket.clone(),
+                    step,
+                    radius,
+                    clearing: clearing.clone(),
+                });
+                clearing
+            }
+        };
         for trip in &clearing.trips {
             match trip {
                 Trip::Enter(circle) => {
@@ -707,6 +729,29 @@ impl<'a> Job<'a> {
             }
         }
         Ok(!clearing.is_partial)
+    }
+
+    /// The way through a pocket with a limited contact.
+    fn cleared(
+        &self,
+        pocket: &Region2,
+        rings: &[Region2],
+        step: f64,
+        radius: f64,
+    ) -> Result<Clearing, RegionError> {
+        let (min, max) = (self.stock.min(), self.stock.max());
+        let corners = [min, max].map(|corner| Point2::new(corner.x, corner.y));
+        adaptive::clear(&Task {
+            pocket,
+            rings,
+            step,
+            radius,
+            stock: Bounds2::from_point(corners[0]).union(Bounds2::from_point(corners[1])),
+            // The contact on a straight line.
+            contact: libm::acos((1.0 - step / radius).clamp(-1.0, 1.0)),
+            is_right: self.settings.process.climb,
+            tolerance: self.tolerance,
+        })
     }
 
     /// Where the drill makes the holes, so that the cutter stays out.
@@ -1141,6 +1186,24 @@ mod tests {
             let difference = statistics.removed - rings.removed;
             assert!(difference.abs() < 0.01 * rings.removed, "{difference}");
         }
+    }
+
+    /// A film stayed at the edges that are not walls and grew with each level, until a pass came down fast in it.
+    #[test]
+    fn clearing_leaves_nothing_at_the_edges() {
+        let mut settings = MillSettings::default();
+        settings.process.clearing = ClearingPattern::Adaptive;
+        settings.process.tabs = 0;
+        settings.cutter.diameter_mm = 2.0;
+        settings.cutter.step_down_mm = 2.0;
+        settings.cutter.cutting_length_mm = 40.0;
+        settings.cutter.length_mm = 60.0;
+        let base = block(&[rectangle(0.0, 0.0, 30.0, 20.0)], 2.0);
+        let tower = block(&[rectangle(10.0, 7.0, 8.0, 6.0)], 20.0);
+        let step = block(&[rectangle(1.0, 3.0, 6.0, 12.0)], 8.0);
+        let part = base.union(&tower, &TOLERANCE).unwrap();
+        let part = part.union(&step, &TOLERANCE).unwrap();
+        milled(&part, &settings);
     }
 
     #[test]

@@ -1,7 +1,6 @@
 # 0002: one kernel with a module per engine
 
 Status: accepted. The existing code is organised this way.
-Date: 2026-12-22.
 
 ## Decision
 

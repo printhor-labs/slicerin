@@ -48,6 +48,49 @@ impl Run {
     }
 }
 
+/// The runs of a loop, of which any can be taken out at once.
+struct Ring {
+    runs: Vec<Run>,
+    /// The neighbours of each run.
+    next: Vec<usize>,
+    previous: Vec<usize>,
+    /// Where the loop begins.
+    first: usize,
+    /// How many are left.
+    count: usize,
+}
+
+impl Ring {
+    fn new(runs: Vec<Run>) -> Self {
+        let count = runs.len();
+        Self {
+            next: (0..count).map(|index| (index + 1) % count).collect(),
+            previous: (0..count)
+                .map(|index| (index + count - 1) % count)
+                .collect(),
+            first: 0,
+            count,
+            runs,
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        let (previous, next) = (self.previous[index], self.next[index]);
+        self.next[previous] = next;
+        self.previous[next] = previous;
+        if self.first == index {
+            self.first = next;
+        }
+        self.count -= 1;
+    }
+
+    fn into_list(self) -> Vec<Run> {
+        let following = |index: &usize| Some(self.next[*index]);
+        let indices = std::iter::successors(Some(self.first), following).take(self.count);
+        indices.map(|index| self.runs[index]).collect()
+    }
+}
+
 /// How well the ends of two runs meet.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Meeting {
@@ -274,14 +317,20 @@ impl Lifter<'_> {
     /// Replaces runs that lie on the curve of a neighbour by more of that
     /// neighbour. Curves that were added first are kept, except that a run shorter
     /// than the tolerance gives way to any neighbour.
-    fn absorb(&self, runs: &mut Vec<Run>) {
+    ///
+    /// The runs are a linked ring here, because taking one out of the middle of a list takes long if there are many.
+    ///
+    /// # References
+    ///
+    /// - [Doubly linked list](https://en.wikipedia.org/wiki/Doubly_linked_list)
+    fn absorb(&self, list: &mut Vec<Run>) {
         let is_short = |run: &Run| run.length <= 4.0 * self.chord;
-        let mut i = 0;
+        let mut runs = Ring::new(std::mem::take(list));
+        let mut at = 0;
         let mut unchanged = 0;
-        while runs.len() > 1 && unchanged < runs.len() {
-            i %= runs.len();
-            let next = (i + 1) % runs.len();
-            let (a, b) = (runs[i], runs[next]);
+        while runs.count > 1 && unchanged < runs.count {
+            let next = runs.next[at];
+            let (a, b) = (runs.runs[at], runs.runs[next]);
             let keep_first = a.priority() < b.priority() || is_short(&b);
             let keep_second = b.priority() < a.priority() || is_short(&a);
             let merged = if self.continues(&a, &b) {
@@ -290,35 +339,39 @@ impl Lifter<'_> {
                 Some(more)
             } else if keep_second && let Some(more) = self.follow(&b, &a, false) {
                 // `more` ends where `b` starts.
-                runs[next] = join(&more, &b);
-                runs.remove(i);
-                i = if i == 0 { runs.len() - 1 } else { i - 1 };
+                runs.runs[next] = join(&more, &b);
+                let before = runs.previous[at];
+                runs.remove(at);
+                at = before;
                 unchanged = 0;
                 continue;
             } else if a.curve.is_none() && is_short(&a) || b.curve.is_none() && is_short(&b) {
-                let auxiliary = if a.curve.is_none() && is_short(&a) {
-                    i
+                if a.curve.is_none() && is_short(&a) {
+                    runs.remove(at);
+                    at = next;
                 } else {
-                    next
-                };
-                runs.remove(auxiliary);
+                    // At the end of the loop it goes on with the new first run.
+                    let is_end = next == runs.first;
+                    runs.remove(next);
+                    if is_end {
+                        at = runs.first;
+                    }
+                }
                 unchanged = 0;
                 continue;
             } else {
                 None
             };
             if let Some(more) = merged {
-                extend(&mut runs[i], &more);
+                extend(&mut runs.runs[at], &more);
                 runs.remove(next);
-                if next == 0 {
-                    i -= 1;
-                }
                 unchanged = 0;
             } else {
-                i += 1;
+                at = next;
                 unchanged += 1;
             }
         }
+        *list = runs.into_list();
     }
 
     /// The part of the curve of `run` that replaces `other`, which comes right after

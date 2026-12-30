@@ -1,7 +1,6 @@
 # 0019: Lasers and milling machines
 
 Status: accepted and implemented, except what the last section lists. Tested with simulations only; not yet with a real machine.
-Date: 2026-12-27.
 
 ## Decision
 
@@ -26,7 +25,7 @@ Date: 2026-12-27.
    that hangs over. The interface repeats the simulation with fewer lines while the user follows the path (`Removal` in `engine`), with
    the tool in its real size. This picture decides nothing.
 8. **The simulation uses a height field and not yet the adaptive signed distance field of [0001](0001-exact-kernel-and-services.md).** The project
-   owner accepted this on 2026-12-27 for machines with three axes. See below.
+   owner accepted this for machines with three axes. See below.
 9. **Jobs with a laser or a cutter are planned by one worker.** The levels depend on each other through the material, and these plans take seconds.
 10. **Programs go by USB with the protocol of the controller** ([decision 0018](0018-printing-by-usb.md)). The setting `controller` chooses GRBL or
     Printhor, and with it also the dialect of the G-code.

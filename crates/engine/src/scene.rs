@@ -52,7 +52,7 @@ pub struct ScenePlan {
 }
 
 /// The first number of the data. Another one means another version of the program.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 /// The data as it is written.
 #[derive(Serialize, Deserialize)]
@@ -81,6 +81,7 @@ struct WrittenPlan {
     instants: Vec<Instant>,
     milled: Option<(Vec<f64>, Vec<f32>)>,
     turned: Option<(Vec<f64>, Vec<f32>)>,
+    floors: Vec<f64>,
 }
 
 impl Session {
@@ -186,6 +187,7 @@ impl ScenePlan {
             instants: preview.clock.instants.clone(),
             milled: preview.milled.as_ref().map(Milled::to_lists),
             turned: preview.turned.as_ref().map(Turned::to_lists),
+            floors: preview.floors.clone(),
         }
     }
 }
@@ -205,6 +207,7 @@ impl WrittenPlan {
                 clock: Clock {
                     instants: self.instants,
                 },
+                floors: self.floors,
                 milled: match self.milled {
                     Some((numbers, lines)) => Some(Milled::from_lists(&numbers, &lines)?),
                     None => None,

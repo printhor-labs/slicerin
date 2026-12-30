@@ -1,7 +1,6 @@
 # 0024: Heads that tilt
 
 Status: accepted and implemented. Tested with simulations only; no real machine has run it.
-Date: 2026-12-28.
 
 The project owner plans to have a mill with a head that tilts, with the firmware Printhor. Its axes are not chosen yet, so the model is general.
 

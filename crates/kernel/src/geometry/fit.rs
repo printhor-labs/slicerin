@@ -70,9 +70,15 @@ impl Path2 {
             }
             rest = &[];
         }
+        // Where the straight sides after the first one end, counted from the end of all curves. Looking for it at each
+        // side would take quadratic time.
+        let mut after = rest.len();
         while let Some(first) = rest.first() {
-            let is_line = |curve: &&Curve2| matches!(curve, Curve2::Line(_));
-            let sides = rest.iter().take_while(is_line).count();
+            if after >= rest.len() {
+                let is_line = |curve: &&Curve2| matches!(curve, Curve2::Line(_));
+                after = rest.len() - rest.iter().take_while(is_line).count();
+            }
+            let sides = rest.len() - after;
             if let Some((arc, count, distance)) = longest_arc(&rest[..sides], tolerance) {
                 if is_flat(&arc, &rest[..count], tolerance) {
                     result.extend_from_slice(&rest[..count]);

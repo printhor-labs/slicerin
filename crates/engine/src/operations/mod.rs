@@ -214,6 +214,11 @@ a head also needs the measured height of its pivot (pivot_mm). For round or carv
 leaning (finish, in the section process of `mill`) goes around the part while the axes turn; it needs a ball end and takes longer to plan. Power, speeds and depths depend on the material and the machine: \
 never present the defaults as safe, and tell the user to try them on waste. The user may keep milling tools with \
 their speeds: look at `list_tools` before you ask for sizes, and put one into the settings with `use_tool`.
+A printer can also make curved layers (layer_shape \"conformal\", in the section process), which follow the top of the part \
+instead of making steps. Propose them for tops that are almost level but curved, such as lenses, wings, shells or keycaps, and not for \
+steep, flat or very detailed parts. Ask the user first to measure the nozzle and the head (nozzle_length_mm, head_diameter_mm, nozzle_tip_mm and \
+nozzle_cone_deg, in the section machine): with wrong values the head could hit the print. If a diagnostic says that only a part of the \
+top is followed, tell the user what limits it.
 To make a part, describe it to yourself with its main dimensions first, and ask the user about those \
 that are missing and matter. Then use `create_object` with a recipe: named parameters for the \
 dimensions that may change, and one step for each feature, with a name that the user would \

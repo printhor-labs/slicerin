@@ -1,7 +1,7 @@
 # 0003: motion planning and verified output
 
 Status: accepted and implemented for machines that move along X, Y and Z.
-Date: 2026-12-22. Limits of jerk added on 2026-12-28.
+Limits of jerk were added later.
 
 ## Decision
 

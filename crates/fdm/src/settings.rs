@@ -4,8 +4,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::planar::LayerHeights;
 use slicerin_cam::settings::{InvalidSetting, planned_jerk};
-use slicerin_kernel::{Bounds3, MotionLimits, Point3, Vec3};
-use slicerin_motion::{Head, Machine};
+use slicerin_kernel::{Bounds3, MotionLimits, NozzleShape, Point3, Vec3};
+use slicerin_motion::{Head, Machine, PrintHead};
 
 /// Everything that a print depends on, apart from the part.
 ///
@@ -61,6 +61,17 @@ pub struct MachineSettings {
     pub bezier_curves: bool,
     /// The firmware of the controller, which decides the commands.
     pub firmware: Firmware,
+    /// Diameter of the flat end of the nozzle around its hole, in mm. Only curved layers need it. The larger it is, the
+    /// less slope they may have.
+    pub nozzle_tip_mm: f64,
+    /// Angle of the cone of the nozzle, from side to side, in degrees. Only curved layers need it.
+    pub nozzle_cone_deg: f64,
+    /// How far the nozzle comes out below everything else that moves with it, such as the heater block or the fan duct,
+    /// in mm. Curved layers rise less than this below the head, so measure it.
+    pub nozzle_length_mm: f64,
+    /// Diameter of a circle around the nozzle that contains everything that moves with it, in mm. Only curved layers
+    /// need it.
+    pub head_diameter_mm: f64,
 }
 
 /// The program that runs in a printer.
@@ -87,6 +98,18 @@ pub enum Seam {
     Aligned,
     /// As near as possible to where the nozzle comes from. It is the fastest.
     Nearest,
+}
+
+/// The shape of the layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerShape {
+    /// All layers are level. It is right for most parts.
+    #[default]
+    Flat,
+    /// The layers follow the top of the part where it is almost level, so that it has no steps. The nozzle also moves
+    /// up and down while it prints. Measure the nozzle and the head of the printer first.
+    Conformal,
 }
 
 /// The shape of the infill with gaps.
@@ -152,10 +175,18 @@ pub struct MaterialSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProcessSettings {
+    /// Whether the layers are flat or follow the top of the part.
+    pub layer_shape: LayerShape,
     /// Height of the layers, in mm.
     pub layer_height_mm: f64,
     /// Height of the first layer, in mm.
     pub first_layer_height_mm: f64,
+    /// Height of the thinnest place of a curved layer, in mm.
+    pub min_layer_height_mm: f64,
+    /// Height of the thickest place of a curved layer, in mm. It is at most the width of the narrowest bead.
+    pub max_layer_height_mm: f64,
+    /// Largest slope of a curved layer, in degrees. The shape of the nozzle and the head may allow less.
+    pub max_layer_slope_deg: f64,
     /// Width of the beads, in mm.
     pub bead_width_mm: f64,
     /// Number of walls.
@@ -250,6 +281,10 @@ impl Default for MachineSettings {
             arcs: false,
             bezier_curves: false,
             firmware: Firmware::Marlin,
+            nozzle_tip_mm: 1.0,
+            nozzle_cone_deg: 90.0,
+            nozzle_length_mm: 4.0,
+            head_diameter_mm: 60.0,
         }
     }
 }
@@ -276,8 +311,12 @@ impl Default for MaterialSettings {
 impl Default for ProcessSettings {
     fn default() -> Self {
         Self {
+            layer_shape: LayerShape::Flat,
             layer_height_mm: 0.2,
             first_layer_height_mm: 0.2,
+            min_layer_height_mm: 0.1,
+            max_layer_height_mm: 0.3,
+            max_layer_slope_deg: 15.0,
             bead_width_mm: 0.45,
             walls: 2,
             top_layers: 5,
@@ -453,6 +492,43 @@ impl FdmSettings {
                 process.first_layer_height_mm,
                 SMALL,
                 highest,
+            ),
+            ("machine.nozzle_tip_mm", machine.nozzle_tip_mm, 0.05, 20.0),
+            (
+                "machine.nozzle_cone_deg",
+                machine.nozzle_cone_deg,
+                10.0,
+                170.0,
+            ),
+            (
+                "machine.nozzle_length_mm",
+                machine.nozzle_length_mm,
+                0.1,
+                1000.0,
+            ),
+            (
+                "machine.head_diameter_mm",
+                machine.head_diameter_mm,
+                1.0,
+                1000.0,
+            ),
+            (
+                "process.min_layer_height_mm",
+                process.min_layer_height_mm,
+                SMALL,
+                10.0,
+            ),
+            (
+                "process.max_layer_height_mm",
+                process.max_layer_height_mm,
+                SMALL,
+                10.0,
+            ),
+            (
+                "process.max_layer_slope_deg",
+                process.max_layer_slope_deg,
+                1.0,
+                60.0,
             ),
             (
                 "process.bead_width_mm",
@@ -660,7 +736,23 @@ impl FdmSettings {
             head: Head::Extruder {
                 deposit_temperature: self.material.min_nozzle_temperature_c,
                 retraction_time: self.retraction_time(),
+                print_head: Some(self.print_head()),
             },
+        }
+    }
+
+    /// The shape of what moves above the print.
+    pub fn print_head(&self) -> PrintHead {
+        let machine = &self.machine;
+        PrintHead {
+            shape: NozzleShape {
+                tip_radius: machine.nozzle_tip_mm / 2.0,
+                rise: 1.0 / libm::tan(machine.nozzle_cone_deg.to_radians() / 2.0),
+                length: machine.nozzle_length_mm,
+                head_radius: machine.head_diameter_mm / 2.0,
+            },
+            // A nozzle always flattens the beads beside it by a part of a layer.
+            rubbing: self.process.layer_height_mm,
         }
     }
 

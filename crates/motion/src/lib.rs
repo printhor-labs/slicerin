@@ -9,6 +9,7 @@
 mod clock;
 mod leaning;
 mod material;
+mod nozzle;
 mod program;
 mod ram;
 mod route;
@@ -17,6 +18,7 @@ mod verify;
 pub use clock::{Clock, Instant, Slew, Timeline};
 pub use leaning::{Leaning, RotaryLimits};
 pub use material::Material;
+pub use nozzle::PrintHead;
 pub use program::{
     Counted, Engagement, Event, Heater, Lean, Profile, Program, Role, Step, Tilt, Tool, Travel,
     Turn, TurnedAxes, Work,

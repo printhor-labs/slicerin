@@ -9,12 +9,15 @@
 //! 5. The beads are put in order, with the travels between them, and slowed down so that each
 //!    layer has time to cool.
 //!
+//! With [`LayerShape::Conformal`] the layers follow the top of the part instead of being flat.
+//!
 //! # References
 //!
 //! - [Fused filament fabrication](https://en.wikipedia.org/wiki/Fused_filament_fabrication)
 
 mod bead;
 mod bridge;
+mod curved;
 mod gyroid;
 mod infill;
 mod layer;
@@ -31,7 +34,7 @@ pub use layer::LayerPlan;
 pub use parallel::run as plan_prepared;
 pub use plan::{FdmInput, FdmPart, PlanError, Preparation, plan};
 pub use settings::{
-    FdmSettings, Firmware, InfillPattern, MachineSettings, MaterialSettings, PrimeLine,
+    FdmSettings, Firmware, InfillPattern, LayerShape, MachineSettings, MaterialSettings, PrimeLine,
     ProcessSettings, Seam,
 };
 pub use slicerin_cam::settings::InvalidSetting;

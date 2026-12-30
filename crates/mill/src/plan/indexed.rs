@@ -1,5 +1,6 @@
 //! Milling from several sides, with the part turned between them and still while the tool cuts.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Portion};
@@ -228,6 +229,11 @@ impl Setup {
             solids,
             parts,
         })
+    }
+
+    /// Z where nothing is in the way of the tool while the material turns.
+    fn turn_height(&self, settings: &MillSettings) -> f64 {
+        self.center.z + self.swing + settings.process.clearance_mm
     }
 
     /// Around everything, as it is turned.
@@ -583,13 +589,14 @@ pub fn plan(
     let setup = Setup::new(input, settings)?;
     report_hold(&setup, input, settings, monitor)?;
     let sides = choose(&setup, input, settings, &Portion::new(monitor, [0.0, 0.1]))?;
+    check_height(&setup, &sides, settings)?;
     let mut blanks = Vec::new();
     for (index, side) in sides.iter().enumerate() {
         monitor.progress(0.1 + 0.1 * index as f64 / sides.len() as f64);
         blanks.push(setup.blank(side, MOST_LINES)?);
     }
     let process = &settings.process;
-    let turn_height = setup.center.z + setup.swing + process.clearance_mm;
+    let turn_height = setup.turn_height(settings);
     let rough = roughing(settings);
     let mut way = Way {
         route: Route::default(),
@@ -851,6 +858,28 @@ fn room_for_head(
     room.expanded(1e-3).ok_or(MillError::Nothing)
 }
 
+/// Refuses what is too high for the machine before anything is planned, which may take minutes.
+///
+/// On each side, a tool goes at least down to the lower end of the parts. [`check_room`] looks at the finished program.
+fn check_height(setup: &Setup, sides: &[Side], settings: &MillSettings) -> Result<(), MillError> {
+    if settings.rotary.head().is_some() {
+        // A head goes farther, which only the program tells.
+        return Ok(());
+    }
+    let lowest = sides.iter().map(|side| side.parts.min().z);
+    let lowest = lowest.fold(setup.stock.min().z, f64::min);
+    let highest = setup.turn_height(settings);
+    let available = settings.machine.max_height_mm;
+    if highest - lowest > available {
+        let below = holes::lowest(&settings.drill, settings.process.through_mm);
+        return Err(MillError::NoRoomToTurn {
+            needed: highest - lowest + below,
+            available,
+        });
+    }
+    Ok(())
+}
+
 /// Refuses what is larger than the machine.
 fn check_room(
     program: &Program,
@@ -1073,6 +1102,7 @@ impl<'a> SideJob<'a> {
                 levels: Vec::new(),
                 waterlines: Vec::new(),
                 holes: found,
+                cleared: RefCell::default(),
             },
             windows: ready,
             lowest,
@@ -1379,6 +1409,19 @@ fn wanted(material: &Material, lowest: f64, settings: &MillSettings) -> Vec<(Bou
             ));
         }
     }
+    // The tool comes down fast to where a window begins, so all material in its way must be below, also what an
+    // earlier side left because its cutter did not fit.
+    let radius = settings.cutter.diameter_mm / 2.0 + step;
+    let highest = |area: Bounds2| {
+        let area = area.expanded(radius).unwrap_or(area);
+        let is_near = |index: &usize| {
+            area.contains(surface.place(index % columns, index / columns))
+                && f64::from(surface.heights()[*index]) - bottom(*index) > CONTACT
+        };
+        let near = (0..columns * rows).filter(is_near);
+        let tops = near.map(|index| f64::from(surface.heights()[index]) + CONTACT);
+        tops.fold(f64::NEG_INFINITY, f64::max)
+    };
     // Windows that overlap become one.
     let mut windows: Vec<(Bounds2, f64, f64)> = Vec::new();
     while let Some(mut window) = found.pop() {
@@ -1394,6 +1437,9 @@ fn wanted(material: &Material, lowest: f64, settings: &MillSettings) -> Vec<(Bou
             );
         }
         windows.push(window);
+    }
+    for (area, top, _) in &mut windows {
+        *top = top.max(highest(*area));
     }
     windows
 }
@@ -1776,6 +1822,69 @@ mod tests {
         assert!(turns.windows(2).all(|pair| pair[0] != pair[1]), "{turns:?}");
         assert!((3..=5).contains(&turns.len()), "{turns:?}");
         assert_eq!(plan.levels.len(), turns.len());
+    }
+
+    /// The first cutter came down fast into what was higher than the material that its side had to remove.
+    #[test]
+    fn a_window_begins_above_all_material_in_it() {
+        const COLUMNS: usize = 60;
+        let field = |height: &dyn Fn(usize) -> f32| {
+            let heights = (0..COLUMNS * COLUMNS).map(|index| height(index % COLUMNS));
+            HeightField::from_heights(Point2::ORIGIN, 0.1, COLUMNS, heights.collect()).unwrap()
+        };
+        // A wide rest, and beside it one that is higher, but too thin to be worth a pass.
+        let stock = field(&|column| match column {
+            10..40 => 5.0,
+            42..44 => 10.0,
+            _ => 0.0,
+        });
+        let blanks = [Blank {
+            turn: Turn::NONE,
+            stock,
+            part: field(&|_| 0.0),
+            undersides: field(&|_| 0.0),
+            lowest: 0.0,
+            holding: None,
+            part_volume: 1.0,
+        }];
+        let material = Material::new(&blanks).unwrap();
+        let mut settings = settings(RotaryAxes::Ac);
+        settings.cutter.diameter_mm = 2.0;
+        let windows = wanted(&material, 0.0, &settings);
+        assert_eq!(windows.len(), 1);
+        let (area, top, _) = windows[0];
+        assert!(area.max().x > 4.3 && top >= 10.0, "{windows:?}");
+    }
+
+    /// Clearing may take minutes, so what can never work is refused before it.
+    #[test]
+    fn a_low_machine_is_refused_at_once() {
+        #[derive(Default)]
+        struct Farthest(std::cell::Cell<f64>);
+        impl Monitor for Farthest {
+            fn progress(&self, share: f64) {
+                self.0.set(self.0.get().max(share));
+            }
+        }
+        let block = cuboid([0.0; 3], [40.0, 30.0, 25.0]);
+        let mut small = settings(RotaryAxes::Ac);
+        small.machine.max_height_mm = 35.0;
+        let input = MillInput {
+            parts: &[MillPart {
+                solid: &block,
+                origin: Point3::new(-130.0, -130.0, 0.0),
+            }],
+            tolerance: &TOLERANCE,
+        };
+        let monitor = Farthest::default();
+        let error = super::super::plan(&input, &small, &monitor).err().unwrap();
+        let MillError::NoRoomToTurn { needed, .. } = error else {
+            panic!("{error}");
+        };
+        assert!(monitor.0.get() <= 0.1, "{}", monitor.0.get());
+        // The height that it asks for is enough.
+        small.machine.max_height_mm = needed;
+        super::super::plan(&input, &small, &()).unwrap();
     }
 
     #[test]

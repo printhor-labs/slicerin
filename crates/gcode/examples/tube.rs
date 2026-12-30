@@ -40,12 +40,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             speed: 40.0,
             engagement: Engagement::Deposit {
                 width: Profile::constant(0.45),
-                height: LAYER_HEIGHT,
+                height: Profile::constant(LAYER_HEIGHT),
             },
             role: Role::OuterWall,
         }));
     }
-    let program = Program { steps };
+    let program = Program {
+        steps,
+        ..Program::default()
+    };
 
     let corners = [Point3::ORIGIN, Point3::new(220.0, 220.0, 250.0)];
     let machine = Machine {
@@ -59,6 +62,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         head: Head::Extruder {
             deposit_temperature: 180.0,
             retraction_time: 0.0,
+            print_head: None,
         },
     };
     let tolerance = Tolerance::default();

@@ -56,11 +56,12 @@ The web app and the command line turn STL and 3MF files, and point clouds of sca
 | Curved toolpaths | Keeps curves from the model to the G-code: arcs (`G2`/`G3`) and, for Printhor, Bézier curves (`G5`), with a proven limit of the error; validated by printing with Printhor | **Verified** |
 | AI integration | Lets an assistant make, change, check and slice parts: MCP server, extension for Claude Desktop, and chat in the app, tested with the real API of Claude | **Verified** |
 | Exact geometry kernel | Booleans, offsets and sections of regions and solids, whose decisions never depend on rounding; round faces keep their exact surface, and their sections are circles and ellipses. STEP cannot be read or written yet | **Beta** |
-| Geometry repair and treatment | Finds and repairs open borders, edges with more than two triangles and parts that face the wrong way, drops triangles without area, unites bodies that overlap and resolves surfaces that cross themselves. Hardly tried with damaged files from practice, and not measured with extremely large models | **Alpha** |
-| Selection and cuts | Selects holes, also windows and doors, surfaces, rings, loops and defects, by a click or from an assistant, and offers what can be done with them: fill, make a part that fits, move, smooth, round, chamfer or repair. Cuts with a plane or a box that moves in the scene | **Alpha** |
+| Geometry repair and treatment | Finds and repairs open borders, edges with more than two triangles and parts that face the wrong way, drops triangles without area, unites bodies that overlap and resolves surfaces that cross themselves. Hardly tried with damaged files from practice, and not measured with extremely large models | **Beta** |
+| Selection and cuts | Selects holes, also windows and doors, surfaces, rings, loops and defects, by a click or from an assistant, and offers what can be done with them: fill, make a part that fits, move, smooth, round, chamfer or repair. Cuts with a plane or a box that moves in the scene | **Beta** |
 | Part creation | Parts from named dimensions and steps: primitives, extrusions, threads, lattices, round edges, textures, and faces that can be moved | **Beta** |
 | 3D printing | Walls of variable width, infill patterns, bridges, supports, brim, seams and cooling, for Marlin, Klipper and Printhor; parts have been printed with Printhor | **Beta** |
-| Verified motion | Plans speeds within the limits of the machine, and checks each program before it writes G-code | **Beta** |
+| Curved layers (CLFDM) | Layers that follow a top that is almost level, so that it has no steps, with a check that nozzle and head do not touch the print. Only tried in simulation; no part has been printed with it yet | **Beta** |
+| Verified motion | Plans speeds within the limits of speed, acceleration and jerk (S-curves) of the machine, and checks each program before it writes G-code | **Beta** |
 | Browser app | Opens, places, slices and previews parts without a network, in English and Spanish, and on a phone | **Beta** |
 | Accessible version | The same functions for the keyboard and screen readers; people with screen readers have not tried it yet | **Beta** |
 | Photo reconstruction | Makes a part from photos around an object on a printed sheet; tried several times with real photos, but its exactness has not been measured | **Beta** |
@@ -271,6 +272,23 @@ does not have rotary axes yet and ignores them: by USB such a program is refused
 Set `head_diameter_mm` and `head_height_mm` of the machine, so that the wide part of the spindle above the holder is checked too.
 Try it in the air first.
 
+### Curved layers (CLFDM)
+
+Flat layers leave steps on a surface that is almost level. With `layer_shape` = `conformal` (page of the process), the layers follow the top of the part instead:
+each one rises and falls with the surface, thinner at some places and thicker at others, so that the top has no steps.
+
+```json
+{ "process": { "layer_shape": "conformal", "min_layer_height_mm": 0.05, "max_layer_height_mm": 0.3 },
+  "machine": { "nozzle_length_mm": 8, "head_diameter_mm": 50, "nozzle_tip_mm": 1, "nozzle_cone_deg": 90 } }
+```
+
+- **What limits it**: the height of a layer, its slope (`max_layer_slope_deg`, and less for a wide tip or thin layers), and the room below the head. A layer
+  rises less than `nozzle_length_mm` within the radius of the head. Measure your nozzle and your head: these four values decide how much is followed.
+- **What it follows**: the highest surface at each place. If not everything fits, the largest area is followed exactly and the rest keeps its steps, with a message.
+  Steep surfaces and those below another one always keep them.
+- **What is safe**: the first layer stays flat, and no G-code is written if the nozzle or the head would touch the print. **No part has been printed with it
+  yet**, so watch the first one.
+
 ### Prime line
 
 The setting `prime_line` prints thick lines along a side of the bed (`front`, `back`, `left` or `right`) before everything else, to clean and
@@ -328,11 +346,12 @@ curves, `G5`. The firmware needs its feature `with-beziers`. Curved toolpaths ha
 
 Printhor moves with S-curves, which take longer than the accelerations alone. For a true time and preview, set the same limits as in the
 firmware: `machine.max_jerk_xy_mm_s3` and `max_jerk_z_mm_s3` are its `M800 J`, 40000 and 20000 unless it was changed (`M503` shows it), and not
-`M205`. Zero, the default, means no limit. Lasers and mills have `max_jerk_mm_s3`.
+`M205`. Zero, the default, means no limit. Lasers and mills have `max_jerk_mm_s3`, and rotary axes `jerk_deg_s3`. The planner keeps these
+limits along the path, but not at corners; they change the estimated time and the preview, never the G-code.
 
 ### Publish the web app
 
-The workflow `pages.yml` publishes the web app after CI passes on the branch `main`. In the settings of the repository, the source of Pages
+The workflow `pages.yml` publishes the web app after the workflow `lint.yml` passes on the branch `main`, without waiting for the tests of CI. In the settings of the repository, the source of Pages
 must be "GitHub Actions".
 
 ## Slice in the command line
@@ -511,7 +530,7 @@ The tests of `kernel` also check that each of its modules only uses those below 
 ### Web app
 
 `dist/` is a static site that works in any folder of any server. `.github/workflows/pages.yml` publishes it to GitHub Pages
-after CI passes on the main branch; first choose "GitHub Actions" as the source in the settings of the repository.
+after `lint.yml` passes on the main branch, without waiting for the tests; first choose "GitHub Actions" as the source in the settings of the repository.
 
 ### Crates
 

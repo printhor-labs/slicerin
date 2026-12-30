@@ -1,7 +1,6 @@
 # 0004: planning a print, and the services of `engine`
 
 Status: accepted and implemented. [0007](0007-arcs-strokes-and-several-objects.md) added several objects.
-Date: 2026-12-22.
 
 ## Decision
 

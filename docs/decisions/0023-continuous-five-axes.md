@@ -1,7 +1,6 @@
 # 0023: Continuous motion with five axes
 
 Status: accepted and implemented.
-Date: 2026-12-27.
 
 ## Decision
 

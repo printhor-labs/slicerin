@@ -11,7 +11,9 @@
 
 use std::f64::consts::TAU;
 
-use slicerin_engine::{Bytes, ImportModel, NamedFile, PlanObjects, Session};
+use slicerin_engine::{
+    Bytes, ChangeSettings, ImportModel, LayerShape, NamedFile, PlanObjects, Session,
+};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -27,6 +29,8 @@ struct Case {
     seconds: f64,
     /// Memory hardly depends on the machine. A browser gives at most 4096 MiB.
     mebibytes: usize,
+    /// Whether the layers follow the top.
+    is_curved: bool,
 }
 
 /// A binary STL file with a ring of 84 mm. The waves change its section in every layer, as in
@@ -108,6 +112,7 @@ fn measure(case: Case) {
         others,
         seconds: most_seconds,
         mebibytes: most_mebibytes,
+        is_curved,
     } = case;
     let begin = now();
     let mut session = Session::default();
@@ -126,6 +131,12 @@ fn measure(case: Case) {
         ..ImportModel::default()
     };
     session.run(&request, &()).unwrap();
+    if is_curved {
+        let mut settings = *session.settings();
+        settings.process.layer_shape = LayerShape::Conformal;
+        settings.machine.nozzle_length_mm = 15.0;
+        session.run(&ChangeSettings { settings }, &()).unwrap();
+    }
     step("import");
     let plan = session.run(&PlanObjects::default(), &()).unwrap().plan;
     step("plan");
@@ -153,6 +164,7 @@ fn small() {
         others: Vec::new(),
         seconds: 1.0,
         mebibytes: 32,
+        is_curved: false,
     });
 }
 
@@ -166,6 +178,7 @@ fn medium() {
         others: Vec::new(),
         seconds: 15.0,
         mebibytes: 256,
+        is_curved: false,
     });
 }
 
@@ -179,7 +192,62 @@ fn large() {
         others: Vec::new(),
         seconds: 90.0,
         mebibytes: 1536,
+        is_curved: false,
     });
+}
+
+/// A shell of a lens of 160 mm with 80,000 triangles, whose layers all are curved.
+#[test]
+#[ignore = "measures the speed, which needs --release"]
+fn curved() {
+    measure(Case {
+        name: "curved, 80,000 triangles",
+        file: "model.stl",
+        model: lens(200, 100),
+        others: Vec::new(),
+        seconds: 15.0,
+        mebibytes: 512,
+        is_curved: true,
+    });
+}
+
+/// A round part with a curved top, 16 mm high in the middle. Its sides are vertical.
+fn lens(around: u32, across: u32) -> Vec<u8> {
+    let top = |radius: f64| 16.0 - radius * radius / 700.0;
+    let at = |ring: u32, turn: u32, is_top: bool| {
+        let radius = 80.0 * f64::from(ring) / f64::from(across);
+        let angle = f64::from(turn % around) / f64::from(around) * std::f64::consts::TAU;
+        let (sin, cos) = libm::sincos(angle);
+        let height = if is_top { top(radius) } else { 0.0 };
+        [radius * cos, radius * sin, height].map(|number| number as f32)
+    };
+    let mut triangles: Vec<[[f32; 3]; 3]> = Vec::new();
+    for turn in 0..around {
+        for ring in 0..across {
+            for is_top in [true, false] {
+                let [a, b] = [ring, ring + 1].map(|ring| at(ring, turn, is_top));
+                let [d, c] = [ring, ring + 1].map(|ring| at(ring, turn + 1, is_top));
+                let mut faces = [[a, b, c], [a, c, d]];
+                if !is_top {
+                    faces.iter_mut().for_each(|face| face.reverse());
+                }
+                triangles.extend(faces.iter().take(if ring == 0 { 1 } else { 2 }));
+            }
+        }
+        let [a, b] = [turn, turn + 1].map(|turn| at(across, turn, false));
+        let [d, c] = [turn, turn + 1].map(|turn| at(across, turn, true));
+        triangles.extend([[a, b, c], [a, c, d]]);
+    }
+    let mut file = vec![0; 80];
+    file.extend((triangles.len() as u32).to_le_bytes());
+    for triangle in triangles {
+        file.extend([0; 12]);
+        for number in triangle.as_flattened() {
+            file.extend(number.to_le_bytes());
+        }
+        file.extend([0; 2]);
+    }
+    file
 }
 
 /// Points on the ring of [`ring`], with some noise, as text.
@@ -211,6 +279,7 @@ fn scan() {
         others: Vec::new(),
         seconds: 90.0,
         mebibytes: 768,
+        is_curved: false,
     });
 }
 
@@ -252,5 +321,6 @@ fn photos() {
         others: others.collect(),
         seconds: 120.0,
         mebibytes: 1024,
+        is_curved: false,
     });
 }

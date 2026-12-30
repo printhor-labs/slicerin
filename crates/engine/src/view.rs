@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Diagnostic;
 use slicerin_kernel::{Affine3, Curve, Line, Point2, Point3, Rotation3, Tolerance, Vec3};
 use slicerin_motion::{
-    Clock, Engagement, Event, Heater, Role, Step, Tool, Travel, Turn, Verified, Work,
+    Clock, Engagement, Event, Heater, Program, Role, Step, Tool, Travel, Turn, Verified, Work,
 };
 
 /// The line of a cutter is drawn with this share of its width, or it would hide the others.
@@ -56,6 +56,8 @@ pub struct Preview {
     pub milled: Option<Milled>,
     /// The material and the tools, if the machine turns the part.
     pub turned: Option<Turned>,
+    /// The lowest point of each layer in mm, if the layers are curved. Otherwise it is empty.
+    pub floors: Vec<f64>,
 }
 
 /// One movement: a line, or a curve made of several pieces.
@@ -306,8 +308,17 @@ impl Preview {
                 _ => step.motion().map_or(0.0, |(_, speed)| speed),
             };
             // Only material tells the layer, because travels also go above it. They belong to the
-            // layer that follows, and the last ones to the last layer.
-            if let (Step::Work(_), Some(end), false) = (step, points.last(), is_turned) {
+            // layer that follows, and the last ones to the last layer. A print knows its layers.
+            if !program.layers.is_empty() && matches!(step, Step::Work(_)) {
+                let has_begun = |first: &usize| *first <= index;
+                while program
+                    .layers
+                    .get(preview.layers.len() + 1)
+                    .is_some_and(has_begun)
+                {
+                    preview.layers.push(worked);
+                }
+            } else if let (Step::Work(_), Some(end), false) = (step, points.last(), is_turned) {
                 let is_above = |top: &f64| {
                     if is_down {
                         end.z < top - tolerance.grid
@@ -342,7 +353,8 @@ impl Preview {
                 }
                 let (width, height) = match engagement {
                     Some(Engagement::Deposit { width, height }) => {
-                        (width.at((index as f64 + 0.5) / pieces), height)
+                        let middle = (index as f64 + 0.5) / pieces;
+                        (width.at(middle), height.at(middle))
                     }
                     Some(Engagement::Beam { width, .. }) => (width.max(0.1), PATH_HEIGHT),
                     Some(Engagement::Mill { width, .. }) => (width * PATH_SHARE, PATH_HEIGHT),
@@ -383,6 +395,7 @@ impl Preview {
             });
         }
         preview.layers.resize(tops.len(), preview.len());
+        preview.floors = preview.lowest_of_curved(program);
         preview.milled = Milled::new(verified, plan);
         if is_turned {
             preview.turned = Turned::new(verified, plan, axes, (center, turns));
@@ -574,7 +587,12 @@ impl Preview {
 
     /// The height where a layer begins, in mm: the bottom of its first bead. Without one, it is
     /// the top of the last bead before the layer, or the bed.
+    ///
+    /// The lowest point of a curved layer is that of all its beads.
     pub fn floor(&self, layer: usize) -> f64 {
+        if let Some(floor) = self.floors.get(layer) {
+            return *floor;
+        }
         let end = |layer: usize| self.layers.get(layer).copied().unwrap_or(self.len());
         let start = layer.checked_sub(1).map_or(0, end);
         let is_bead = |piece: &u32| {
@@ -587,6 +605,43 @@ impl Preview {
             return top(piece) - f64::from(height);
         }
         (0..start).rev().find(is_bead).map_or(0.0, top)
+    }
+
+    /// The lowest points of the layers of a print, unless all beads of each layer have the same height.
+    fn lowest_of_curved(&self, program: &Program) -> Vec<f64> {
+        let is_curved = program.steps.iter().any(|step| {
+            let Step::Work(work) = step else { return false };
+            matches!(work.engagement, Engagement::Deposit { height, .. } if !height.is_constant())
+        });
+        if !is_curved {
+            return Vec::new();
+        }
+        let mut below = 0.0;
+        let floors = (0..self.layers.len()).map(|layer| {
+            let start = layer.checked_sub(1).map_or(0, |layer| self.layers[layer]);
+            let beads = (start..self.layers[layer]).filter(|&piece| !self.is_travel(piece));
+            let bottoms = beads.map(|piece| {
+                let height = self.pieces[piece as usize * Self::STRIDE + 7];
+                let [start, end] = self.ends(piece);
+                start.z.min(end.z) - f64::from(height)
+            });
+            let lowest = bottoms.fold(f64::INFINITY, f64::min);
+            // A layer without beads is at the height of the one below.
+            if lowest.is_finite() {
+                below = lowest;
+            }
+            below
+        });
+        floors.collect()
+    }
+
+    /// The height of the print at the place of a diagnostic, in mm.
+    pub fn height_at(&self, diagnostic: &Diagnostic) -> f64 {
+        let movement = self.movements.get(self.movement_near(diagnostic));
+        match movement.filter(|_| !self.floors.is_empty()) {
+            Some(movement) if movement.pieces > 0 => self.ends(movement.pieces - 1)[1].z,
+            _ => self.top(diagnostic.layer),
+        }
     }
 
     /// The height where a layer ends, in mm.

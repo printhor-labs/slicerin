@@ -386,10 +386,12 @@ struct Writer {
 }
 
 impl Writer {
-    /// A movement has a constant flow. If the width changes, the curve is divided.
+    /// A movement has a constant flow. If the width or the height changes, the curve is divided.
     fn work(&mut self, work: &Work) {
-        let width = match work.engagement {
-            Engagement::Deposit { width, .. } => width,
+        let change = match work.engagement {
+            Engagement::Deposit { width, height } => {
+                width.change().abs().max(height.change().abs())
+            }
             Engagement::Beam { power, .. } => {
                 let full = if self.is_grbl { self.full_power } else { FULL };
                 self.power = (power * full).round() as i64;
@@ -404,7 +406,7 @@ impl Writer {
                 return self.follow(&work.curve, work.speed, Some(0.0));
             }
         };
-        let count = ((width.end - width.start).abs() / self.width_step).ceil();
+        let count = (change / self.width_step).ceil();
         let count = count.max(1.0) as u32;
         let length = work.curve.length(LENGTH_ACCURACY);
         let share = |i: u32| f64::from(i) / f64::from(count);

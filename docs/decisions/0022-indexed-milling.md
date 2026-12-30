@@ -1,7 +1,6 @@
 # 0022: Milling several sides with rotary axes (3+2)
 
 Status: accepted and implemented. Tested with simulations only; no real machine has run it.
-Date: 2026-12-27.
 
 ## Decision
 

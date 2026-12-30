@@ -15,6 +15,9 @@ use slicerin_kernel::{
 pub struct Program {
     /// The steps. Each curve starts where the previous one ends.
     pub steps: Vec<Step>,
+    /// The first step of each layer, if the program is divided into layers. Curved layers overlap in height, so
+    /// nothing else tells them apart.
+    pub layers: Vec<usize>,
 }
 
 /// One thing that a machine does.
@@ -88,8 +91,9 @@ pub enum Engagement {
     Deposit {
         /// Width of the bead, in mm.
         width: Profile,
-        /// Height of the bead, in mm. Its top is at the height of the curve.
-        height: f64,
+        /// Height of the bead, in mm. Its top is at the height of the curve. It changes where a curved layer is
+        /// thicker on one side than on the other.
+        height: Profile,
     },
     /// Burns a line with a beam.
     Beam {
@@ -481,6 +485,16 @@ impl Profile {
         (1.0 - share) * self.start + share * self.end
     }
 
+    /// Whether the value is the same everywhere.
+    pub fn is_constant(self) -> bool {
+        self.start == self.end
+    }
+
+    /// How much larger the value is at the end than at the start.
+    pub fn change(self) -> f64 {
+        self.end - self.start
+    }
+
     /// The average between two fractions of the length: the value halfway.
     pub fn mean(self, from: f64, to: f64) -> f64 {
         self.at(f64::midpoint(from, to))
@@ -491,18 +505,28 @@ impl Engagement {
     /// Material added between two fractions of a curve's length, in mm³. Nothing if it is removed.
     ///
     /// The section of a bead is a rectangle with two half circles at its sides, with the
-    /// area `h (w - h) + π h² / 4`. It is linear in the width `w`, so the integral is the
-    /// length times the area for the average width.
+    /// area `h (w - h) + π h² / 4`. The width `w` and the height `h` are linear along the length, so the
+    /// average of a product is the product of the averages plus a twelfth of the product of the
+    /// changes. The result is exact, apart from rounding.
     ///
     /// # References
     ///
     /// - [Stadium](https://en.wikipedia.org/wiki/Stadium_(geometry))
+    /// - [Simpson's rule](https://en.wikipedia.org/wiki/Simpson%27s_rule), which is exact for these products
     pub fn volume(self, length: f64, from: f64, to: f64) -> f64 {
         match self {
             Self::Deposit { width, height } => {
+                let [wider, higher] = [width, height].map(|profile| profile.change() * (to - from));
                 let width = width.mean(from, to);
+                // Rounding must not change a bead with the same height everywhere.
+                let height = if height.is_constant() {
+                    height.start
+                } else {
+                    height.mean(from, to)
+                };
                 let area = height * (width - height) + FRAC_PI_4 * height * height;
-                area * length * (to - from)
+                let varying = higher * (wider - (1.0 - FRAC_PI_4) * higher) / 12.0;
+                (area + varying) * length * (to - from)
             }
             Self::Beam { .. } | Self::Mill { .. } => 0.0,
         }
@@ -531,7 +555,7 @@ mod tests {
     fn a_round_bead_is_a_cylinder() {
         let bead = Engagement::Deposit {
             width: Profile::constant(0.4),
-            height: 0.4,
+            height: Profile::constant(0.4),
         };
         let cylinder = std::f64::consts::PI * 0.2 * 0.2 * 10.0;
         assert!((bead.volume(10.0, 0.0, 1.0) - cylinder).abs() < 1e-12);
@@ -544,12 +568,33 @@ mod tests {
                 start: 0.3,
                 end: 0.7,
             },
-            height: 0.2,
+            height: Profile::constant(0.2),
         };
         let whole = bead.volume(5.0, 0.0, 1.0);
         let parts = bead.volume(5.0, 0.0, 0.3) + bead.volume(5.0, 0.3, 1.0);
         assert!((whole - parts).abs() < 1e-12);
         assert!(bead.volume(5.0, 0.0, 0.5) < whole / 2.0);
+    }
+
+    /// The volume is compared with a sum over many thin slices, in which the bead hardly changes.
+    #[test]
+    fn a_bead_that_gets_higher_has_the_exact_volume() {
+        for (width, height) in [([0.4, 0.4], [0.1, 0.3]), ([0.7, 0.4], [0.1, 0.3])] {
+            let profile = |[start, end]: [f64; 2]| Profile { start, end };
+            let (width, height) = (profile(width), profile(height));
+            let bead = Engagement::Deposit { width, height };
+            let count = 10_000;
+            let slices = (0..count).map(|slice| {
+                let share = (f64::from(slice) + 0.5) / f64::from(count);
+                let (width, height) = (width.at(share), height.at(share));
+                height * (width - height) + FRAC_PI_4 * height * height
+            });
+            let expected = 5.0 * slices.sum::<f64>() / f64::from(count);
+            let whole = bead.volume(5.0, 0.0, 1.0);
+            assert!((whole - expected).abs() < 1e-8, "{whole} {expected}");
+            let parts = bead.volume(5.0, 0.0, 0.3) + bead.volume(5.0, 0.3, 1.0);
+            assert!((whole - parts).abs() < 1e-12);
+        }
     }
 
     /// A head that tilts about Y, above a table that turns.

@@ -7,7 +7,7 @@ mod outline;
 mod surface;
 
 pub use medial::MiddleLine;
-pub use outline::{Outline, Stretch};
+pub use outline::{Locator, Outline, Stretch};
 pub(crate) use surface::closest_of_triangle;
 pub use surface::{NearSurface, SurfacePoint};
 

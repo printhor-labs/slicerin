@@ -45,7 +45,7 @@ impl Pieces {
     /// Divides each triangle at those of its sides that have a point in `middles`. `divided`
     /// hears about each new triangle and the one it comes from, with the place of its corners: 0
     /// to 2 for the old ones, and 3 to 5 for the middle of the side that starts at 0 to 2.
-    fn divide(
+    pub fn divide(
         &mut self,
         middles: &BTreeMap<[u32; 2], u32>,
         mut divided: impl FnMut(usize, [usize; 3]),
@@ -130,10 +130,14 @@ impl Pieces {
         }
     }
 
-    pub fn solid(&self, tolerance: &Tolerance) -> Result<Solid, SolidError> {
+    /// The corners of all triangles.
+    pub fn corners(&self) -> Vec<[Point3; 3]> {
         let corner = |vertex: u32| self.points[vertex as usize];
-        let triangles: Vec<_> = self.triangles.iter().map(|t| t.map(corner)).collect();
-        Ok(Solid::from_triangles(&triangles, tolerance)?.solid)
+        self.triangles.iter().map(|t| t.map(corner)).collect()
+    }
+
+    pub fn solid(&self, tolerance: &Tolerance) -> Result<Solid, SolidError> {
+        Ok(Solid::from_triangles(&self.corners(), tolerance)?.solid)
     }
 }
 

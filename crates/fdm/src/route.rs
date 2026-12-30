@@ -168,6 +168,8 @@ pub struct Route<'a> {
     layer_fan: f64,
     /// The first step of the layer.
     first_step: usize,
+    /// The first step of all layers up to now.
+    layers: Vec<usize>,
 }
 
 impl<'a> Route<'a> {
@@ -189,6 +191,7 @@ impl<'a> Route<'a> {
             fan: 0.0,
             layer_fan: 0.0,
             first_step: 0,
+            layers: Vec::new(),
         };
         let material = &settings.material;
         if material.bed_temperature_c > 0.0 {
@@ -207,6 +210,7 @@ impl<'a> Route<'a> {
         self.rooms.clear();
         self.seams = std::mem::take(&mut self.new_seams);
         self.first_step = self.steps.len();
+        self.layers.push(self.first_step);
         if index == 1 {
             self.max_speed = f64::INFINITY;
             if material.nozzle_temperature_c != material.first_layer_nozzle_temperature_c {
@@ -390,7 +394,7 @@ impl<'a> Route<'a> {
                     start: widths[0],
                     end: widths[1],
                 };
-                let height = task.bead.height;
+                let height = Profile::constant(task.bead.height);
                 (stretch, Engagement::Deposit { width, height })
             });
             return lines.collect();
@@ -518,7 +522,10 @@ impl<'a> Route<'a> {
         self.blow(0.0);
         self.heat(Nozzle, 0.0, false);
         self.heat(Bed, 0.0, false);
-        Program { steps: self.steps }
+        Program {
+            steps: self.steps,
+            layers: self.layers,
+        }
     }
 
     fn event(&mut self, event: Event) {

@@ -1,7 +1,6 @@
 # 0021: Bézier curves for Printhor
 
 Status: accepted and implemented. Parts have been printed with Printhor, and its curved toolpaths validated.
-Date: 2026-12-27.
 
 It replaces point 8 of [0007](0007-arcs-strokes-and-several-objects.md) (no native spline output) and changes point 5 of
 [0015](0015-languages-access-and-updates.md) (`G5` when arcs are on).

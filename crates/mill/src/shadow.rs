@@ -120,19 +120,28 @@ impl Shadows {
         let mut levels = Vec::new();
         let mut covered = Region2::default();
         let mut previous = Region2::default();
+        // The covered area with arcs, until it grows again. Often the widest section is far above.
+        let mut smooth: Option<Region2> = None;
         for ((_, wanted), area) in sampled.into_iter().zip(areas) {
             // Vertical walls have the same section again and again.
             if area != previous && !area.is_empty() {
-                covered = if covered.is_empty() {
+                let grown = if covered.is_empty() {
                     area.clone()
                 } else {
                     covered.union(&area, tolerance)?.region
                 };
+                if grown != covered {
+                    covered = grown;
+                    smooth = None;
+                }
             }
             previous = area;
             if let Some(height) = wanted {
-                let smooth = covered.with_arcs(arcs, tolerance)?.region;
-                levels.push((height, smooth));
+                let smooth = match &mut smooth {
+                    Some(smooth) => smooth,
+                    none => none.insert(covered.with_arcs(arcs, tolerance)?.region),
+                };
+                levels.push((height, smooth.clone()));
             }
         }
         Ok(Self { levels })

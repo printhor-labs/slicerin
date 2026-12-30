@@ -21,10 +21,11 @@ obtain a `Verified` value, so that a function can require one in its signature.
 - Numerical values are finite and within their admissible range.
 - Consecutive curves are connected, and every curve remains inside the work area.
 - An extruder is hot and primed whenever it deposits material.
+- Its nozzle and head do not touch what is already printed. A program that goes below it needs the shape of the head.
 - A beam is ready while it burns, and off at the end.
 - A cutter turns whenever it cuts. On a field of heights, rapid movements do not touch material, no movement touches the
   part, and neither the shaft nor the holder collides.
-- Speeds and accelerations respect the limits of each axis.
+- Speeds and accelerations respect the limits of each axis, and so does the jerk along the path, if the machine has such a limit.
 
 ## Installation
 
@@ -42,7 +43,7 @@ use slicerin_motion::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (start, end) = (Point3::new(10.0, 10.0, 0.2), Point3::new(60.0, 10.0, 0.2));
-    let bead = Engagement::Deposit { width: Profile::constant(0.45), height: 0.2 };
+    let bead = Engagement::Deposit { width: Profile::constant(0.45), height: Profile::constant(0.2) };
 
     let mut route = Route::default();
     route.event(Event::Temperature { heater: Heater::Nozzle, celsius: 210.0, wait: true });
@@ -59,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             jerk: MotionLimits::ANY_JERK,
             deviation: 0.01,
         },
-        head: Head::Extruder { deposit_temperature: 180.0, retraction_time: 0.0 },
+        head: Head::Extruder { deposit_temperature: 180.0, retraction_time: 0.0, print_head: None },
     };
     let tolerance = Tolerance::default();
     let verified = verify(&program, &machine, &tolerance).map_err(|problems| format!("{problems:?}"))?;

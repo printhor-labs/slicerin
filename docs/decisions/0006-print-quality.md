@@ -1,7 +1,6 @@
 # 0006: print quality
 
 Status: accepted and implemented. Parts have been printed with Printhor.
-Date: 2026-12-23.
 
 ## Decision
 

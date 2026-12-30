@@ -39,7 +39,7 @@ use slicerin_motion::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // One bead of 50 mm.
     let (start, end) = (Point3::new(10.0, 10.0, 0.2), Point3::new(60.0, 10.0, 0.2));
-    let bead = Engagement::Deposit { width: Profile::constant(0.45), height: 0.2 };
+    let bead = Engagement::Deposit { width: Profile::constant(0.45), height: Profile::constant(0.2) };
     let mut route = Route::default();
     route.event(Event::Temperature { heater: Heater::Nozzle, celsius: 210.0, wait: true });
     route.travel(start, 100.0);
@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             jerk: MotionLimits::ANY_JERK,
             deviation: 0.01,
         },
-        head: Head::Extruder { deposit_temperature: 180.0, retraction_time: 0.0 },
+        head: Head::Extruder { deposit_temperature: 180.0, retraction_time: 0.0, print_head: None },
     };
     let tolerance = Tolerance::default();
     let verified = verify(&program, &machine, &tolerance).map_err(|problems| format!("{problems:?}"))?;

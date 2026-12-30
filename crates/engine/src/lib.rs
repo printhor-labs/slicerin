@@ -79,7 +79,8 @@ pub use slicerin_cam::monitor::{
 pub use slicerin_cam::settings::{Controller, InvalidSetting};
 pub use slicerin_cut::{CutProcess, CutSettings, Filled, LaserMachine, SheetSettings};
 pub use slicerin_fdm::{
-    Firmware, InfillPattern, MachineSettings, MaterialSettings, PrimeLine, ProcessSettings, Seam,
+    Firmware, InfillPattern, LayerShape, MachineSettings, MaterialSettings, PrimeLine,
+    ProcessSettings, Seam,
 };
 // A host carries the bytes between it and the printer.
 pub use slicerin_gcode::{Outcome, Protocol, RehearsalError, Stream, StreamState};
