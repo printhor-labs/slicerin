@@ -1,7 +1,7 @@
 # 0018: Printing by USB
 
-Status: accepted and implemented. Tested with a simulated printer, also in Chrome, and with the simulator of Printhor; not yet with a real
-machine. Extended on 2026-12-27 with lasers, mills, GRBL and Printhor.
+Status: accepted and implemented. Tested with a simulated printer, also in Chrome, with the simulator of Printhor, and
+on a real printer with Printhor; Marlin, lasers and mills not yet on a real machine. Extended on 2026-12-27 with lasers, mills, GRBL and Printhor.
 Date: 2026-12-26.
 
 ## Decision

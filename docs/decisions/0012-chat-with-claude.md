@@ -1,6 +1,6 @@
 # 0012: Chat with Claude inside the app
 
-Status: accepted and implemented. Not yet tried with the real service, only with stand-ins.
+Status: accepted and implemented. Tested with the real API of Claude; the automated tests use stand-ins.
 Date: 2026-12-23.
 
 ## Decision

@@ -1,7 +1,6 @@
 # 0013: point clouds and exported models
 
-Status: accepted and implemented. The project owner asked for milestone 15 before cutting and milling, and for a way to export
-imported and changed models.
+Status: accepted and implemented.
 
 ## Decision
 

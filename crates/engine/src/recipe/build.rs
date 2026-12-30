@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use slicerin_cam::monitor::Monitor;
 use slicerin_kernel::{
-    Affine3, Arc2, Bezier, Bounds3, Curve2, Deformation, EdgeKind, FillRule, Finish, Join, Lattice,
-    LatticeKind, Line, Path2, Plane, Point2, Point3, Region2, Rotation3, SharpLine, Solid,
-    SolidError, SolidFace, Sweep, Thread, Tolerance, Vec2, Vec3,
+    Affine3, Arc2, Bezier, Bounds3, Curve2, Deformation, EdgeKind, FillRule, Finish, Hole,
+    HoleKind, Join, Lattice, LatticeKind, Line, Path2, Plane, Point2, Point3, Region2, Rotation3,
+    SharpLine, Solid, SolidError, SolidFace, SurfacePatch, Sweep, Thread, Tolerance, Vec2, Vec3,
 };
 
 use super::expression::{Values, is_name};
@@ -395,13 +395,13 @@ impl Workshop<'_> {
             }
             Action::Round { edges, radius_mm } => {
                 let radius = numbers.length("radius_mm", radius_mm)?;
-                let choice = Choice::new(edges, numbers)?;
+                let choice = Choice::new(edges, &part, numbers, tolerance)?;
                 let finish = Finish::Round(radius);
                 part.finished(finish, SHARP, |line| choice.contains(line), tolerance)?
             }
             Action::Chamfer { edges, distance_mm } => {
                 let distance = numbers.length("distance_mm", distance_mm)?;
-                let choice = Choice::new(edges, numbers)?;
+                let choice = Choice::new(edges, &part, numbers, tolerance)?;
                 let finish = Finish::Chamfer(distance);
                 part.finished(finish, SHARP, |line| choice.contains(line), tolerance)?
             }
@@ -431,6 +431,28 @@ impl Workshop<'_> {
                 part.with_moved_face(&face, distance, tolerance)?
             }
             Action::Erase { within } => part.without_details(numbers.range(within)?, tolerance)?,
+            Action::FillHole { at_mm, simplify } => {
+                let at = Point3::ORIGIN + numbers.vector("at_mm", at_mm)?;
+                let hole = hole_at(&part, at, tolerance).ok_or(RecipeError::NoHole)?;
+                let filled = part.without_hole(&hole, tolerance)?;
+                // A model may have other openings, and then it has no inside to compare.
+                if *simplify && filled.is_closed() {
+                    filled.without_spare_vertices(hole.bounds, tolerance)?
+                } else {
+                    filled
+                }
+            }
+            Action::KeepPlug {
+                at_mm,
+                clearance_mm,
+            } => {
+                let at = Point3::ORIGIN + numbers.vector("at_mm", at_mm)?;
+                let clearance = numbers.number("clearance_mm", clearance_mm, 0.0, FAR)?;
+                let hole = hole_at(&part, at, tolerance);
+                let hole = hole.filter(|hole| hole.kind != HoleKind::Opening);
+                part.plug(&hole.ok_or(RecipeError::NoHole)?, clearance, tolerance)?
+            }
+            Action::Repair {} => part.mended(tolerance)?.0,
             Action::Refine {
                 accuracy_mm,
                 sharp_rad,
@@ -983,16 +1005,48 @@ struct Choice {
     kind: EdgeName,
     within: Option<Bounds3>,
     along: Option<Vec3>,
+    /// The sides of the borders that contain them.
+    borders: Option<Vec<[Point3; 2]>>,
+    /// How far from a side a point may be, in mm.
+    reach: f64,
 }
 
 impl Choice {
-    fn new(edges: &Edges, numbers: &Numbers) -> Made<Self> {
+    fn new(edges: &Edges, part: &Solid, numbers: &Numbers, tolerance: &Tolerance) -> Made<Self> {
+        let borders = edges.border.as_ref().map(|border| {
+            let at = Point3::ORIGIN + numbers.vector("at_mm", &border.at_mm)?;
+            let sharp = border.sharp_rad.as_ref();
+            let sharp = sharp.map(|sharp| numbers.number("sharp_rad", sharp, 0.0, PI));
+            let sharp = sharp.transpose()?.unwrap_or(SHARP);
+            let borders = if border.whole {
+                let patch = part.patch_at(at, sharp, f64::INFINITY, tolerance);
+                let is_open = |patch: &SurfacePatch| patch.borders.len() < 2;
+                let patch = if border.ring && patch.as_ref().is_none_or(is_open) {
+                    part.ring_at(at, sharp, tolerance)
+                } else {
+                    patch
+                };
+                patch.map_or(Vec::new(), |patch| patch.borders)
+            } else {
+                part.loop_at(at, sharp, tolerance).into_iter().collect()
+            };
+            if borders.is_empty() {
+                return Err(RecipeError::NoBorder);
+            }
+            let sides = borders.iter().flat_map(|border| {
+                let next = border.iter().cycle().skip(1);
+                border.iter().zip(next).map(|(&a, &b)| [a, b])
+            });
+            Ok(sides.collect())
+        });
         let along = edges.along.as_ref();
         let along = along.map(|along| numbers.direction("along", along));
         Ok(Self {
             kind: edges.kind,
             within: numbers.optional_range(edges.within.as_ref())?,
             along: along.transpose()?,
+            borders: borders.transpose()?,
+            reach: tolerance.fit,
         })
     }
 
@@ -1007,8 +1061,78 @@ impl Choice {
             !line.is_closed && sides.all(|side| side.cross(along).norm() < 0.02 * side.norm())
         });
         let within = |within: Bounds3| line.points.iter().all(|&point| within.contains(point));
-        is_kind && is_along && self.within.is_none_or(within)
+        let at_border = |borders: &Vec<[Point3; 2]>| {
+            // Also between the corners: an edge from one border to another one is on neither.
+            let next = line.points.iter().skip(1);
+            let middles = line.points.iter().zip(next).map(|(a, b)| a.midpoint(*b));
+            line.points.iter().copied().chain(middles).all(|point| {
+                let mut sides = borders.iter();
+                sides.any(|&[a, b]| {
+                    let along = b - a;
+                    let share = (point - a).dot(along) / along.norm_squared();
+                    a.lerp(b, share.clamp(0.0, 1.0)).distance(point) <= self.reach
+                })
+            })
+        };
+        is_kind
+            && is_along
+            && self.within.is_none_or(within)
+            && self.borders.as_ref().is_none_or(at_border)
     }
+}
+
+/// The first hole that the line from an eye through a point enters, and otherwise the one nearest to the
+/// point.
+pub(crate) fn hole_seen(
+    solid: &Solid,
+    eye: Option<Point3>,
+    at: Point3,
+    tolerance: &Tolerance,
+) -> Option<Hole> {
+    let holes = solid.holes(tolerance);
+    let seen = eye.and_then(|eye| {
+        // What is behind the point is hidden, but the wall of a hole may be there itself.
+        let shares = holes.iter().enumerate();
+        let shares = shares.filter_map(|(index, hole)| Some((hole.crossed(eye, at)?, index)));
+        // A window comes before the room behind it, which has the same mouth.
+        shares.min_by(|a, b| {
+            let is_same = (a.0 - b.0).abs() < 1e-9;
+            let volumes = [a, b].map(|(_, index)| holes[*index].volume);
+            let by_size = volumes[0].total_cmp(&volumes[1]);
+            if is_same {
+                by_size
+            } else {
+                a.0.total_cmp(&b.0)
+            }
+        })
+    });
+    match seen {
+        Some((_, index)) => holes.into_iter().nth(index),
+        None => nearest_hole(holes, solid, at),
+    }
+}
+
+/// The hole nearest to a point. It may be a little away, because dimensions may have changed, but not
+/// farther than the hole is large.
+pub(crate) fn hole_at(solid: &Solid, at: Point3, tolerance: &Tolerance) -> Option<Hole> {
+    nearest_hole(solid.holes(tolerance), solid, at)
+}
+
+fn nearest_hole(holes: Vec<Hole>, solid: &Solid, at: Point3) -> Option<Hole> {
+    let distances = holes
+        .into_iter()
+        .map(|hole| (hole.distance(solid, at), hole));
+    let (distance, hole) = distances.min_by(|a, b| {
+        let by_size = a.1.volume.total_cmp(&b.1.volume);
+        // The middle of a window is also in the mouth of the room behind it.
+        let is_same = (a.0 - b.0).abs() < 1e-6;
+        if is_same {
+            by_size
+        } else {
+            a.0.total_cmp(&b.0)
+        }
+    })?;
+    (distance <= 0.5 * hole.bounds.size().norm()).then_some(hole)
 }
 
 /// The edges of a solid that a choice contains, with the dimensions of its recipe.
@@ -1019,7 +1143,7 @@ pub(crate) fn chosen_lines(
     tolerance: &Tolerance,
 ) -> Result<Vec<SharpLine>, RecipeError> {
     let numbers = Numbers(Values::new(&recipe.parameters)?);
-    let choice = Choice::new(edges, &numbers)?;
+    let choice = Choice::new(edges, solid, &numbers, tolerance)?;
     let mut lines = solid.sharp_lines(SHARP, tolerance);
     lines.retain(|line| choice.contains(line));
     Ok(lines)

@@ -9,13 +9,15 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use slicerin_engine::{
-    ArrangeBy, ArrangeObjects, Bytes, CallError, ChangeSettings, CompareAlternatives, CreateObject,
-    Done, EditObject, ExportModel, FileReference, ForgetTool, Form, GetRecipe, ImportModel,
-    InspectObject, InvalidSetting, JobFile, JobKind, KeepTool, LayObject, ListObjects,
-    MakePhotoSheet, Measurements, ModelFormat, NamedFile, ObjectId, ObjectSummary, OpenJob,
-    Operation, OperationError, PlaceObject, Placement, Point3, Profile, Recipe, RecipeResponse,
-    RedoChange, RemoveObject, RenameObject, SaveJob, ScanJob, Session, Settings, ToolLibrary,
-    UndoChange, UseTool, Vec3, WorkSpace, is_photo, is_scan,
+    ArrangeBy, ArrangeObjects, Bounds3, Bytes, CallError, ChangeSettings, ClearSelection,
+    CompareAlternatives, CreateObject, CutObject, Done, EditObject, EditSelection, ExportModel,
+    FileReference, ForgetTool, Form, GetRecipe, HoleSummary, ImportModel, InspectObject,
+    InvalidSetting, JobFile, JobKind, KeepTool, LayObject, ListHoles, ListObjects, MakePhotoSheet,
+    Measurements, ModelFormat, NamedFile, ObjectId, ObjectSummary, OpenJob, Operation,
+    OperationError, PlaceObject, Placement, Point3, Profile, Recipe, RecipeResponse, RedoChange,
+    RemoveObject, RenameObject, SaveJob, ScanJob, Select, SelectionEdit, SelectionKind,
+    SelectionSummary, Session, Settings, ToolLibrary, UndoChange, UseTool, Vec3, WorkSpace,
+    is_photo, is_scan,
 };
 
 use crate::assistant::{self, Answer};
@@ -43,6 +45,10 @@ pub struct Studio {
     runs: RunId,
     /// A run that the studio needs by itself, to be started by the app.
     job: Option<Job>,
+    /// The form of what is selected of a part, to draw it.
+    highlight: Option<Highlight>,
+    /// How often the form of an object has changed.
+    form_count: u64,
     /// What the user did while something was calculated. It is done afterwards.
     waiting: VecDeque<Action>,
     /// The answer to one of these.
@@ -68,6 +74,17 @@ pub struct Part {
     form: Form,
     /// Its surface, around the point on the bed below its middle.
     pub triangles: Arc<Vec<[Point3; 3]>>,
+}
+
+/// What is selected of a part, as it is drawn.
+#[derive(Debug, Clone)]
+pub struct Highlight {
+    /// The part.
+    pub object: ObjectId,
+    /// Its triangles, a little above those of the part.
+    pub triangles: Arc<Vec<[Point3; 3]>>,
+    /// Closed lines around it.
+    pub lines: Vec<Vec<Point3>>,
 }
 
 /// A job that is running.
@@ -99,6 +116,8 @@ enum Action {
         name: String,
         value: f64,
     },
+    Edit(SelectionEdit),
+    Cut(CutObject),
     Assist {
         tool: String,
         request: Value,
@@ -726,6 +745,152 @@ impl Studio {
         }
     }
 
+    /// What is selected of a part.
+    pub fn selection(&self) -> Option<&SelectionSummary> {
+        self.session.selected()
+    }
+
+    /// How the selection is drawn.
+    pub fn highlight(&self) -> Option<&Highlight> {
+        self.highlight.as_ref()
+    }
+
+    /// A number that changes with the form of the selected part, and when another one is selected.
+    pub fn form_count(&self) -> u64 {
+        let object = self.object().map_or(0, |object| u64::from(object.0));
+        (self.form_count << 32) | object
+    }
+
+    /// Selects something of the selected part, at a point in the coordinates of its triangles.
+    pub fn select_there(&mut self, what: SelectionKind, at: Option<Point3>, angle: Option<f64>) {
+        self.select_seen(what, None, at, angle);
+    }
+
+    /// The same for someone who looks through the point from somewhere, so that also a window can be selected.
+    pub fn select_seen(
+        &mut self,
+        what: SelectionKind,
+        eye: Option<Point3>,
+        at: Option<Point3>,
+        angle: Option<f64>,
+    ) {
+        let Some(object) = self.object() else {
+            return;
+        };
+        let place = |point: Option<Point3>| {
+            let point = point.map(|point| self.session.recipe_point(object, point));
+            point.transpose()
+        };
+        match place(at).and_then(|at| Ok((at, place(eye)?))) {
+            Ok((at_mm, from_mm)) => self.choose(&Select {
+                object,
+                what,
+                at_mm,
+                from_mm,
+                angle_deg: angle,
+                limit_deg: None,
+            }),
+            Err(error) => self.complain(error.to_string()),
+        }
+    }
+
+    /// Selects a hole at a point in the coordinates of the recipe.
+    pub fn select_hole(&mut self, at_mm: [f64; 3]) {
+        if let Some(object) = self.object() {
+            self.choose(&Select {
+                object,
+                what: SelectionKind::Hole,
+                at_mm: Some(at_mm),
+                from_mm: None,
+                angle_deg: None,
+                limit_deg: None,
+            });
+        }
+    }
+
+    fn choose(&mut self, request: &Select) {
+        match self.session.run(request, &()) {
+            Ok(_) => {
+                if self.status.is_error {
+                    self.say("");
+                }
+                self.draw_selection();
+            }
+            Err(error) => self.complain(error.to_string()),
+        }
+    }
+
+    /// Selects nothing.
+    pub fn clear_selection(&mut self) {
+        // It cannot fail.
+        let _ = self.session.run(&ClearSelection {}, &());
+        self.draw_selection();
+    }
+
+    /// The holes of the selected part.
+    pub fn holes(&mut self) -> Option<Vec<HoleSummary>> {
+        let object = self.object()?;
+        match self.session.run(&ListHoles { object }, &()) {
+            Ok(list) => Some(list.holes),
+            Err(error) => {
+                self.complain(error.to_string());
+                None
+            }
+        }
+    }
+
+    /// Does something with the selection.
+    pub fn edit_selection(&mut self, action: SelectionEdit) {
+        let request = EditSelection { action };
+        match self.session.run(&request, &()) {
+            Ok(made) => {
+                self.selected = Some(made.object);
+                self.changed();
+                self.say(match request.action {
+                    SelectionEdit::Plug { .. } => "The part that fits into the hole is on the bed.",
+                    _ => "The part is changed. You can undo it.",
+                });
+            }
+            Err(error) => self.handle(error.into(), Action::Edit(request.action)),
+        }
+    }
+
+    /// Cuts a part.
+    pub fn cut(&mut self, request: CutObject) {
+        match self.session.run(&request, &()) {
+            Ok(list) => {
+                self.selected = list.objects.first().map(|summary| summary.object);
+                self.changed();
+                self.say("The part is cut. You can undo it.");
+            }
+            Err(error) => self.handle(error.into(), Action::Cut(request)),
+        }
+    }
+
+    /// Reads the form of the selection again.
+    fn draw_selection(&mut self) {
+        /// How far the triangles are above those of the part, in mm, so that they hide them.
+        const ABOVE: f64 = 0.02;
+        self.highlight = self.session.selection_shape().map(|shape| {
+            let raised = shape.triangles.iter().map(|&[a, b, c]| {
+                let normal = (b - a).cross(c - a).normalized().unwrap_or(Vec3::ZERO);
+                [a, b, c].map(|corner| corner + normal * ABOVE)
+            });
+            let triangles = Arc::new(raised.collect());
+            let mut lines = shape.lines;
+            if lines.is_empty() {
+                // Nobody sees a cavity from outside.
+                let bounds = Bounds3::from_points(shape.triangles.iter().flatten().copied());
+                lines = bounds.map_or(lines, |bounds| box_lines(bounds.min(), bounds.max()));
+            }
+            Highlight {
+                object: shape.object,
+                triangles,
+                lines,
+            }
+        });
+    }
+
     /// Goes back to before the last change.
     pub fn undo(&mut self) {
         self.change(&UndoChange {});
@@ -787,6 +952,8 @@ impl Studio {
             }
             Err(error) => return Some(Err(error.to_string())),
         };
+        // It may have selected something.
+        self.draw_selection();
         if !assistant::is_read_only(tool) {
             self.changed();
             let (count, _) = self.session.depth();
@@ -832,6 +999,8 @@ impl Studio {
                 self.say("The part has its new size.");
                 self.resize_object(object, name, value);
             }
+            Action::Edit(action) => self.edit_selection(action),
+            Action::Cut(request) => self.cut(request),
             Action::Assist { tool, request } => return self.assist(&tool, request),
         }
         None
@@ -1011,6 +1180,7 @@ impl Studio {
             self.complain(error.to_string());
         }
         self.keep_selection();
+        self.draw_selection();
     }
 
     /// Selects the latest part if the selected one is gone.
@@ -1035,7 +1205,10 @@ impl Studio {
             let same = same.find(|old| shape(&old.summary) == shape(&summary) && old.form == form);
             let triangles = match same {
                 Some(old) => Arc::clone(&old.triangles),
-                None => Arc::new(self.session.triangles(object)?),
+                None => {
+                    self.form_count += 1;
+                    Arc::new(self.session.triangles(object)?)
+                }
             };
             // Large models are only measured again if there is a reason.
             let is_same = |old: &&Part| {
@@ -1063,6 +1236,23 @@ impl Studio {
 pub fn on_bed(machine: &WorkSpace, [x, y]: [f64; 2]) -> Point3 {
     let middle = [machine.width / 2.0, machine.depth / 2.0];
     Point3::new(middle[0] + x, middle[1] + y, 0.0)
+}
+
+/// The edges of a box, as closed lines.
+pub fn box_lines(from: Point3, to: Point3) -> Vec<Vec<Point3>> {
+    let corner = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+    let level = |z: f64| {
+        vec![
+            corner(from.x, from.y, z),
+            corner(to.x, from.y, z),
+            corner(to.x, to.y, z),
+            corner(from.x, to.y, z),
+        ]
+    };
+    let (below, above) = (level(from.z), level(to.z));
+    let sides = below.iter().zip(&above).map(|(&a, &b)| vec![a, b]);
+    let sides: Vec<_> = sides.collect();
+    [below, above].into_iter().chain(sides).collect()
 }
 
 /// A name that can be that of a file, without the extension of a model.

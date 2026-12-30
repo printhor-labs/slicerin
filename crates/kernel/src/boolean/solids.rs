@@ -1,5 +1,6 @@
 //! Union, difference and intersection of solids.
 //!
+//! 0. Where round faces lie on the same surface, they get the same triangles (`shared.rs`).
 //! 1. Exact predicates find where each triangle touches others, of both solids or of the
 //!    same one. Points are kept exact: each is defined by the triangles that meet there.
 //! 2. Each triangle is divided along those lines. Then two triangles share a side, a
@@ -29,6 +30,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use super::shared::with_shared_surfaces;
 use super::triangulation::{Place, Side, triangulate};
 use crate::geometry::{Solid, SolidError, Surfaces};
 use crate::numeric::{Exact, Orientation, orientation_2d, orientation_3d};
@@ -41,6 +43,10 @@ const MAX_WIDTH: f64 = 1e-3;
 
 /// Largest width of an interval, in mm, of a point that is compared with many faces.
 const WIDEST: f64 = 1e-9;
+
+/// Two sides of a surface that are this many grid steps apart may only be apart because corners on
+/// both of them were rounded and joined.
+const FILM: f64 = 4.0;
 
 /// The number of a point that has none yet.
 const NEW: u32 = u32::MAX;
@@ -127,6 +133,12 @@ impl Solid {
         if let Some(index) = triangles.iter().position(broken) {
             return Err(SolidError::NotFinite { index });
         }
+        let shared = with_shared_surfaces(triangles, surfaces, tolerance);
+        let (triangles, surfaces) = shared
+            .as_ref()
+            .map_or((triangles, surfaces), |(triangles, surfaces)| {
+                (triangles.as_slice(), surfaces)
+            });
         let mut arrangement = Arrangement::new(triangles);
         arrangement.divide();
         let (surface, sources) = arrangement.surface(is_inside, MAX_WIDTH * tolerance.grid);
@@ -134,7 +146,16 @@ impl Solid {
         let solid = Self::from_faces(&surface, &surfaces, tolerance)?.solid;
         // Rounding leaves them where a line of contact ends beside a corner. Without this, each
         // boolean of a long chain would find more places where the surface crosses itself.
-        Ok(solid.without_slivers(tolerance.grid))
+        let solid = solid
+            .without_folds(tolerance.grid)
+            .ok_or(SolidError::Empty)?;
+        let solid = solid.without_slivers(tolerance.grid);
+        let solid = solid
+            .without_folds(tolerance.grid)
+            .ok_or(SolidError::Empty)?;
+        solid
+            .without_films(FILM * tolerance.grid)
+            .ok_or(SolidError::Empty)
     }
 }
 
@@ -647,12 +668,29 @@ fn seen(point: &ExactPoint3, axis: usize) -> [&Exact; 2] {
     [[y, z], [z, x], [x, y]][axis]
 }
 
-/// The nearest point with `f64` coordinates, or one at most `precision` mm away.
+/// The nearest number that both sides of a face have in common after small errors: a multiple of
+/// `2⁻⁴⁰`, which is about 10⁻¹² mm.
+///
+/// Points that should be the same, or have the same height, are calculated in several ways, and the
+/// results differ in their last digits. Large numbers have no more digits than this anyway.
+///
+/// # References
+///
+/// - [Fixed-point arithmetic](https://en.wikipedia.org/wiki/Fixed-point_arithmetic)
+pub(super) fn settled(value: f64) -> f64 {
+    const STEPS: f64 = (1_u64 << 40) as f64;
+    libm::rint(value * STEPS) / STEPS
+}
+
+/// The point with `f64` coordinates, at most `precision` mm away. Those that are not known exactly
+/// are [settled](settled).
 fn round(point: &ExactPoint3, precision: f64) -> Point3 {
     let [x, y, z] = [&point.x, &point.y, &point.z].map(|coordinate| {
         let interval = coordinate.interval();
         if interval.width() <= precision {
-            interval.midpoint()
+            interval
+                .single()
+                .unwrap_or_else(|| settled(interval.midpoint()))
         } else {
             coordinate.to_f64()
         }

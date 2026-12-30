@@ -9,8 +9,9 @@ use slicerin_engine::{ArrangeBy, DefectName, ModelFormat, ObjectId, Placement, R
 
 use super::help::muted;
 use super::photos::{Cameras, PhotosCard};
+use super::selection::{CutCard, SelectionCard, scope};
 use super::settings::tidy;
-use super::{card, fact, shapes, warning};
+use super::{Room, card, fact, shapes, warning};
 use crate::host::Frame;
 use crate::language::tr;
 use crate::studio::{Part, Studio};
@@ -26,6 +27,8 @@ pub struct ModelPage {
     /// The name as it is being written.
     name: Option<String>,
     photos: PhotosCard,
+    selection: SelectionCard,
+    cut: CutCard,
 }
 
 /// What the user wants from the page.
@@ -52,6 +55,8 @@ impl Default for ModelPage {
             draft: None,
             name: None,
             photos: PhotosCard::default(),
+            selection: SelectionCard::default(),
+            cut: CutCard::default(),
         }
     }
 }
@@ -117,25 +122,45 @@ impl ModelPage {
             // The rest of the page is about the other part from the next picture on.
             self.draft = None;
             self.name = None;
+            view.cutting = None;
             ui.ctx().request_repaint();
             return request;
         }
-        theme::card(ui, &part.summary.name, |ui| {
+        // Three contexts: a cut, a detail of the part, or the whole part. The page only shows what can be done there.
+        if view.cutting.is_some() {
+            self.cut.show(ui, studio, &part, view);
+            return request;
+        }
+        if Room::of(ui.ctx().content_rect().size()) != Room::Wide {
+            card(ui, "What a click selects", |ui| scope(ui, studio, view));
+        }
+        if SelectionCard::is_open(studio, view) {
+            self.selection.show(ui, studio, &part, view);
+            return request;
+        }
+        let mut is_removed = false;
+        let remove = |ui: &mut Ui| {
+            let button = Button::new(RichText::new(tr("Remove")).color(theme::ERROR));
+            is_removed = ui.add(button).clicked();
+        };
+        theme::card_with(ui, &part.summary.name, remove, |ui| {
             self.rename(ui, studio, &part);
-            describe(ui, &part);
+            // The facts are closer together than what can be pressed.
+            ui.scope(|ui| describe(ui, &part));
             ui.horizontal_wrapped(|ui| {
                 let one = Some(part.summary.object);
+                if ui.button(tr("Cut…")).clicked() {
+                    self.cut.start(&part, view);
+                }
                 if let Some(file) = export(ui, studio, one) {
                     request = Some(file);
                 }
-                if ui
-                    .button(RichText::new(tr("Remove")).color(theme::ERROR))
-                    .clicked()
-                {
-                    studio.remove();
-                }
             });
         });
+        if is_removed {
+            studio.remove();
+            return request;
+        }
         shapes::dimensions(ui, studio);
         card(ui, "Position and size", |ui| self.place(ui, studio, &part));
         card(ui, "Orientation", |ui| self.turn(ui, studio, &part, view));
@@ -272,6 +297,7 @@ impl ModelPage {
             .clicked()
         {
             view.is_choosing_face = !view.is_choosing_face;
+            view.picking = None;
         }
         if view.is_choosing_face {
             let text = "Click the face of the part that will lie on the bed.";
@@ -316,21 +342,30 @@ fn list(ui: &mut Ui, studio: &mut Studio, selected: &Part) -> Option<ModelReques
     };
     card(ui, &title, |ui| {
         let mut chosen = None;
+        // The parts are a list, and look different from the buttons that do something.
+        let list = egui::Frame::new()
+            .fill(theme::INPUT)
+            .stroke(egui::Stroke::new(1.0, theme::BORDER))
+            .corner_radius(8.0);
+        // The card below is about the only one.
         if studio.parts().len() > 1 {
-            for part in studio.parts() {
-                let object = part.summary.object;
-                // The number tells parts with the same name apart.
-                let text = format!("{}. {}", object.0, part.summary.name);
-                let button = theme::choice(&text, object == selected.summary.object).truncate();
-                if ui.add(button).clicked() {
-                    chosen = Some(object);
+            list.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for part in studio.parts() {
+                    let is_selected = part.summary.object == selected.summary.object;
+                    if row(ui, part, is_selected).clicked() {
+                        chosen = Some(part.summary.object);
+                    }
                 }
-            }
+            });
         }
         if let Some(object) = chosen {
             studio.select(object);
         }
         let mut request = None;
+        if studio.parts().len() > 1 {
+            ui.label(RichText::new(tr("With all parts")).color(theme::MUTED));
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.button(tr("Add…")).clicked() {
                 request = Some(ModelRequest::Open);
@@ -361,6 +396,52 @@ fn list(ui: &mut Ui, studio: &mut Studio, selected: &Part) -> Option<ModelReques
         });
         request
     })
+}
+
+/// A part in the list: a mark if it is selected, its number, which tells parts with the same name apart, its name
+/// and its size.
+fn row(ui: &mut Ui, part: &Part, is_selected: bool) -> egui::Response {
+    let height = ui.spacing().interact_size.y.max(34.0);
+    let size = egui::vec2(ui.available_width(), height);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let text = format!("{}. {}", part.summary.object.0, part.summary.name);
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, is_selected, &text));
+    let painter = ui.painter().with_clip_rect(rect);
+    if is_selected {
+        painter.rect_filled(rect, 8.0, theme::ACCENT_SOFT);
+        let mark = egui::Rect::from_min_size(rect.min, egui::vec2(4.0, height));
+        painter.rect_filled(mark, 2.0, theme::ACCENT);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 8.0, theme::HOVER);
+    }
+    if response.has_focus() {
+        let stroke = egui::Stroke::new(1.5, theme::ACCENT);
+        painter.rect_stroke(rect, 8.0, stroke, egui::StrokeKind::Inside);
+    }
+    let color = if is_selected {
+        theme::ACCENT_STRONG
+    } else {
+        theme::TEXT
+    };
+    let [x, y, z] = part.measurements.size_mm;
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let size = painter.text(
+        rect.right_center() - egui::vec2(10.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        format!("{x:.0} × {y:.0} × {z:.0} mm"),
+        small,
+        theme::MUTED,
+    );
+    let room = rect.with_max_x(size.left() - 8.0);
+    painter.with_clip_rect(room).text(
+        rect.left_center() + egui::vec2(14.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::TextStyle::Body.resolve(ui.style()),
+        color,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn describe(ui: &mut Ui, part: &Part) {

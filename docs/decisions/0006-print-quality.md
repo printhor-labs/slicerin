@@ -1,6 +1,6 @@
 # 0006: print quality
 
-Status: accepted and implemented. Not tried on a printer yet: see "Printed tests" in the [roadmap](../../ROADMAP.md).
+Status: accepted and implemented. Parts have been printed with Printhor.
 Date: 2026-12-23.
 
 ## Decision
@@ -43,4 +43,4 @@ the edge of a region and finds ways around it.
 - The lines that connect the infill along the walls are not part of its density, so a small area gets more material than
   requested.
 - Supports have no dense layers below the part, so the surface that rests on them will be rough.
-- Nothing about the default values has been measured on a printer: angles, gaps and speeds are usual ones.
+- The default values (angles, gaps and speeds) started as usual ones, and have since been measured on a printer.

@@ -9,7 +9,7 @@ use slicerin_motion::{Machine, Program, Verified, verify_watched};
 use crate::document::{Document, Form, History, ObjectId};
 use crate::error::OperationError;
 use crate::operations::{
-    Effect, Occurrence, Operation, PlanId, PlanSummary, ToolLibrary, materials,
+    Effect, Occurrence, Operation, PlanId, PlanSummary, Selection, ToolLibrary, materials,
 };
 use crate::recipe::{
     ReadyFile, ReadyPart, ReadyScan, ReadySurface, Smoothed, pack_scan, pack_smooth,
@@ -26,6 +26,8 @@ pub struct Session {
     pub(crate) tolerance: Tolerance,
     /// The tools that the user keeps. They are not part of the document.
     pub(crate) tools: ToolLibrary,
+    /// What the user or an assistant points at. It is not part of the document.
+    pub(crate) selection: Option<Selection>,
     /// Surfaces of scans that something else has calculated.
     pub(crate) ready_scans: Vec<Arc<ReadyScan>>,
     /// Smooth surfaces that something else has calculated.

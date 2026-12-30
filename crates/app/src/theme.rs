@@ -34,6 +34,10 @@ pub const MUTED: Color32 = Color32::from_rgb(0xbb, 0xc2, 0xd0);
 pub const ACCENT: Color32 = Color32::from_rgb(0xf7, 0xb5, 0x4b);
 /// Text that is selected.
 pub const ACCENT_STRONG: Color32 = Color32::from_rgb(0xff, 0xc6, 0x6b);
+/// What is selected of a part, in the scene.
+pub const SELECTED: Color32 = Color32::from_rgb(0x5c, 0xc8, 0xf5);
+/// Where a part is going to be cut.
+pub const CUT: Color32 = Color32::from_rgb(0xff, 0x5d, 0x8f);
 /// Behind what is selected.
 pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0x2a, 0x26, 0x25);
 /// Text over the accent.
@@ -304,11 +308,6 @@ pub fn choice(text: &str, is_selected: bool) -> egui::Button<'_> {
         .fill(ACCENT_SOFT)
         .stroke(Stroke::new(1.0, ACCENT))
         .selected(true)
-}
-
-/// Something to read, with a title.
-pub fn card<R>(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    card_with(ui, title, |_| {}, content)
 }
 
 /// A card with something at the end of its title.

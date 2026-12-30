@@ -402,6 +402,69 @@ async function main(browser, server) {
     await showText(false);
   };
 
+  // Selects details of the plate and cuts it, and leaves it as it was.
+  const selected = async () => {
+    const mouse = async (type, [x, y], buttons) => {
+      await send("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons, clickCount: 1 });
+      await sleep(60);
+    };
+    const drag = async (from, to) => {
+      await mouse("mouseMoved", from, 0);
+      await mouse("mousePressed", from, 1);
+      for (const share of [0.3, 0.6, 1]) await mouse("mouseMoved", from.map((v, i) => v + share * (to[i] - v)), 1);
+      await mouse("mouseReleased", to, 0);
+    };
+    const value = (name) => run(`Number(${named(name)}.value)`);
+    const hasNamed = (name) => until(() => run(`Boolean(${named(name)})`), `there is "${name}"`);
+    // The middle of the scene, where the middle of the part is, and its front below.
+    const [center, front] = [[910, 394], [910, 480]];
+    await pressNamed("Fit");
+    await pressNamed("Surface");
+    await drag(front, front);
+    await showText(true);
+    await hasNamed("Push or pull");
+    await examine("a selected surface");
+    await picture("text-surface");
+    await showText(false);
+    await picture("surface");
+    await pressNamed("Hole");
+    await pressNamed("List the holes");
+    await showText(true);
+    await until(() => run(`document.getElementById("text").innerText.includes("1. Through the part")`), "the holes are listed");
+    await run(`[...document.querySelectorAll("#interface button")].find((one) => one.textContent.startsWith("1. ")).click()`);
+    await hasNamed("Fill the hole");
+    await showText(false);
+    await picture("hole");
+    await pressNamed("Whole part");
+    await pressNamed("Cut…");
+    await pressNamed("With a box");
+    await pressNamed("Only X");
+    await showText(true);
+    await hasNamed("X (mm)");
+    const before = [await value("X (mm)"), await value("Y (mm)"), await value("Z (mm)")];
+    await examine("a cut");
+    await showText(false);
+    await picture("cut-box");
+    await drag(center, [center[0] + 80, center[1] + 30]);
+    await picture("cut-moved");
+    await showText(true);
+    await until(async () => await value("X (mm)") !== before[0], "the numbers follow the cut");
+    const after = [await value("X (mm)"), await value("Y (mm)"), await value("Z (mm)")];
+    check(after[0] !== before[0] && after[1] === before[1] && after[2] === before[2],
+      `the pointer moves a cut along one axis (${before} to ${after})`);
+    await showText(false);
+    await pressNamed("With a plane");
+    await picture("cut-plane");
+    await pressNamed("Cut here");
+    await says("The part is cut");
+    await picture("cut-parts");
+    await pressNamed("Undo");
+    await showText(true);
+    await until(() => run(`Boolean(${named("Cut…")}) && !document.getElementById("text").innerText.includes("2 parts on the bed")`),
+      "the part is whole again");
+    await showText(false);
+  };
+
   // Sends G-code to a printer: a dry run, at first step by step and then alone.
   const printed = async (gcode) => {
     const commands = () => run("navigator.serial.lines");
@@ -522,6 +585,7 @@ async function main(browser, server) {
   send("Page.reload").catch(() => {});
   await until(() => leaving.count === 1, "the browser asks before it loads the page again");
   check((await status()).includes("plate.stl is on the bed"), "the work stays on the page");
+  await selected();
   await run("document.getElementById('app').focus()");
   await press("Enter", "Enter", 13);
   await says("The G-code is ready");

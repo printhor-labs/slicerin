@@ -1,6 +1,6 @@
 # 0017: Exact faces, and no work on the thread of the interface
 
-Status: accepted and implemented.
+Status: accepted and implemented. Partly replaced by [0025](0025-triangles-propose-surfaces-confirm.md): surfaces are now also used for sections and for faces that coincide.
 Date: 2026-12-26.
 
 ## Decision
@@ -44,8 +44,8 @@ The longest time in which the page did nothing else, in Chrome on a Mac with a g
 
 ## Consequences
 
-- A part is still as exact as its triangles: at most the tolerance `fit` from its surface. Sections recover arcs from the
-  triangles and do not use the surfaces yet.
+- A part is still as exact as its triangles: at most the tolerance `fit` from its surface. Sections used
+  only the triangles until [0025](0025-triangles-propose-surfaces-confirm.md).
 - The triangles of a round face that moves keep their number, so their error grows with the radius.
-- Reading STEP files can now build on these faces, but does not exist.
+- Reading STEP files can build on these faces, but does not exist; [0025](0025-triangles-propose-surfaces-confirm.md) has the plan.
 - A part is sent to the worker and back, which costs some milliseconds and memory for both copies.

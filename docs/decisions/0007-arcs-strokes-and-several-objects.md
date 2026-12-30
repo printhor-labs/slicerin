@@ -1,6 +1,6 @@
 # 0007: arcs, walls of variable width and several objects
 
-Status: accepted and implemented. Not tried on a printer yet: see "Printed tests" in the [roadmap](../../ROADMAP.md).
+Status: accepted and implemented. Parts have been printed with Printhor, and its curved toolpaths validated.
 Date: 2026-12-23.
 
 ## Decision
@@ -40,7 +40,7 @@ Date: 2026-12-23.
 |---|---|
 | The fewest arcs possible ([Maier 2014](https://doi.org/10.1016/j.cagd.2014.02.011)) | Much slower. Taking the longest arc each time gives at most a few more |
 | Variable width for all walls ([Kuipers et al. 2020](https://doi.org/10.1016/j.cad.2020.102907)) | Better in places a little wider than two beads, but it needs an exact medial axis. Now only the narrow places vary |
-| Printing the objects one after another | Fewer travels, but the head can hit what is already printed. It needs the collision tests of a later milestone |
+| Printing the objects one after another | Fewer travels, but the head can hit what is already printed. It needs collision tests, which come later |
 | Best packing of the real outlines | The boxes of the objects are enough until beds are full |
 
 ## Consequences

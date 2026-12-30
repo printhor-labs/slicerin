@@ -18,7 +18,7 @@ mod text;
 mod texture;
 
 pub(crate) use away::{ReadyFile, ReadyPart, request as request_part};
-pub(crate) use build::{Materials, Workshop, chosen_lines};
+pub(crate) use build::{Materials, Workshop, chosen_lines, hole_seen};
 pub use expression::{Dimension, DimensionError};
 pub(crate) use scan::{Cloud, ReadyScan, ReadySurface, pack_scan, pack_smooth};
 pub use scan::{
@@ -146,6 +146,28 @@ pub enum Action {
         /// The box. It must contain the whole detail, and at a hole through the part both ends.
         within: Range,
     },
+    /// Fills a hole with material: a hole through the part, a pocket or a closed cavity. An opening, where
+    /// some of the surface is missing, gets a cover. `list_holes` shows them.
+    FillHole {
+        /// A point on its wall or at its rim, in mm.
+        at_mm: [Dimension; 3],
+        /// Also removes the vertices that the filling leaves within flat areas and on straight edges, where nothing
+        /// needs them. The form stays the same.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        simplify: bool,
+    },
+    /// Keeps only what would fill a hole, instead of the part: a plug or a lid that fits into it.
+    KeepPlug {
+        /// A point on the wall of the hole, in mm.
+        at_mm: [Dimension; 3],
+        /// The gap to the walls on each side, in mm. By default 0, an exact fit.
+        #[serde(default)]
+        clearance_mm: Dimension,
+    },
+    /// Repairs a surface with defects, such as that of a damaged file: turns triangles that look to the
+    /// wrong side, removes loose and doubled ones, covers openings, unites bodies that overlap, and
+    /// moves parts apart that only touch at an edge or a point.
+    Repair {},
     /// Pushes or pulls a whole face: makes a part higher, a wall thicker, a pocket deeper or a hole
     /// wider. The faces next to it get longer or shorter. The face must be flat or exactly round;
     /// `flatten` makes a rough one flat first.
@@ -266,6 +288,28 @@ pub struct Edges {
     /// Only straight ones in this direction, such as `[0, 0, 1]` for the vertical ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub along: Option<[Dimension; 3]>,
+    /// Only those at the border of the surface at a place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<Border>,
+}
+
+/// The border of a continuous surface, which ends at sharp edges.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Border {
+    /// A point on the surface, in mm. If the surface has several borders, such as that around a hole,
+    /// the nearest one counts.
+    pub at_mm: [Dimension; 3],
+    /// Whether all borders of the surface count.
+    #[serde(default)]
+    pub whole: bool,
+    /// Whether the faces that go around the part there count as one surface, such as the four sides of a
+    /// box. They cross the edge nearest to `at_mm`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ring: bool,
+    /// Edges sharper than this angle, in radians, end the surface. By default 0.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharp_rad: Option<Dimension>,
 }
 
 /// The kinds of edges.

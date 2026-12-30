@@ -55,7 +55,7 @@ Most of what is left comes from corners: Printhor allows a jump of the speed (`M
 | Stopping at every corner | No deviation, but the time would be far from that of a real machine |
 | Ramps of jerk inside each stretch only | Simple, but the acceleration stops at each short curve, so the time is far too long |
 | Time-optimal control with jerk over the whole path | A numeric optimisation, whose result is not proven between its points |
-| `G5` splines instead of lines | Few controllers accept them. Milestone 8 decides |
+| `G5` splines instead of lines | Few controllers accept them. Decided later, in [0007](0007-arcs-strokes-and-several-objects.md) and [0021](0021-bezier-curves-for-printhor.md) |
 
 The corner method extends the parabolic blends of [Taylor (1979)](https://doi.org/10.1147/rd.234.0424) to paths that curve and
 change speed next to the corner. For that, half of the acceleration is reserved near corners.

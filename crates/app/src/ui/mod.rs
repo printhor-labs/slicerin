@@ -7,6 +7,7 @@ mod photos;
 pub mod printer;
 pub mod result;
 pub mod saved;
+pub mod selection;
 mod settings;
 mod shapes;
 pub mod tools;

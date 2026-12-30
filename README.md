@@ -16,7 +16,7 @@
 <h5><p align="center"><i>If you are using this product or like the project, please <a href="https://github.com/printhor-labs/slicerin/stargazers">★</a> this repository to show your support! 🤩</i></p></h5>
 
 > [!WARNING]
-> **Slicerin is a beta for 3D printing (FDM), and an alpha for lasers and CNC milling.** It can still fail while it runs, and no part has been printed, cut or milled with it yet. Save your work often,
+> **Slicerin is a beta for 3D printing (FDM), and an alpha for lasers and CNC milling.** It can still fail while it runs. Parts have been printed with the firmware Printhor, but none has been cut or milled yet. Save your work often,
 > look at the layers and check the G-code before you print, and never leave the machine alone. It comes without any
 > warranty.
 
@@ -40,8 +40,35 @@ Please consider supporting printhor-lab with a donation
 | CNC (milling) | Alpha |
 
 The web app and the command line turn STL and 3MF files, and point clouds of scanners, into G-code for printers with Marlin, Klipper or Printhor, and these files or SVG and DXF drawings into G-code for lasers and milling machines with GRBL. See
-[ROADMAP.md](ROADMAP.md) for the plan, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and
-[docs/decisions](docs/decisions) for the reasons behind it.
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and [docs/decisions](docs/decisions) for the reasons behind it.
+
+## Features
+
+| Maturity | Meaning |
+|---|---|
+| **Verified** | It works and has been tested |
+| **Beta** | It is complete and passes the automated tests, but needs more use in practice |
+| **Alpha** | It is incomplete, or has hardly been tried outside tests and simulations |
+
+| Feature | What it does | Maturity |
+|---|---|---|
+| Scan reconstruction | Cleans and aligns point clouds (PLY, XYZ), closes them into a solid, and reports which areas were measured and which were guessed | **Verified** |
+| Curved toolpaths | Keeps curves from the model to the G-code: arcs (`G2`/`G3`) and, for Printhor, Bézier curves (`G5`), with a proven limit of the error; validated by printing with Printhor | **Verified** |
+| AI integration | Lets an assistant make, change, check and slice parts: MCP server, extension for Claude Desktop, and chat in the app, tested with the real API of Claude | **Verified** |
+| Exact geometry kernel | Booleans, offsets and sections of regions and solids, whose decisions never depend on rounding; round faces keep their exact surface, and their sections are circles and ellipses. STEP cannot be read or written yet | **Beta** |
+| Geometry repair and treatment | Finds and repairs open borders, edges with more than two triangles and parts that face the wrong way, drops triangles without area, unites bodies that overlap and resolves surfaces that cross themselves. Hardly tried with damaged files from practice, and not measured with extremely large models | **Alpha** |
+| Selection and cuts | Selects holes, also windows and doors, surfaces, rings, loops and defects, by a click or from an assistant, and offers what can be done with them: fill, make a part that fits, move, smooth, round, chamfer or repair. Cuts with a plane or a box that moves in the scene | **Alpha** |
+| Part creation | Parts from named dimensions and steps: primitives, extrusions, threads, lattices, round edges, textures, and faces that can be moved | **Beta** |
+| 3D printing | Walls of variable width, infill patterns, bridges, supports, brim, seams and cooling, for Marlin, Klipper and Printhor; parts have been printed with Printhor | **Beta** |
+| Verified motion | Plans speeds within the limits of the machine, and checks each program before it writes G-code | **Beta** |
+| Browser app | Opens, places, slices and previews parts without a network, in English and Spanish, and on a phone | **Beta** |
+| Accessible version | The same functions for the keyboard and screen readers; people with screen readers have not tried it yet | **Beta** |
+| Photo reconstruction | Makes a part from photos around an object on a printed sheet; tried several times with real photos, but its exactness has not been measured | **Beta** |
+| Printing by USB | Sends the G-code from the browser to the printer, with a dry run and step by step; tested on a printer with Printhor, and with Marlin only simulated | **Verified** |
+| Lasers and mills by USB | Sends the G-code to a machine with GRBL or Printhor, and moves it by hand; tried with simulated machines only | **Alpha** |
+| Laser | Cuts and engraves SVG and DXF drawings, with kerf compensation, leads, tabs, several passes and nesting | **Alpha** |
+| Milling with three axes | Roughing, also with an even load of the cutter, pockets, contours, drilling and 3D finishing, with simulated material and collisions | **Alpha** |
+| Milling with five axes | Mills the sides of a part (3+2) or moves all axes at once, with tables, chucks or heads that tilt; collisions with the frame of the machine are not checked yet | **Alpha** |
 
 ## Structure
 
@@ -60,8 +87,6 @@ The web app and the command line turn STL and 3MF files, and point clouds of sca
 | `crates/cli` | Command line |
 | `crates/app` | User interface, for the browser and for a native window |
 | `tests` | Tests from a model to G-code, with golden files |
-
-More crates are added as the roadmap advances.
 
 ## Requirements
 
@@ -270,7 +295,7 @@ afterwards. Marlin has to be turned off and on again after an emergency stop.
 between two commands, so that place is an estimate; step by step and in a pause it is exact.
 
 Keep the page open and the computer awake until the end, and
-stay near the machine. This was tested with a simulated printer only, so begin with a dry run step by step. Printers with Klipper
+stay near the machine. This works on a real printer with Printhor. Marlin was only tested with a simulated printer, so begin with a dry run step by step. Printers with Klipper
 do not take G-code by USB.
 
 The page of the model renames a part and saves it, with all its changes, as 3MF or STL. Prefer 3MF: it is an open standard, and keeps the
@@ -299,7 +324,7 @@ tried it yet. Please report what does not work.
 
 Choose the firmware **Printhor** for [Printhor](https://github.com/printhor-labs/printhor) 0.2.0 or later. It gets the commands of Marlin.
 With **Bezier curves** (`machine.bezier_curves`), next to **Arcs** in the settings of the printer, chains of short movements become cubic
-curves, `G5`. The firmware needs its feature `with-beziers`. This has not been tried on a printer yet.
+curves, `G5`. The firmware needs its feature `with-beziers`. Curved toolpaths have been validated on a printer with Printhor.
 
 Printhor moves with S-curves, which take longer than the accelerations alone. For a true time and preview, set the same limits as in the
 firmware: `machine.max_jerk_xy_mm_s3` and `max_jerk_z_mm_s3` are its `M800 J`, 40000 and 20000 unless it was changed (`M503` shows it), and not
@@ -342,7 +367,7 @@ the app, can change them. Areas that the scanner did not see are closed with a s
 ## Photos
 
 Photos of an object from all sides become a part too, for example from a phone. A printed sheet with marks under the object tells
-the program its size and where each photo was taken. **It has been tried with only one set of photos of a real phone**, and how exact that part is was not measured.
+the program its size and where each photo was taken. It has been tried several times with real photos, but **how exact the parts are has not been measured**.
 
 1. Get the sheet, with "Copy an object from photos" in the app or with `slicerin photo-sheet`. Print it on white, matt A4 paper in actual
    size (100 %), and check that its line is 100 mm long.
@@ -381,7 +406,7 @@ The CI builds the file for macOS and Windows (artifact `slicerin.mcpb`). To buil
 node extension/build.mjs        # target/extension/slicerin.mcpb
 ```
 
-This is new, and has [not been tried in all systems](docs/decisions/0020-extension-for-claude-desktop.md).
+It has been tested on macOS, but [not on Windows yet](docs/decisions/0020-extension-for-claude-desktop.md).
 
 ### Other clients
 

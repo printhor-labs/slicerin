@@ -1,6 +1,7 @@
 //! The scene: the printer, and either the parts or their layers.
 
 mod camera;
+mod cutting;
 mod milling;
 mod render;
 mod tool;
@@ -12,7 +13,8 @@ use std::time::Duration;
 use eframe::egui::{self, CursorIcon, PointerButton, Rect, Response, Sense, Ui, pos2, vec2};
 use eframe::egui_wgpu::RenderState;
 use slicerin_engine::{
-    Affine3, Bounds3, InfiniteLine, Intersection, Point3, Rotation3, Severity, Vec3, WorkSpace,
+    Affine3, Bounds3, InfiniteLine, Intersection, Point3, Rotation3, SelectionKind, Severity, Vec3,
+    WorkSpace,
 };
 
 use crate::job::Sliced;
@@ -20,6 +22,7 @@ use crate::language::tr;
 use crate::studio::{Part, Studio, on_bed};
 use crate::theme;
 use camera::Camera;
+pub use cutting::{Cutting, middle, moved};
 use milling::Milling;
 pub use render::Shape;
 pub use render::{BeadOptions, MUCH};
@@ -44,6 +47,19 @@ pub struct View {
     pub has_rings: bool,
     /// The next click chooses the face that goes to the bed.
     pub is_choosing_face: bool,
+    /// The next clicks select something of the part.
+    pub picking: Option<Picking>,
+    /// The cut that the user prepares for the selected part.
+    pub cutting: Option<Cutting>,
+}
+
+/// What a click selects.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Picking {
+    /// The kind.
+    pub what: SelectionKind,
+    /// The angle of the edges that end a surface, in degrees.
+    pub angle: Option<f64>,
 }
 
 /// A movement of the part that has not ended.
@@ -131,6 +147,8 @@ impl View {
             pointed_ring: None,
             has_rings: false,
             is_choosing_face: false,
+            picking: None,
+            cutting: None,
         }
     }
 
@@ -149,6 +167,13 @@ impl View {
             Some(camera) => camera.fit(center, radius),
             None => self.camera = Some(Camera::new(center, radius)),
         }
+    }
+
+    /// Lets the next clicks select something, or nothing.
+    pub fn pick(&mut self, what: Option<SelectionKind>) {
+        self.is_choosing_face = false;
+        self.cutting = None;
+        self.picking = what.map(|what| Picking { what, angle: None });
     }
 
     /// Looks from another direction.
@@ -203,8 +228,86 @@ impl View {
         if let Some(layers) = layers.filter(|_| !has_tool) {
             self.show_nozzle(ui, rect, layers, place);
         }
+        if !is_drawn {
+            self.show_lines(ui, rect, studio, &machine);
+            self.show_cut(ui, rect, studio, &machine);
+            self.show_hint(ui, rect);
+        }
         show_focus(ui, &response);
         (response, pointed)
+    }
+
+    /// Draws the borders of the selection over the scene, also where the part hides them.
+    fn show_lines(&self, ui: &Ui, rect: Rect, studio: &Studio, machine: &WorkSpace) {
+        /// A line of more points is drawn with some of them.
+        const MOST: usize = 2000;
+        let (Some(camera), Some(part)) = (&self.camera, studio.part()) else {
+            return;
+        };
+        if self.turning.is_some() {
+            return;
+        }
+        let shift = self.place(part, true, machine) - Point3::ORIGIN;
+        let painter = ui.painter().with_clip_rect(rect);
+        let selected = studio.highlight();
+        let selected = selected.filter(|shape| shape.object == part.summary.object);
+        let selected = selected.map_or(&[][..], |shape| &shape.lines[..]);
+        for line in selected {
+            let step = line.len().div_ceil(MOST).max(1);
+            let points = line.iter().step_by(step).chain(line.first());
+            let points = points.map(|&point| {
+                let [x, y] = camera.project(point + shift, aspect(rect))?;
+                Some(rect.center() + vec2(x as f32, -y as f32) * rect.size() / 2.0)
+            });
+            let points: Vec<_> = points.collect();
+            for pair in points.windows(2) {
+                if let [Some(a), Some(b)] = *pair {
+                    painter.line_segment([a, b], (2.0, theme::SELECTED));
+                }
+            }
+        }
+    }
+
+    /// Draws where the selected part would be cut.
+    fn show_cut(&mut self, ui: &Ui, rect: Rect, studio: &Studio, machine: &WorkSpace) {
+        let (Some(camera), Some(part)) = (self.camera, studio.part()) else {
+            return;
+        };
+        let shift = self.place(part, true, machine) - Point3::ORIGIN;
+        if let Some(cutting) = &mut self.cutting {
+            let painter = ui.painter().with_clip_rect(rect);
+            cutting.draw(&painter, part, shift, &camera, rect);
+        }
+    }
+
+    /// Says over the scene what a click does now, if it does not take a part as usual.
+    fn show_hint(&self, ui: &Ui, rect: Rect) {
+        let text = match (&self.cutting, self.picking) {
+            (Some(_), _) => "Drag an arrow to move the cut",
+            (None, Some(picking)) => match picking.what {
+                SelectionKind::Hole => "Click a hole",
+                SelectionKind::Surface => "Click a surface",
+                SelectionKind::Ring => "Click what goes around",
+                SelectionKind::Loop => "Click next to a border",
+                SelectionKind::Defects => return,
+            },
+            (None, None) if self.is_choosing_face => "Click the face that will lie on the bed",
+            (None, None) => return,
+        };
+        let painter = ui.painter().with_clip_rect(rect);
+        let font = egui::FontId::proportional(15.0);
+        let galley = painter.layout(tr(text), font, theme::TEXT, rect.width() - 48.0);
+        let size = galley.size() + vec2(24.0, 12.0);
+        let place = pos2(rect.center().x, rect.bottom() - 14.0 - size.y / 2.0);
+        let label = Rect::from_center_size(place, size);
+        painter.rect(
+            label,
+            8.0,
+            theme::SURFACE_2,
+            (1.0, theme::BORDER_STRONG),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(label.min + vec2(12.0, 6.0), galley, theme::TEXT);
     }
 
     /// Draws a scene that nobody can change, in all the space there is. Returns the scene and the mark
@@ -449,7 +552,20 @@ impl View {
                 },
             }
         });
-        shapes.collect()
+        let mut shapes: Vec<Shape> = shapes.collect();
+        let highlight = studio.highlight().filter(|_| self.turning.is_none());
+        if let Some(highlight) = highlight.filter(|shape| !shape.triangles.is_empty()) {
+            let mut parts = studio.parts().iter();
+            if let Some(part) = parts.find(|part| part.summary.object == highlight.object) {
+                shapes.push(Shape {
+                    triangles: Arc::clone(&highlight.triangles),
+                    place: self.place(part, Some(highlight.object) == selected, machine),
+                    rotation: Rotation3::IDENTITY,
+                    color: theme::SELECTED,
+                });
+            }
+        }
+        shapes
     }
 
     /// Where the origin of a part is, also while it is being moved.
@@ -461,7 +577,8 @@ impl View {
 
     /// The rings of the selected part, if it can be turned now.
     fn rings(&self, studio: &Studio, can_edit: bool, rect: Rect) -> Option<Rings> {
-        let can_turn = self.has_rings && can_edit && !self.is_choosing_face && self.drag.is_none();
+        let is_choosing = self.is_choosing_face || self.picking.is_some() || self.cutting.is_some();
+        let can_turn = self.has_rings && can_edit && !is_choosing && self.drag.is_none();
         let part = studio.part().filter(|_| can_turn)?;
         let [width, depth, height] = part.measurements.size_mm;
         let machine = studio.settings().work_space();
@@ -485,6 +602,11 @@ impl View {
             camera.ray(point, aspect(rect))
         };
         self.is_choosing_face &= can_edit && studio.part().is_some();
+        // Also when the user goes to another page.
+        if !self.has_rings || studio.part().is_none() {
+            self.picking = None;
+            self.cutting = None;
+        }
         let machine = studio.settings().work_space();
         let rings = self.rings(studio, can_edit, rect);
         let ring_at = |at| {
@@ -492,6 +614,7 @@ impl View {
             Some((rings, rings.pointed(at, &camera, rect)?))
         };
         self.pointed_ring = hovered.and_then(ring_at).map(|(_, axis)| axis);
+        let is_cutting = self.cut_follows(ui, response, studio, &camera, ray);
         // The nearest part below the pointer.
         let hit = |studio: &Studio, at| {
             let ray = ray(at);
@@ -503,7 +626,9 @@ impl View {
             Some((object, hit))
         };
 
-        if self.is_choosing_face {
+        if is_cutting {
+            // The rest of the scene waits, but a drag beside the arrows turns it.
+        } else if self.is_choosing_face {
             // Only the selected part, because the page is about it.
             let selected = studio.part().map(|part| part.summary.object);
             if let Some((object, Hit { normal, .. })) = hovered.and_then(|at| hit(studio, at))
@@ -513,6 +638,33 @@ impl View {
                 if response.clicked() {
                     studio.lay(normal);
                     self.is_choosing_face = false;
+                }
+            }
+        } else if let Some(picking) = self.picking {
+            // A drag turns the scene, so that the user can look at the other side.
+            let found = hovered.and_then(|at| hit(studio, at));
+            // A window has nothing behind it, so a hole may be where no part is.
+            let is_hole = picking.what == SelectionKind::Hole;
+            if found.is_some() || is_hole {
+                ui.set_cursor_icon(CursorIcon::Crosshair);
+            }
+            if response.clicked() {
+                if let Some((object, _)) = &found {
+                    studio.select(*object);
+                }
+                let machine = studio.settings().work_space();
+                let place = studio.part().map(|part| self.place(part, false, &machine));
+                let eye = camera.position();
+                let beyond = hovered.filter(|_| is_hole).map(|at| {
+                    // Behind all parts.
+                    let direction = ray(at).direction();
+                    eye + direction * (2.0 * (eye - Point3::ORIGIN).norm() + 1000.0)
+                });
+                let point = found.map(|(_, found)| found.point).or(beyond);
+                if let Some((place, point)) = place.zip(point) {
+                    let local = |point: Point3| Point3::ORIGIN + (point - place);
+                    let eye = is_hole.then(|| local(eye));
+                    studio.select_seen(picking.what, eye, Some(local(point)), picking.angle);
                 }
             }
         } else if can_edit {
@@ -598,15 +750,67 @@ impl View {
         if with_fingers(&mut camera, ui, rect) {
             self.drag = None;
             self.turning = None;
+            if let Some(cutting) = &mut self.cutting {
+                cutting.release();
+            }
             self.camera = Some(camera);
             return;
         }
-        let is_free = self.drag.is_none() && self.turning.is_none();
+        let is_cut_free = self.cutting.as_ref().is_none_or(|cut| !cut.is_dragged());
+        let is_free = self.drag.is_none() && self.turning.is_none() && is_cut_free;
         with_pointer(&mut camera, ui, response, is_free);
         self.camera = Some(camera);
-        if response.double_clicked() {
+        if response.double_clicked() && self.picking.is_none() {
             self.fit(studio);
         }
+    }
+}
+
+impl View {
+    /// Moves the cut with the pointer. Returns whether the user prepares one.
+    fn cut_follows(
+        &mut self,
+        ui: &Ui,
+        response: &Response,
+        studio: &Studio,
+        camera: &Camera,
+        ray: impl Fn(egui::Pos2) -> InfiniteLine<Point3>,
+    ) -> bool {
+        let machine = studio.settings().work_space();
+        let place = studio.part().map(|part| {
+            let [width, depth, _] = part.measurements.size_mm;
+            self.place(part, false, &machine) - Vec3::new(width / 2.0, depth / 2.0, 0.0)
+        });
+        let Some((cutting, corner)) = self.cutting.as_mut().zip(place) else {
+            return false;
+        };
+        let rect = response.rect;
+        if response.drag_started_by(PointerButton::Primary) {
+            let origin = ui.input(|input| input.pointer.press_origin());
+            let origin = origin.or(response.interact_pointer_pos());
+            cutting.point(origin, corner, camera, rect);
+            if let Some(origin) = origin {
+                cutting.take(ray(origin), corner, camera);
+            }
+        } else if !cutting.is_dragged() && cutting.point(response.hover_pos(), corner, camera, rect)
+        {
+            ui.set_cursor_icon(CursorIcon::Grab);
+        }
+        if cutting.is_dragged() {
+            ui.set_cursor_icon(CursorIcon::Grabbing);
+            let before = cutting.tool;
+            if let Some(at) = response.interact_pointer_pos() {
+                cutting.follow(ray(at));
+            }
+            if cutting.tool != before {
+                // The numbers of the page follow.
+                ui.ctx().request_repaint();
+            }
+            if response.drag_stopped() || !response.is_pointer_button_down_on() {
+                cutting.release();
+            }
+        }
+        true
     }
 }
 

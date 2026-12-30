@@ -1,7 +1,7 @@
 # Slicerin architecture
 
-Status: draft. The way from a model or a drawing to G-code for 3D printers, lasers and milling machines exists, in the command line and in the browser; see [ROADMAP.md](../ROADMAP.md) for the
-order of work. These decision records explain the reasons and alternatives:
+Status: draft. The way from a model or a drawing to G-code for 3D printers, lasers and milling machines exists, in the command line and in the browser; see
+[the features](../README.md#features) for how mature each part is. These decision records explain the reasons and alternatives:
 
 - [0001](decisions/0001-exact-kernel-and-services.md): exact numbers, hybrid solids, simulation, certified motion and services. The
   exact numbers, the booleans built on them and the certified bounds in the plane exist. The rest does not yet.
@@ -41,7 +41,7 @@ operate it if the user chooses to.
    the web.
 5. **Deterministic.** The same input and settings produce the same bytes, natively and in wasm.
 6. **No speculative abstraction.** The design leaves room for cutting and milling, but their code is written when
-   their milestone arrives.
+   work on them starts.
 7. **Grounded in the literature.** Every algorithm cites a paper or a Wikipedia article, and is compared with the state
    of the art before it is chosen.
 8. **Services over common models.** `engine` is a set of services with typed operations. The UI, the CLI and MCP call the
@@ -250,8 +250,9 @@ pub enum Face {
 - An imported STL is a solid with a single mesh face. A created part has surfaces. Both can be combined.
 - Sectioning gives exact curves from surfaces and segments from triangles, all in the same `Region2`.
 - A mesh derived from a surface keeps a reference to it and the bound of its error, so curves can be recovered.
-- Today every `Solid` is one mesh, also a created one, whose triangles are at most `fit` away from the true surface. Surfaces
-  are the open task of milestone 14.
+- Today every `Solid` is one mesh, also a created one, whose triangles are at most `fit` away from the true surface and may know it.
+  Triangles propose the topology and surfaces confirm it. Faces, edges and vertices of their own are the next phases of
+  [decision 0025](decisions/0025-triangles-propose-surfaces-confirm.md), which leads to STEP.
 
 **From triangles to a solid.** An STL file repeats the corners of each triangle. Corners at most `grid` apart become one
 vertex, found with a hash table of cells. If gaps remain, only the vertices at their borders are joined, at most `fit`
@@ -267,7 +268,17 @@ visiting each triangle only where it can be cut.
 3. At a gap, ends at most `fit` apart are joined. A line that stays open is left out and reported.
 4. The loops become a `Region2` with the rule that anything enclosed is inside, which unites parts that overlap.
 
-A crossing is calculated once per edge and rounded only then. Edges inside a flat face give no corner.
+A crossing is calculated once per edge and rounded only then. Edges inside a flat face give no corner. Where the triangles know their
+surface, a run of them becomes the line, circle or ellipse in which the plane cuts it (`geometry/trace.rs`).
+
+**Coincident surfaces.** Before a boolean decides anything, surfaces that differ by less than `grid` become one, and cylinders and
+cones on one surface get the same division into triangles (`boolean/shared.rs`). Films that remain after rounding are closed
+(`geometry/fold.rs`).
+
+**Selection and repair.** `morphology/selection.rs` finds a surface, a border, a ring or a hole from a point, and makes the plug of a hole;
+`passage.rs` finds windows and doors, whose other side is not closed.
+`repair.rs` divides what is not manifold, closes holes and turns parts that face the wrong way
+([decision 0026](decisions/0026-selection-repair-and-cuts.md)).
 
 **Union, intersection and difference.** `boolean/solids.rs` cuts all triangles at each other with exact numbers, triangulates each
 face again, and keeps the pieces that have the wanted volume on one side only, which it finds from the winding numbers of both
@@ -373,7 +384,6 @@ finish `leaning` ([0023](decisions/0023-continuous-five-axes.md)).
 ```text
 slicerin/
 ├── Cargo.toml            workspace
-├── ROADMAP.md
 ├── docs/                 architecture, decision records
 ├── crates/
 │   ├── kernel/           geometry kernel, with a module per engine
@@ -405,7 +415,7 @@ app, cli, mcp ──► engine ──► formats, reconstruct, fdm, cut, mill, g
 ```
 
 Process crates never depend on each other. If two need the same algorithm, it moves down into `cam`, or into `kernel` if
-it says nothing about manufacturing strategy. Crates are created when their milestone starts, not before.
+it says nothing about manufacturing strategy. Crates are created when work on them starts, not before.
 
 ### The kernel
 
@@ -438,17 +448,17 @@ They are the engines of one crate, over a common numerical base ([decision 0002]
 A module only uses modules below it. `cam` decides the strategy, and takes swept volumes from `morphology` and
 collisions from `kinematics`.
 
-| Module | Services | Today | Later (milestone) |
+| Module | Services | Today | Later |
 |---|---|---|---|
 | `numeric` | Decisions independent of rounding | Adaptive orientation, intervals, lazy exact numbers | Algebraic numbers `a + b√c` if needed |
-| `topology` | Connectivity, incidence, orientation, components, holes | Winding rules, half-edges, meshes and their defects | B-rep (14) |
+| `topology` | Connectivity, incidence, orientation, components, holes | Winding rules, half-edges, meshes and their defects | B-rep |
 | `primitives` | Points, vectors, rotations, transforms, planes, boxes | Complete for `f64`; exact points, planes and rotations | – |
-| `spatial` | Candidates that may touch or be near | Bounding volume hierarchy, welding of points with a hash table, k-d tree of points | GPU (9) |
+| `spatial` | Candidates that may touch or be near | Bounding volume hierarchy, welding of points with a hash table, k-d tree of points | GPU |
 | `geometry` | Evaluate, split, measure and convert shapes | Curves in the plane and in space, NURBS, helices, paths, regions, solids made of triangles, arcs and Bézier curves for polygons, exact surfaces of triangles | |
 | `boolean` | Regularised union, intersection, difference; clipping | 2D and 3D with exact arrangements, hatching, plane sections of solids | – |
-| `distance` | Closest point, inside or outside, deviation | Point location in a region, with the winding rule of `topology`; ways around its edge; middle lines of narrow places; closest point of a mesh | Distance fields (11) |
-| `morphology` | Offset, Minkowski sum, swept volume, tool compensation, removed material | Offsets of curves, regions and solids; extrusion, revolution, sweeps, threads and lattices; finished edges, changed surfaces and moved faces; shapes of cutters, where they touch a surface, and what they remove; free places for footprints | Adaptive field of removed material (11) |
-| `kinematics` | Rigid motion in time, limits, collisions | Speed along a path, with a certificate; rotary tables and heads that tilt, also while they turn | Collisions (12) |
+| `distance` | Closest point, inside or outside, deviation | Point location in a region, with the winding rule of `topology`; ways around its edge; middle lines of narrow places; closest point of a mesh | Distance fields |
+| `morphology` | Offset, Minkowski sum, swept volume, tool compensation, removed material | Offsets of curves, regions and solids; extrusion, revolution, sweeps, threads and lattices; finished edges, changed surfaces and moved faces; selection of holes, surfaces and borders, and repair; shapes of cutters, where they touch a surface, and what they remove; free places for footprints | Adaptive field of removed material |
+| `kinematics` | Rigid motion in time, limits, collisions | Speed along a path, with a certificate; rotary tables and heads that tilt, also while they turn | Collisions |
 
 `Tolerance` and the notes about lost accuracy are part of the interface: every service that approximates takes the first
 and returns the second.
@@ -479,17 +489,18 @@ document are planned together: their sections are united first, so later stages 
 Decided in [0001](decisions/0001-exact-kernel-and-services.md). `engine` offers services. Each groups related
 operations, and all of them share the same models.
 
-| Service | Operations | Milestone |
-|---|---|---|
-| Documents | Create, open, save, list objects, undo, redo | 6 |
-| Exchange | Import STL, 3MF, PLY and XYZ, later SVG and DXF; export 3MF and STL | 6, 15 |
-| Inspection | Measure, section, check validity, render a preview | 6 |
-| Placement | Move, rotate, scale, arrange by boxes or by outlines | 7 |
-| Construction | Primitives, extrude, revolve, booleans, offset | 14 |
-| Planning | Settings, plan a job for a process; compare alternatives | 6; 13 |
-| Verification | Limits, collisions, simulation, certificates | 6, 11 |
-| Output | G-code for a machine | 6 |
-| Reconstruction | Point clouds and images to a solid | 15, 16 |
+| Service | Operations |
+|---|---|
+| Documents | Create, open, save, list objects, undo, redo |
+| Exchange | Import STL, 3MF, PLY and XYZ, later SVG and DXF; export 3MF and STL |
+| Inspection | Measure, section, check validity, render a preview |
+| Placement | Move, rotate, scale, arrange by boxes or by outlines |
+| Construction | Primitives, extrude, revolve, booleans, offset, cut with a plane or a box |
+| Selection | Select a hole, surface, ring, loop or the defects of an object; list its holes; fill, repair or change what is selected |
+| Planning | Settings, plan a job for a process; compare alternatives |
+| Verification | Limits, collisions, simulation, certificates |
+| Output | G-code for a machine |
+| Reconstruction | Point clouds and images to a solid |
 
 | Common model | Meaning | Defined in |
 |---|---|---|
@@ -566,7 +577,7 @@ in [0005](decisions/0005-browser-app.md).
 | `claude` | The only connection with Claude, or with a server of the user that has the same API, through its SDK |
 | `simple` | Fewer and flat tools for the small model of such a server, translated to the operations of `engine` |
 | `ui`, `theme` | Pages and panels, in the style of Printhor Studio |
-| `view` | Camera, picking and the `wgpu` scene |
+| `view` | Camera, picking, the cut that the user moves, and the `wgpu` scene |
 | `native`, `thread` | The host of the native window |
 | `web`, `worker` | The host in the browser |
 | `printer`, `ui/printer`, `web/serial.js` | Work by USB: the shared `Stream` of `gcode` with its protocols (Marlin, Printhor, GRBL), its card, and the port of the browser |
@@ -673,12 +684,13 @@ program that fails verification is not exported.
 
 ## 12. Out of scope for now
 
-STEP input, direct machine control, and cloud features.
+Direct machine control, and cloud features. STEP is a goal and comes with the B-rep
+([decision 0025](decisions/0025-triangles-propose-surfaces-confirm.md)).
 
 ## 13. Open decisions
 
-| Question | Current position | Decide by |
-|---|---|---|
-| First cutting technology | Laser | Milestone 10 |
-| Exact line and circle intersections (`a + b√c`) | Certified intervals are enough so far; add them if slicing needs them | Milestone 4 |
-| Own B-rep or an existing crate such as `truck` | Own topology; evaluate reusing surfaces | Milestone 14 |
+| Question | Current position |
+|---|---|
+| First cutting technology | Laser |
+| Exact line and circle intersections (`a + b√c`) | Certified intervals are enough so far; add them if slicing needs them |
+| Own B-rep or an existing crate such as `truck` | Own topology; evaluate reusing surfaces |

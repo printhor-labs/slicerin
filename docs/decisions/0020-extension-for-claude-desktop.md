@@ -1,6 +1,6 @@
 # 0020: An extension for Claude Desktop with a view in 3D
 
-Status: accepted and implemented. Tested in Chrome with the rules that Claude sends for such pages; not yet inside Claude Desktop.
+Status: accepted and implemented. Tested in Chrome with the rules that Claude sends for such pages, and inside Claude Desktop on macOS; not yet on Windows.
 Date: 2026-12-27.
 
 ## Decision
@@ -38,7 +38,7 @@ WebAssembly. The rules that the specification gives for a page that declares not
 
 ## What is missing
 
-- A trial inside Claude Desktop on macOS and Windows.
+- A trial inside Claude Desktop on Windows.
 - A signature of Apple and Microsoft for the server.
 - The extension does not update itself: a newer file has to be installed.
 

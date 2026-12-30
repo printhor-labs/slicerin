@@ -564,3 +564,226 @@ fn a_tool_is_only_forgotten_if_the_user_agrees() {
     let question = asked["inputRequests"]["approval"]["params"]["message"].as_str();
     assert!(question.unwrap().contains("Remove a tool"));
 }
+
+/// What is wrong with a value for its JSON Schema. It knows what the schemas of the tools use.
+fn mismatch(value: &Value, schema: &Value, root: &Value, place: &str) -> Option<String> {
+    let wrong = |what: &str| Some(format!("{place}: {what}: {value}"));
+    if let Some(name) = schema["$ref"].as_str() {
+        let target = root.pointer(name.trim_start_matches('#')).unwrap();
+        return mismatch(value, target, root, place);
+    }
+    for list in ["anyOf", "oneOf"] {
+        if let Some(options) = schema[list].as_array() {
+            let mut options = options.iter();
+            if !options.any(|option| mismatch(value, option, root, place).is_none()) {
+                return wrong("fits none of the options");
+            }
+        }
+    }
+    let kind = match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_f64() => "number",
+        Value::Number(_) => "integer",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let is_kind = |name: &Value| name == kind || (name == "number" && kind == "integer");
+    let is_right = match &schema["type"] {
+        Value::Null => true,
+        Value::Array(names) => names.iter().any(is_kind),
+        name => is_kind(name),
+    };
+    if !is_right {
+        return wrong("has another type");
+    }
+    if schema["enum"]
+        .as_array()
+        .is_some_and(|all| !all.contains(value))
+        || schema.get("const").is_some_and(|only| only != value)
+    {
+        return wrong("is not one of the names");
+    }
+    if let Value::Object(fields) = value {
+        let required = schema["required"].as_array();
+        let mut required = required.into_iter().flatten().filter_map(Value::as_str);
+        if let Some(name) = required.find(|name| !fields.contains_key(*name)) {
+            return Some(format!("{place}: `{name}` is missing"));
+        }
+        return fields.iter().find_map(|(name, field)| {
+            let known = schema["properties"].get(name);
+            let other = schema
+                .get("additionalProperties")
+                .filter(|other| other.is_object());
+            mismatch(field, known.or(other)?, root, &format!("{place}.{name}"))
+        });
+    }
+    let items = schema.get("items").zip(value.as_array());
+    let (schema, items) = items?;
+    items
+        .iter()
+        .find_map(|item| mismatch(item, schema, root, &format!("{place}[]")))
+}
+
+/// Uses each tool at least once, as a client does, and compares the answers with the schemas that the
+/// server publishes. A new operation needs a place here.
+#[test]
+fn every_tool_works_and_answers_as_it_says() {
+    let mut client = Client::new();
+    client.capabilities = json!({ "elicitation": {} });
+    let listed = client.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap().clone();
+    let mut left: Vec<String> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    let boxed = |size: [f64; 3], at: [f64; 3]| json!({ "shape": { "box": { "size_mm": size } }, "at_mm": at });
+    let recipe = json!({ "steps": [
+        { "name": "plate", "do": { "add": boxed([30.0, 20.0, 6.0], [0.0; 3]) } },
+        { "name": "hole", "do": { "remove": {
+            "shape": { "cylinder": { "radius_mm": 3, "height_mm": 9 } }, "at_mm": [0, 0, -1] } } }
+    ] });
+    let step =
+        json!({ "name": "slot", "do": { "remove": boxed([4.0, 4.0, 9.0], [10.0, 0.0, -1.0]) } });
+    let calls = [
+        ("list_files", json!({})),
+        ("create_document", json!({})),
+        (
+            "create_object",
+            json!({ "name": "plate", "recipe": recipe }),
+        ),
+        ("import_file", json!({ "file": "gate.stl" })),
+        ("list_objects", json!({})),
+        ("rename_object", json!({ "object": 2, "name": "door" })),
+        ("inspect_object", json!({ "object": 1 })),
+        ("check_object", json!({ "object": 1 })),
+        ("section_object", json!({ "object": 1, "layer": 3 })),
+        ("draw_objects", json!({ "size": 128 })),
+        ("suggest_orientations", json!({ "object": 1 })),
+        (
+            "place_object",
+            json!({ "object": 2, "placement": { "offset_mm": [50, 0] } }),
+        ),
+        (
+            "turn_object",
+            json!({ "object": 2, "axis": [0, 0, 1], "angle_rad": 1.5 }),
+        ),
+        ("lay_object", json!({ "object": 2, "down": [0, 0, -1] })),
+        ("arrange_objects", json!({})),
+        ("get_recipe", json!({ "object": 1 })),
+        ("list_edges", json!({ "object": 1 })),
+        ("list_faces", json!({ "object": 1 })),
+        ("list_holes", json!({ "object": 1 })),
+        (
+            "select",
+            json!({ "object": 1, "what": "hole", "at_mm": [3, 0, 3] }),
+        ),
+        ("get_selection", json!({})),
+        ("draw_objects", json!({ "size": 128 })),
+        (
+            "edit_selection",
+            json!({ "action": { "plug": { "clearance_mm": 0.2 } } }),
+        ),
+        (
+            "select",
+            json!({ "object": 1, "what": "surface", "at_mm": [-9, 5, 6] }),
+        ),
+        (
+            "edit_selection",
+            json!({ "action": { "move": { "distance_mm": 1 } } }),
+        ),
+        (
+            "select",
+            json!({ "object": 1, "what": "ring", "at_mm": [15, 9, 3] }),
+        ),
+        (
+            "edit_selection",
+            json!({ "action": { "chamfer": { "distance_mm": 0.5 } } }),
+        ),
+        (
+            "select",
+            json!({ "object": 1, "what": "loop", "at_mm": [3.5, 0, 7] }),
+        ),
+        ("clear_selection", json!({})),
+        (
+            "edit_object",
+            json!({ "object": 1, "steps": [{ "put": { "step": step } }] }),
+        ),
+        ("copy_object", json!({ "object": 1 })),
+        (
+            "combine_objects",
+            json!({ "objects": [3, 4], "how": "unite", "name": "both" }),
+        ),
+        (
+            "cut_object",
+            json!({ "object": 1, "with": { "plane": { "at_mm": [5, 0, 0], "normal": [1, 0, 0] } } }),
+        ),
+        ("undo_change", json!({})),
+        ("redo_change", json!({})),
+        ("undo_change", json!({})),
+        (
+            "split_object",
+            json!({ "object": 1, "axis": "x", "at_mm": [5] }),
+        ),
+        ("remove_object", json!({ "object": 2 })),
+        ("get_settings", json!({})),
+        (
+            "adjust_settings",
+            json!({ "changes": { "process": { "walls": 2 } } }),
+        ),
+        (
+            "change_settings",
+            json!({ "settings": slicerin_engine::Settings::default() }),
+        ),
+        ("keep_tool", json!({ "name": "6 mm", "place": "cutter" })),
+        ("use_tool", json!({ "name": "6 mm" })),
+        ("list_tools", json!({})),
+        ("undo_change", json!({})),
+        (
+            "compare_alternatives",
+            json!({ "alternatives": [{ "name": "now" }] }),
+        ),
+        ("arrange_objects", json!({})),
+        ("plan_objects", json!({})),
+        ("draw_layer", json!({ "plan": 1, "layer": 1, "size": 128 })),
+        ("verify_plan", json!({ "plan": 1 })),
+        ("save_gcode", json!({ "plan": 1, "file": "a.gcode" })),
+        ("save_model", json!({ "file": "a.3mf" })),
+        ("save_job", json!({})),
+        ("save_job_file", json!({ "file": "a.json" })),
+        ("save_photo_sheet", json!({ "file": "sheet.pdf" })),
+    ];
+    for (name, request) in calls {
+        let tool = tools.iter().find(|tool| tool["name"] == name);
+        let tool = tool.unwrap_or_else(|| panic!("there is no `{name}`"));
+        let input = &tool["inputSchema"];
+        assert_eq!(mismatch(&request, input, input, name), None);
+        let result = client.call(name, request);
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        if let Some(schema) = tool.get("outputSchema") {
+            let answer = &result["structuredContent"];
+            assert_eq!(mismatch(answer, schema, schema, name), None);
+        }
+        left.retain(|other| other != name);
+    }
+    // What throws something away needs the word of the user.
+    for (name, arguments) in [
+        ("forget_tool", json!({ "name": "6 mm" })),
+        ("open_job_file", json!({ "file": "a.json" })),
+    ] {
+        let params = json!({
+            "name": name, "arguments": arguments,
+            "inputResponses": { "approval": { "action": "accept" } },
+        });
+        let answer = client.request("tools/call", params);
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        left.retain(|other| other != name);
+    }
+    let after = client.use_tool("list_objects", json!({}));
+    assert!(after["objects"].as_array().unwrap().len() > 1);
+    // It needs photos, and has a test of its own.
+    let elsewhere = ["check_photo_files"];
+    left.retain(|name| !elsewhere.contains(&name.as_str()));
+    assert_eq!(left, Vec::<String>::new(), "no test uses these tools");
+}

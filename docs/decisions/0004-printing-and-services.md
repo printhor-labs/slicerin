@@ -43,4 +43,4 @@ Date: 2026-12-22.
   Places narrower than one bead are left out and reported.
 - There were no supports, bridges or minimum time for each layer, and the seam was wherever the nozzle arrived, until
   [0006](0006-print-quality.md).
-- An operation cannot be chosen by its name at run time. The server of milestone 13 needs that and will add it.
+- An operation cannot be chosen by its name at run time. The server for AI clients needs that and will add it.

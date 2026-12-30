@@ -815,6 +815,14 @@ impl SlicerinApp {
         if is_running && pressed(KeyboardShortcut::new(Modifiers::NONE, Key::Escape)) {
             self.perform(Request::Cancel);
         }
+        let is_detail = self.view.cutting.is_some()
+            || self.view.picking.is_some()
+            || self.studio.selection().is_some();
+        if is_detail && pressed(KeyboardShortcut::new(Modifiers::NONE, Key::Escape)) {
+            // Back to the whole part.
+            self.view.pick(None);
+            self.studio.clear_selection();
+        }
         if pressed(SAVE) {
             self.perform(Request::SaveGcode);
         }
@@ -1252,6 +1260,9 @@ impl SlicerinApp {
                 }
             }
         });
+        if room == Room::Wide && self.page == Page::Model {
+            ui::selection::scope(&mut over, &mut self.studio, &mut self.view);
+        }
         if ui.input(|input| !input.raw.hovered_files.is_empty()) {
             let painter = ui.painter();
             let stroke = egui::Stroke::new(2.0, theme::ACCENT);

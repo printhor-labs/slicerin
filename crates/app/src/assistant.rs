@@ -6,8 +6,8 @@
 
 use serde_json::{Value, json};
 use slicerin_engine::{
-    DrawLayer, DrawObjects, Effect, GetRecipe, GetSettings, InspectObject, ListObjects, ListTools,
-    Operation, catalogue,
+    ClearSelection, DrawLayer, DrawObjects, Effect, GetRecipe, GetSelection, GetSettings,
+    InspectObject, ListObjects, ListTools, Operation, Select, catalogue,
 };
 
 /// The tool that does what the button for slicing does.
@@ -104,7 +104,11 @@ pub fn chat_tools() -> Vec<Tool> {
 
 /// Tools that only look up what is known, whatever the size of the models is. The workers have no library of
 /// tools.
-const QUICK: [&str; 5] = [
+const QUICK: [&str; 8] = [
+    // The selection is that of the page, and not of a worker.
+    ClearSelection::NAME,
+    GetSelection::NAME,
+    Select::NAME,
     GetRecipe::NAME,
     GetSettings::NAME,
     InspectObject::NAME,

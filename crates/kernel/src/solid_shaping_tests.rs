@@ -634,7 +634,7 @@ fn results_are_identical_on_every_platform() {
         hash(&numbers)
     });
     let expected = [
-        6_736_474_432_756_299_438,
+        12_806_560_051_592_255_750,
         9_564_704_262_427_712_397,
         13_763_621_664_190_104_269,
         5_254_651_518_726_747_896,
@@ -643,4 +643,68 @@ fn results_are_identical_on_every_platform() {
         18_169_146_587_442_800_237,
     ];
     assert_eq!(hashes, expected);
+}
+
+/// A file only has flat pieces of a round face, so that the angle at its edge changes from side to side.
+#[test]
+fn the_edges_of_a_round_face_of_a_file_are_finished() {
+    const RADIUS: f64 = 10.0;
+    const AWAY: f64 = 5.0;
+    let (rows, columns) = (24, 50);
+    let place = |row: usize, column: usize| {
+        let up = PI * row as f64 / rows as f64;
+        let around = TAU * (column % columns) as f64 / columns as f64;
+        let flat = RADIUS * libm::sin(up);
+        let (x, y) = (flat * libm::cos(around), flat * libm::sin(around));
+        Point3::new(x, y, RADIUS * libm::cos(up))
+    };
+    let mut ball = Vec::new();
+    for (row, column) in (0..rows).flat_map(|row| (0..columns).map(move |column| (row, column))) {
+        let [a, b] = [row, row + 1].map(|row| place(row, column));
+        let [c, d] = [row, row + 1].map(|row| place(row, column + 1));
+        if row > 0 {
+            ball.push([a, b, c]);
+        }
+        if row + 1 < rows {
+            ball.push([b, d, c]);
+        }
+    }
+    let ball = Solid::from_triangles(&ball, &EXACT).unwrap().solid;
+    // Across the rows, so that each side of the rim is on another flat piece.
+    let cap = ball
+        .intersection(
+            &block([60.0, 60.0, 60.0], [AWAY + 30.0, 0.0, -30.0]),
+            &EXACT,
+        )
+        .unwrap();
+    // What a ball that rolls along the rim of the exact shape does not reach, in thin discs.
+    let round = |size: f64| {
+        const DISCS: usize = 2000;
+        let x = AWAY + size;
+        let y = ((RADIUS - size) * (RADIUS - size) - x * x).sqrt();
+        let thickness = (x * RADIUS / (RADIUS - size) - AWAY) / DISCS as f64;
+        let ring = |disc: usize| {
+            let at = AWAY + thickness * (disc as f64 + 0.5);
+            let inside = y + (size * size - (at - x) * (at - x)).max(0.0).sqrt();
+            PI * (RADIUS * RADIUS - at * at - inside * inside) * thickness
+        };
+        (0..DISCS).map(ring).sum::<f64>()
+    };
+    // Nearly: the ball is taken as flat across the chamfer.
+    let flat = |size: f64| {
+        let turn = PI - libm::acos(AWAY / RADIUS);
+        let rim = TAU * (RADIUS * RADIUS - AWAY * AWAY).sqrt();
+        size * size * libm::sin(turn) / 2.0 * rim
+    };
+    for size in [0.2, 0.5, 1.0] {
+        for (finish, expected, error) in [
+            (Finish::Round(size), round(size), 0.06),
+            (Finish::Chamfer(size), flat(size), 0.15),
+        ] {
+            let solid = finished(&cap, finish, |_| true);
+            assert!(solid.is_closed());
+            assert_eq!(solid.defects(), []);
+            assert_close!((cap.volume() - solid.volume()) / expected, 1.0, error);
+        }
+    }
 }

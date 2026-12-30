@@ -11,6 +11,7 @@ use slicerin_kernel::{Bounds3, EdgeKind, Point3, Repairs, Rotation3, SolidFace, 
 use super::documents::ObjectList;
 use super::exchange::add_objects;
 use super::inspection::{InspectObject, Measurements};
+use super::selection::{Stand, free_name};
 use super::{Effect, Operation};
 use crate::document::{Command, Object, ObjectId, Origin, Placed, Turned};
 use crate::error::{OperationError, RecipeError};
@@ -467,7 +468,7 @@ pub(super) fn recipe(object: &Object) -> Recipe {
 }
 
 impl MadeObject {
-    fn new(
+    pub(super) fn new(
         session: &mut Session,
         object: ObjectId,
         steps: Vec<StepSummary>,
@@ -484,6 +485,38 @@ fn add(session: &mut Session, object: Object) -> Result<ObjectId, OperationError
     let added = add_objects(session, vec![object], None)?;
     let added = added.objects.first().map(|summary| summary.object);
     added.ok_or(OperationError::NoObjects)
+}
+
+/// Adds an object where there is room for it, scaled and turned like another one.
+pub(super) fn add_standing(
+    session: &mut Session,
+    object: Object,
+    like: Placement,
+) -> Result<ObjectId, OperationError> {
+    let placed = Placed {
+        object: Arc::new(object),
+        placement: like,
+    };
+    let solid = placed.solid(&session.tolerance)?.clone();
+    let mut trial = session.clone();
+    let standing = Object {
+        solid,
+        outlines: None,
+        ..(*placed.object).clone()
+    };
+    let id = add(&mut trial, standing)?;
+    let placement = Placement {
+        offset_mm: trial.document().object(id)?.placement.offset_mm,
+        ..like
+    };
+    session.history.apply(Command::Add {
+        objects: vec![Placed {
+            placement,
+            ..placed
+        }],
+        replaces: None,
+    })?;
+    Ok(id)
 }
 
 impl Operation for CreateObject {
@@ -591,8 +624,6 @@ impl Operation for SplitObject {
     ) -> Result<ObjectList, OperationError> {
         /// The most pieces of one request.
         const MOST: usize = 50;
-        /// Room between the pieces on the bed, in mm.
-        const GAP: f64 = 5.0;
         let placed = session.document().object(self.object)?.clone();
         let placement = placed.placement;
         let bounds = placed.solid(&session.tolerance)?.bounds();
@@ -649,15 +680,10 @@ impl Operation for SplitObject {
         };
         let all = materials(session);
         let whole = recipe(&placed.object);
-        let free_name = |name: &str| {
-            let is_free = |name: &String| whole.steps.iter().all(|step| step.name != *name);
-            let names = (1..).map(|index| match index {
-                1 => name.to_owned(),
-                index => format!("{name} {index}"),
-            });
-            names.into_iter().find(is_free).unwrap_or_default()
-        };
-        let (start, end) = (free_name("cut before"), free_name("cut after"));
+        let (start, end) = (
+            free_name(&whole, "cut before"),
+            free_name(&whole, "cut after"),
+        );
         let mut pieces = Vec::new();
         for index in 0..=cuts.len() {
             let mut recipe = whole.clone();
@@ -688,29 +714,315 @@ impl Operation for SplitObject {
         } else {
             Vec3::X
         };
-        let mut boxes = Vec::new();
-        for piece in &pieces {
-            boxes.push(piece.solid(&session.tolerance)?.bounds());
+        replace_with_row(session, self.object, pieces, bounds, row)
+    }
+}
+
+/// Puts pieces of an object next to each other along `row`, in its place. `bounds` is its box.
+fn replace_with_row(
+    session: &mut Session,
+    object: ObjectId,
+    mut pieces: Vec<Placed>,
+    bounds: Bounds3,
+    row: Vec3,
+) -> Result<ObjectList, OperationError> {
+    /// Room between the pieces on the bed, in mm.
+    const GAP: f64 = 5.0;
+    let mut boxes = Vec::new();
+    for piece in &pieces {
+        boxes.push(piece.solid(&session.tolerance)?.bounds());
+    }
+    let lengths = boxes.iter().map(|bounds| bounds.size().dot(row));
+    let total = lengths.sum::<f64>() + GAP * boxes.len().saturating_sub(1) as f64;
+    let mut at = -total / 2.0;
+    for (piece, own) in pieces.iter_mut().zip(&boxes) {
+        let size = own.size().dot(row);
+        // Across the row they stay in line with the whole.
+        let aside = own.center() - bounds.center();
+        let aside = aside - row * aside.dot(row) + row * (at + size / 2.0);
+        let [x, y] = piece.placement.offset_mm;
+        piece.placement.offset_mm = [x + aside.x, y + aside.y];
+        at += size + GAP;
+    }
+    let first = session.document().next;
+    session.history.apply(Command::Add {
+        objects: pieces,
+        replaces: Some(object),
+    })?;
+    let mut list = ObjectList::new(session.document());
+    list.objects.retain(|summary| summary.object >= first);
+    Ok(list)
+}
+
+/// Cuts an object with a plane or a box, and keeps one side of the cut or both. All places are as the object
+/// stands on the bed now, in mm from the left, front and lower corner of the box around it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CutObject {
+    /// The object.
+    pub object: ObjectId,
+    /// What to cut with.
+    pub with: CutTool,
+    /// What to keep. By default both, as two objects next to each other.
+    #[serde(default)]
+    pub keep: CutSide,
+}
+
+/// What an object is cut with.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CutTool {
+    /// A plane, which may be inclined.
+    Plane {
+        /// A point of the plane, in mm.
+        at_mm: [f64; 3],
+        /// The direction across the plane. What lies on the side that it points to is `outside`.
+        normal: [f64; 3],
+    },
+    /// A box along the axes of the bed.
+    Box {
+        /// Its smallest coordinates, in mm.
+        from_mm: [f64; 3],
+        /// Its largest coordinates, in mm.
+        to_mm: [f64; 3],
+    },
+}
+
+/// A straight piece of the line in which a cut meets the surface of an object.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CutMark {
+    /// Its ends.
+    pub ends: [Point3; 2],
+    /// The direction out of the object there.
+    pub normal: Vec3,
+}
+
+impl CutTool {
+    /// Where the cut meets a surface, to show it before it is made. `corner` is the left, front and lower
+    /// corner of the box around the object, in the coordinates of the triangles.
+    ///
+    /// It is only for drawing: the numbers are rounded, and the pieces are in no order. The cut itself is
+    /// exact.
+    ///
+    /// # References
+    ///
+    /// - [Liang–Barsky algorithm](https://en.wikipedia.org/wiki/Liang%E2%80%93Barsky_algorithm)
+    pub fn outline(&self, triangles: &[[Point3; 3]], corner: Point3) -> Vec<CutMark> {
+        let vector = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        // The planes. The tool is behind all of them.
+        let planes = match *self {
+            Self::Plane { at_mm, normal } => vec![(corner + vector(at_mm), vector(normal))],
+            Self::Box { from_mm, to_mm } => {
+                let (from, to) = (corner + vector(from_mm), corner + vector(to_mm));
+                let axes = [Vec3::X, Vec3::Y, Vec3::Z].into_iter();
+                axes.flat_map(|axis| [(from, -axis), (to, axis)]).collect()
+            }
+        };
+        let mut marks = Vec::new();
+        for corners in triangles {
+            let [a, b, c] = *corners;
+            let Some(normal) = (b - a).cross(c - a).normalized() else {
+                continue;
+            };
+            for (index, &(origin, across)) in planes.iter().enumerate() {
+                let heights = corners.map(|corner| (corner - origin).dot(across));
+                let crossed = (0..3).filter_map(|side| {
+                    let next = (side + 1) % 3;
+                    let (from, to) = (heights[side], heights[next]);
+                    // A corner in the plane counts as above it.
+                    let share = from / (from - to);
+                    ((from < 0.0) != (to < 0.0)).then(|| corners[side].lerp(corners[next], share))
+                });
+                let crossed: Vec<Point3> = crossed.collect();
+                let &[from, to] = crossed.as_slice() else {
+                    continue;
+                };
+                let mut range = [0.0_f64, 1.0_f64];
+                let others = planes.iter().enumerate();
+                for (_, &(origin, across)) in others.filter(|(other, _)| *other != index) {
+                    let start = (from - origin).dot(across);
+                    let change = (to - from).dot(across);
+                    if change > 0.0 {
+                        range[1] = range[1].min(-start / change);
+                    } else if change < 0.0 {
+                        range[0] = range[0].max(-start / change);
+                    } else if start > 0.0 {
+                        range = [1.0, 0.0];
+                    }
+                }
+                if range[0] < range[1] {
+                    let ends = range.map(|share| from.lerp(to, share));
+                    marks.push(CutMark { ends, normal });
+                }
+            }
         }
-        let lengths = boxes.iter().map(|bounds| bounds.size().dot(row));
-        let total = lengths.sum::<f64>() + GAP * cuts.len() as f64;
-        let mut at = -total / 2.0;
-        for (piece, own) in pieces.iter_mut().zip(&boxes) {
-            let size = own.size().dot(row);
-            // Across the row they stay in line with the whole.
-            let aside = own.center() - bounds.center();
-            let aside = aside - row * aside.dot(row) + row * (at + size / 2.0);
-            let [x, y] = placement.offset_mm;
-            piece.placement.offset_mm = [x + aside.x, y + aside.y];
-            at += size + GAP;
+        marks
+    }
+}
+
+/// What remains after a cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CutSide {
+    /// Both parts, as two objects.
+    #[default]
+    Both,
+    /// What is inside of the box, or behind the plane.
+    Inside,
+    /// What is outside of the box, or in front of the plane.
+    Outside,
+}
+
+impl CutObject {
+    /// The steps that keep the inside, and those that keep the outside.
+    fn steps(&self, placed: &Placed, session: &Session) -> Result<[Action; 2], OperationError> {
+        let stand = Stand::new(placed, session)?;
+        let bounds = placed.solid(&session.tolerance)?.bounds();
+        let half = bounds.size() * 0.5;
+        // From the corner of the box to below the middle of the object.
+        let corner = Vec3::new(half.x, half.y, 0.0);
+        let numbers = |v: Vec3| [v.x, v.y, v.z].map(Dimension::Number);
+        let is_finite = |values: &[f64; 3]| values.iter().all(|value| value.is_finite());
+        let cut = |[x, y, z]: [f64; 3], normal: Vec3| {
+            let point = stand.to_recipe(Point3::new(x, y, z) - corner);
+            Action::Cut {
+                at_mm: numbers(point - Point3::ORIGIN),
+                normal: numbers(stand.normal_to_recipe(normal)),
+            }
+        };
+        match self.with {
+            CutTool::Plane { at_mm, normal } => {
+                let [x, y, z] = normal;
+                let normal = Vec3::new(x, y, z).normalized();
+                let normal = normal.ok_or(OperationError::NoDirection)?;
+                if !is_finite(&at_mm) {
+                    return Err(OperationError::NoPlace);
+                }
+                Ok([cut(at_mm, normal), cut(at_mm, -normal)])
+            }
+            CutTool::Box { from_mm, to_mm } => {
+                let is_box = (0..3).all(|axis| to_mm[axis] - from_mm[axis] > 1e-3);
+                if !(is_finite(&from_mm) && is_finite(&to_mm) && is_box) {
+                    return Err(OperationError::NoBox);
+                }
+                let place = |[x, y, z]: [f64; 3]| stand.to_recipe(Point3::new(x, y, z) - corner);
+                let shape = if stand.is_turned() {
+                    // Its sides are not along the axes of the recipe: it is what six planes leave of a
+                    // larger box.
+                    let own = placed.object.solid.bounds();
+                    let size = own.size();
+                    let [x, y, z] = [size.x, size.y, size.z].map(|side| side + 2.0);
+                    let mut steps = vec![Step {
+                        name: "all".to_owned(),
+                        action: Action::Add(Body {
+                            at_mm: numbers(own.center() - Point3::ORIGIN - Vec3::Z * (z / 2.0)),
+                            ..Shape::Box {
+                                size_mm: [x, y, z].map(Dimension::Number),
+                            }
+                            .into()
+                        }),
+                    }];
+                    let names = ["left", "right", "front", "back", "bottom", "top"];
+                    let sides = [Vec3::X, Vec3::Y, Vec3::Z].into_iter();
+                    let sides = sides.flat_map(|axis| [(from_mm, -axis), (to_mm, axis)]);
+                    steps.extend(names.iter().zip(sides).map(|(name, (at, normal))| Step {
+                        name: (*name).to_owned(),
+                        action: cut(at, normal),
+                    }));
+                    let recipe = Recipe {
+                        parameters: BTreeMap::new(),
+                        steps,
+                    };
+                    Body::from(Shape::Part {
+                        recipe: Box::new(recipe),
+                        scale: [1.0; 3],
+                    })
+                } else {
+                    let both = [place(from_mm), place(to_mm)];
+                    let both = Bounds3::from_point(both[0]).union(Bounds3::from_point(both[1]));
+                    let (size, middle) = (both.size(), both.center());
+                    let base = Vec3::new(middle.x, middle.y, both.min().z);
+                    Body {
+                        at_mm: numbers(base),
+                        ..Shape::Box {
+                            size_mm: numbers(size),
+                        }
+                        .into()
+                    }
+                };
+                Ok([Action::Intersect(shape.clone()), Action::Remove(shape)])
+            }
         }
-        let first = session.document().next;
-        session.history.apply(Command::Add {
-            objects: pieces,
-            replaces: Some(self.object),
-        })?;
+    }
+}
+
+impl Operation for CutObject {
+    type Response = ObjectList;
+    const NAME: &'static str = "cut_object";
+    const SUMMARY: &'static str = "Cuts an object with a plane in any direction or with a box, and keeps one side or both as two objects.";
+    const EFFECT: Effect = Effect::Undoable;
+    const IS_IDEMPOTENT: bool = false;
+
+    fn run(
+        &self,
+        session: &mut Session,
+        monitor: &dyn Monitor,
+    ) -> Result<ObjectList, OperationError> {
+        let placed = session.document().object(self.object)?.clone();
+        let [inside, outside] = self.steps(&placed, session)?;
+        let whole = recipe(&placed.object);
+        let all = materials(session);
+        let volume = placed.object.solid.volume();
+        let piece = |session: &Session, action: Action, name: &str| {
+            let mut recipe = whole.clone();
+            let step = Step {
+                name: free_name(&whole, "cut"),
+                action,
+            };
+            recipe.steps.push(step);
+            let (object, _) = make(session, name, &recipe, &all, monitor).map_err(|error| {
+                let is_missed = matches!(
+                    error,
+                    OperationError::Recipe {
+                        error: RecipeError::Nothing,
+                        ..
+                    }
+                );
+                if is_missed {
+                    OperationError::MissedCut
+                } else {
+                    error
+                }
+            })?;
+            // The other side has nothing then.
+            if (object.solid.volume() - volume).abs() <= 1e-9 * volume.abs() {
+                return Err(OperationError::MissedCut);
+            }
+            Ok(Arc::new(object))
+        };
+        let title = &placed.object.title;
+        let one = |action| (action, title.clone());
+        let kept = match self.keep {
+            CutSide::Inside => one(inside),
+            CutSide::Outside => one(outside),
+            CutSide::Both => {
+                let mut pieces = Vec::new();
+                for (index, action) in [inside, outside].into_iter().enumerate() {
+                    pieces.push(Placed {
+                        object: piece(session, action, &format!("{title} {}", index + 1))?,
+                        placement: placed.placement,
+                    });
+                }
+                let bounds = placed.solid(&session.tolerance)?.bounds();
+                return replace_with_row(session, self.object, pieces, bounds, Vec3::X);
+            }
+        };
+        let object = piece(session, kept.0, &kept.1)?;
+        placed.placement.apply(&object.solid, &session.tolerance)?;
+        let command = Command::Reshape(self.object, object);
+        session.history.apply(command)?;
         let mut list = ObjectList::new(session.document());
-        list.objects.retain(|summary| summary.object >= first);
+        list.objects.retain(|summary| summary.object == self.object);
         Ok(list)
     }
 }
@@ -858,29 +1170,7 @@ impl Operation for CopyObject {
             let recipe = recipe(&object);
             object.origin = Origin::Recipe { recipe, materials };
         }
-        // Room for it as it stands, and the same scale and rotation.
-        let solid = original.solid(&session.tolerance)?.clone();
-        let id = {
-            let mut trial = session.clone();
-            let standing = Object {
-                solid,
-                outlines: None,
-                ..object.clone()
-            };
-            let id = add(&mut trial, standing)?;
-            let place = trial.document().object(id)?.placement.offset_mm;
-            let placement = Placement {
-                offset_mm: place,
-                ..original.placement
-            };
-            let object = Arc::new(object);
-            let copy = Placed { object, placement };
-            session.history.apply(Command::Add {
-                objects: vec![copy],
-                replaces: None,
-            })?;
-            id
-        };
+        let id = add_standing(session, object, original.placement)?;
         MadeObject::new(session, id, Vec::new())
     }
 }

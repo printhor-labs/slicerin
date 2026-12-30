@@ -238,13 +238,13 @@ fn across(axis: Vec3) -> Vec3 {
     Vec3::new(axis.z, axis.x, axis.y)
 }
 
-fn on_screen(place: Point3, camera: &Camera, rect: Rect) -> Option<Pos2> {
+pub fn on_screen(place: Point3, camera: &Camera, rect: Rect) -> Option<Pos2> {
     let [x, y] = camera.project(place, aspect(rect))?;
     Some(rect.center() + vec2(x as f32, -y as f32) * rect.size() / 2.0)
 }
 
 /// From a point to a line between two others.
-fn distance(from: Pos2, [start, end]: [Pos2; 2]) -> f32 {
+pub fn distance(from: Pos2, [start, end]: [Pos2; 2]) -> f32 {
     let along = end - start;
     let share = (from - start).dot(along) / along.length_sq().max(1e-6);
     let nearest = start + along * share.clamp(0.0, 1.0);

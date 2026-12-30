@@ -6,7 +6,8 @@
 //! 2. From a triangle that is cut, the section continues in its neighbour at the edge
 //!    where it leaves. This gives closed loops without comparing coordinates.
 //! 3. Where the surface has a gap, the loop stays open. Ends that are close are joined.
-//! 4. The loops become a region, so parts that overlap are united.
+//! 4. Where the triangles know their exact surface, its curve with the plane replaces their lines.
+//! 5. The loops become a region, so parts that overlap are united.
 //!
 //! # References
 //!
@@ -17,7 +18,7 @@
 //!   [doi:10.1145/77635.77639](https://doi.org/10.1145/77635.77639)
 
 use super::{Measured, Note, NoteKind, RegionError, Resolved};
-use crate::geometry::{Line, Path2, Region2, Solid};
+use crate::geometry::{Curve2, Line, NO_SURFACE, Path2, Region2, Solid, Surface, Trace};
 use crate::numeric::{Field, Formula, Interval, Rational, orientation_3d};
 use crate::primitives::exact::Turned;
 use crate::primitives::{Bounds2, Frame, Point2, Point3, Tolerance};
@@ -27,9 +28,20 @@ use crate::topology::{FillRule, ends};
 /// Largest width, in grid steps, of an interval whose middle is used as the result.
 const MAX_WIDTH: f64 = 1e-3;
 
+/// A corner of a section, and the surface of the triangle that is cut after it.
+#[derive(Debug, Clone, Copy)]
+struct Corner {
+    point: Point2,
+    surface: u32,
+}
+
 impl Solid {
     /// The area where a plane cuts the solid, in the coordinates of the plane. The
     /// plane is the XY plane of `frame`.
+    ///
+    /// The curves of planes, cylinders, cones, balls and rings are exact, if the solid
+    /// [knows them](crate::Mesh::surface) and they are lines, circles or ellipses. The others
+    /// consist of the lines in which the triangles are cut.
     ///
     /// Where the plane contains a flat part of the surface, the result is the section
     /// just below it. So a cube has a section at its top, but none at its bottom.
@@ -93,6 +105,7 @@ impl Solid {
 /// Cuts a solid with several parallel planes.
 struct Cutter<'a> {
     solid: &'a Solid,
+    frame: Frame,
     /// Position of the planes: the opposite rotation as a quaternion, and the origin.
     placement: [f64; 7],
     /// The vertices in the coordinates of the frame.
@@ -126,6 +139,7 @@ impl<'a> Cutter<'a> {
         }
         Self {
             solid,
+            frame: *frame,
             placement,
             local,
             candidates,
@@ -162,15 +176,19 @@ impl<'a> Cutter<'a> {
                     unreachable!("the neighbour at a cut edge is cut too");
                 };
                 let [enter, leave] = cuts[found].1;
-                if !self.is_flat(enter) {
-                    points.push(self.crossing(enter, height, precision));
+                let surface = self.surface(triangle);
+                if !self.is_flat(enter, surface) {
+                    let point = self.crossing(enter, height, precision);
+                    points.push(Corner { point, surface });
                 }
                 last_edge = Some(leave);
                 next = edges.twin(leave).map(|twin| twin / 3);
             }
             match last_edge {
                 Some(leave) if next.is_none() => {
-                    points.push(self.crossing(leave, height, precision));
+                    let point = self.crossing(leave, height, precision);
+                    let surface = NO_SURFACE;
+                    points.push(Corner { point, surface });
                     open.push(points);
                 }
                 Some(_) => loops.push(points),
@@ -180,7 +198,15 @@ impl<'a> Cutter<'a> {
 
         let mut notes = Vec::new();
         loops.extend(join(open, tolerance.fit, &mut notes));
-        let paths: Vec<Path2> = loops.iter().filter_map(|points| polygon(points)).collect();
+        let plane = Frame {
+            origin: self.frame.to_world(Point3::new(0.0, 0.0, height)),
+            ..self.frame
+        };
+        let paths = loops.iter().filter_map(|corners| {
+            let exact = self.exact_path(corners, &plane, tolerance);
+            exact.or_else(|| polygon(corners))
+        });
+        let paths: Vec<Path2> = paths.collect();
         let mut section = Region2::from_loops(&paths, FillRule::NonZero, tolerance)?;
         section.notes.extend(notes);
         Ok(section)
@@ -201,14 +227,21 @@ impl<'a> Cutter<'a> {
         Some([find(true)?, find(false)?])
     }
 
+    fn surface(&self, triangle: usize) -> u32 {
+        self.solid.mesh().surfaces().number(triangle)
+    }
+
     /// Whether the triangles on both sides of an edge are in the same plane, so that the
     /// section has no corner there. This is common, because flat faces are divided into
-    /// triangles.
-    fn is_flat(&self, half_edge: usize) -> bool {
+    /// triangles. The first of them has the given surface.
+    fn is_flat(&self, half_edge: usize, surface: u32) -> bool {
         let mesh = self.solid.mesh();
         let Some(twin) = mesh.edges().twin(half_edge) else {
             return false;
         };
+        if self.surface(twin / 3) != surface {
+            return false;
+        }
         let point = |vertex: u32| {
             let point = mesh.vertices()[vertex as usize];
             [point.x, point.y, point.z]
@@ -216,6 +249,90 @@ impl<'a> Cutter<'a> {
         let [a, b, c] = mesh.triangles()[half_edge / 3].map(point);
         let neighbour = mesh.triangles()[twin / 3];
         orientation_3d(a, b, c, point(neighbour[(twin + 2) % 3])).is_eq()
+    }
+
+    /// A loop with the exact curves of its surfaces, or `None` if there are none that are not
+    /// straight.
+    ///
+    /// Corners on the same surface form a run, which becomes one curve. It ends where the
+    /// curves of both surfaces meet. A run stays as it is if its surface has no such curve with
+    /// the plane, or if a corner would move further than the triangles are from their surfaces.
+    fn exact_path(
+        &self,
+        corners: &[Corner],
+        plane: &Frame,
+        tolerance: &Tolerance,
+    ) -> Option<Path2> {
+        let surfaces = self.solid.mesh().surfaces();
+        let is_round = |corner: &Corner| {
+            let surface = surfaces.at(corner.surface);
+            surface.is_some_and(|surface| !matches!(surface, Surface::Plane(_) | Surface::Nurbs(_)))
+        };
+        if !corners.iter().any(is_round) {
+            return None;
+        }
+        // A surface that several operations brought may have several numbers.
+        let is_same = |a: u32, b: u32| {
+            let both = || surfaces.at(a).zip(surfaces.at(b));
+            a == b || both().is_some_and(|(a, b)| a.is_close(b, tolerance.grid))
+        };
+        let count = corners.len();
+        let at = |index: usize| corners[index % count];
+        let starts: Vec<usize> = (0..count)
+            .filter(|&index| !is_same(at(index + count - 1).surface, at(index).surface))
+            .collect();
+        let is_whole = starts.is_empty();
+        let starts = if is_whole { vec![0] } else { starts };
+        // The points of each run, with the first one of the next.
+        let mut runs: Vec<(Vec<Point2>, Option<Trace>)> = Vec::with_capacity(starts.len());
+        for (place, &start) in starts.iter().enumerate() {
+            let next = starts.get(place + 1).copied().unwrap_or(starts[0] + count);
+            let points: Vec<Point2> = (start..=next).map(|index| at(index).point).collect();
+            let surface = surfaces.at(at(start).surface);
+            let trace = surface.and_then(|surface| exact_trace(surface, &points, plane, tolerance));
+            runs.push((points, trace));
+        }
+        // Triangles of flat faces are exact already.
+        let is_flat = |place: usize| !is_round(&at(starts[place]));
+        let mut meetings: Vec<Point2> = Vec::with_capacity(runs.len());
+        for place in 0..runs.len() {
+            let previous = (place + runs.len() - 1) % runs.len();
+            let corner = runs[place].0[0];
+            let meeting = match (&runs[previous].1, &runs[place].1) {
+                _ if is_whole => runs[0].1.and_then(|trace| trace.nearest(corner)),
+                _ if is_flat(previous) && is_flat(place) => Some(corner),
+                (None, None) => Some(corner),
+                (Some(before), Some(after)) => before.meeting(after, corner),
+                // The end of a line between triangles moves to the curve.
+                (Some(trace), None) | (None, Some(trace)) => trace.nearest(corner),
+            };
+            let limit = CORNER_ERRORS * tolerance.fit;
+            let meeting = meeting.filter(|meeting| meeting.distance(corner) <= limit);
+            if meeting.is_none() {
+                // Without an exact corner, the triangles are the better answer on both sides.
+                (runs[previous].1, runs[place].1) = (None, None);
+            }
+            meetings.push(meeting.unwrap_or(corner));
+        }
+
+        let mut curves: Vec<Curve2> = Vec::new();
+        for (place, (points, trace)) in runs.iter_mut().enumerate() {
+            let last = points.len() - 1;
+            points[0] = meetings[place];
+            points[last] = meetings[(place + 1) % meetings.len()];
+            let is_short = !is_whole && points[0].distance(points[last]) <= 2.0 * tolerance.grid;
+            let curve = trace
+                .filter(|_| !is_short)
+                .and_then(|trace| trace.along(points));
+            match curve {
+                Some(curve) => curves.push(curve),
+                None => {
+                    let sides = points.windows(2).filter(|pair| pair[0] != pair[1]);
+                    curves.extend(sides.map(|pair| Curve2::from(Line::new(pair[0], pair[1]))));
+                }
+            }
+        }
+        Path2::new(curves, tolerance.grid).ok()
     }
 
     /// Whether a vertex is above the plane or on it.
@@ -286,6 +403,29 @@ impl Formula<7, 2> for AtHeight {
     }
 }
 
+/// How many times the error of a chord a corner may move to its exact place. Surfaces that meet at a
+/// flat angle move it further than each of them is away.
+const CORNER_ERRORS: f64 = 4.0;
+
+/// The curve in which a plane cuts a surface, if some points of the section are as near to that
+/// surface as triangles are.
+fn exact_trace(
+    surface: &Surface,
+    points: &[Point2],
+    plane: &Frame,
+    tolerance: &Tolerance,
+) -> Option<Trace> {
+    let trace = surface.trace(plane, points[points.len() / 2])?;
+    if matches!(surface, Surface::Plane(_)) {
+        return Some(trace);
+    }
+    let is_near = |&point: &Point2| {
+        let distance = surface.distance(plane.lift(point));
+        distance <= 2.0 * tolerance.fit
+    };
+    points.iter().all(is_near).then_some(trace)
+}
+
 /// Joins the end of each open line with the start of a line at most `distance` away, the
 /// nearest first, and returns those that become loops.
 ///
@@ -293,11 +433,11 @@ impl Formula<7, 2> for AtHeight {
 ///
 /// - G. Barequet and M. Sharir (1995), *Filling gaps in the boundary of a polyhedron*,
 ///   [doi:10.1016/0167-8396(94)00011-G](https://doi.org/10.1016/0167-8396(94)00011-G)
-fn join(mut lines: Vec<Vec<Point2>>, distance: f64, notes: &mut Vec<Note>) -> Vec<Vec<Point2>> {
+fn join(mut lines: Vec<Vec<Corner>>, distance: f64, notes: &mut Vec<Note>) -> Vec<Vec<Corner>> {
     // The starts of all lines, and then their ends.
-    let starts = lines.iter().map(|line| line[0]);
+    let starts = lines.iter().map(|line| line[0].point);
     let points: Vec<Point2> = starts
-        .chain(lines.iter().map(|line| line[line.len() - 1]))
+        .chain(lines.iter().map(|line| line[line.len() - 1].point))
         .collect();
     let around = |&point: &Point2| {
         let bounds = Bounds2::from_point(point);
@@ -372,11 +512,12 @@ fn join(mut lines: Vec<Vec<Point2>>, distance: f64, notes: &mut Vec<Note>) -> Ve
 }
 
 /// A closed path with straight sides, or `None` if it has no area for sure.
-fn polygon(points: &[Point2]) -> Option<Path2> {
-    let next = points.iter().cycle().skip(1);
-    let sides = points.iter().zip(next).filter(|(start, end)| start != end);
+fn polygon(corners: &[Corner]) -> Option<Path2> {
+    let points = corners.iter().map(|corner| corner.point);
+    let next = points.clone().cycle().skip(1);
+    let sides = points.zip(next).filter(|(start, end)| start != end);
     let lines: Vec<_> = sides
-        .map(|(&start, &end)| Line::new(start, end).into())
+        .map(|(start, end)| Line::new(start, end).into())
         .collect();
     if lines.len() < 3 {
         return None;
@@ -397,10 +538,15 @@ mod tests {
         let corners = [(9.0, 0.0), (9.0, 9.0), (0.0, 9.0), (0.0, 0.0)];
         let corners = corners.map(|(x, y)| Point2::new(x, y));
         // Each side ends shortly before the next one starts.
-        let sides: Vec<Vec<Point2>> = (0..4)
+        let sides: Vec<Vec<Corner>> = (0..4)
             .map(|i| {
                 let (from, to) = (corners[i], corners[(i + 1) % 4]);
-                vec![from, from.lerp(to, 0.999)]
+                [from, from.lerp(to, 0.999)]
+                    .map(|point| Corner {
+                        point,
+                        surface: NO_SURFACE,
+                    })
+                    .to_vec()
             })
             .collect();
         for first in 0..4 {

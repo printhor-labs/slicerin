@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Monitor;
 use slicerin_cam::planar::{self, LayerHeights};
-use slicerin_kernel::{DefectKind, Frame, Path2, Point3, to_svg};
+use slicerin_kernel::{DefectKind, Frame, Path2, Point3, Solid, to_svg};
 
 use super::planning::{DiagnosticGroup, group};
 use super::{Effect, Operation};
@@ -74,7 +74,7 @@ pub struct Measurements {
     /// What is still wrong with the surface.
     pub defects: Vec<DefectGroup>,
     /// How well the surface of each scan is known that the object is made of.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scans: Vec<ScanSummary>,
 }
 
@@ -152,6 +152,23 @@ fn coordinates(point: Point3) -> [f64; 3] {
     [point.x, point.y, point.z]
 }
 
+/// The defects of a surface, with those of the same kind together.
+pub(super) fn defects_of(solid: &Solid) -> Vec<DefectGroup> {
+    let mut defects: Vec<DefectGroup> = Vec::new();
+    for defect in solid.defects() {
+        let kind = DefectName::from(defect.kind);
+        match defects.iter_mut().find(|group| group.kind == kind) {
+            Some(group) => group.count += 1,
+            None => defects.push(DefectGroup {
+                kind,
+                count: 1,
+                first_mm: coordinates(defect.position),
+            }),
+        }
+    }
+    defects
+}
+
 impl Operation for InspectObject {
     type Response = Measurements;
     const NAME: &'static str = "inspect_object";
@@ -170,18 +187,7 @@ impl Operation for InspectObject {
         let (bounds, mesh) = (solid.bounds(), solid.mesh());
         let size = bounds.size();
         let is_closed = solid.is_closed();
-        let mut defects: Vec<DefectGroup> = Vec::new();
-        for defect in solid.defects() {
-            let kind = DefectName::from(defect.kind);
-            match defects.iter_mut().find(|group| group.kind == kind) {
-                Some(group) => group.count += 1,
-                None => defects.push(DefectGroup {
-                    kind,
-                    count: 1,
-                    first_mm: coordinates(defect.position),
-                }),
-            }
-        }
+        let defects = defects_of(solid);
         let scans = match &placed.object.origin {
             Origin::File(_) => Vec::new(),
             Origin::Recipe { materials, .. } => {

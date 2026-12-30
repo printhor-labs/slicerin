@@ -567,7 +567,17 @@ impl Surfaces {
     }
 
     pub fn get(&self, triangle: usize) -> Option<&Surface> {
-        self.all.get(self.number(triangle) as usize)
+        self.at(self.number(triangle))
+    }
+
+    /// How many different numbers there are.
+    pub fn count(&self) -> u32 {
+        self.all.len() as u32
+    }
+
+    /// The surface with some number.
+    pub fn at(&self, number: u32) -> Option<&Surface> {
+        self.all.get(number as usize)
     }
 
     /// Those of the triangles of several solids, one after another.
@@ -612,6 +622,16 @@ impl Surfaces {
             result.of = Vec::new();
         }
         result
+    }
+
+    /// Gives triangles on one of several surfaces the number that another list has for them.
+    pub fn renumbered(&self, triangles: impl Iterator<Item = u32>) -> Self {
+        let all = Self {
+            all: self.all.clone(),
+            of: triangles.collect(),
+        };
+        let count = all.of.len();
+        all.chosen(0..count)
     }
 
     /// Changes each surface. Triangles whose surface becomes `None` have none any more.

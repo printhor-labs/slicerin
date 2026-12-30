@@ -17,8 +17,7 @@ Status: accepted. Date: 2026-12-22. Implemented: exact numbers, points, planes a
    MCP, both to build objects and to operate the program.
 
 Decision [0002](0002-kernel-modules.md) says in which module of the kernel each part belongs. The
-[architecture](../ARCHITECTURE.md) describes the resulting design, and milestone 3b of the [roadmap](../../ROADMAP.md)
-starts the work.
+[architecture](../ARCHITECTURE.md) describes the resulting design.
 
 ## Numbers
 
@@ -59,7 +58,7 @@ Time of one orientation test of three points with random coordinates, on the dev
 | Rational (`dashu-ratio`) | 905 ns | 1661 ns |
 
 Rationals are about 70 to 90 times slower than intervals, so the design depends on needing them rarely. How often that
-happens with real models has not been measured, and is part of milestone 3b.
+happens with real models has not been measured, and is part of building the exact kernel.
 
 ### Result
 
@@ -78,7 +77,7 @@ measurement.
   predicate handles the decisions about ends of segments.
 - **Memory** is similar: between 10% less and 35% more in most cases, 471 MB instead of 583 MB in the last one.
 - **The last case is slow with both.** The strips of a wide offset cross each other millions of times. Reducing those crossings is a task for
-  milestone 9.
+  the work on performance ([0008](0008-performance.md)).
 
 Two choices made this possible:
 
@@ -125,7 +124,7 @@ private to `numeric`, so it can be replaced.
   field where a certified approximation is enough.
 - Firmware such as Marlin or Klipper plans its own acceleration. For those machines, the certificate covers the path and the
   requested speeds, not what the firmware does with them.
-- Most of the risk is in speed and memory. Milestone 3b therefore ends with measurements, and slicing does not start before.
+- Most of the risk is in speed and memory. Building the exact kernel therefore ends with measurements, and slicing does not start before.
 
 ## References
 

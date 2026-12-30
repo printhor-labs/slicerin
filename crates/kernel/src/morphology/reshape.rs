@@ -476,6 +476,38 @@ impl Solid {
         reduction.run(error);
         reduction.pieces.solid(tolerance)
     }
+
+    /// The same form without the vertices inside of a box that it does not need: those within a flat area
+    /// or on a straight edge. All others stay where they are, and no part of the surface moves by more than a
+    /// tenth of `fit`.
+    ///
+    /// The result never has more defects than this solid. If that is not possible, it stays as it is.
+    ///
+    /// # References
+    ///
+    /// - M. Garland and P. S. Heckbert (1997), *Surface simplification using quadric error
+    ///   metrics*,
+    ///   [doi:10.1145/258734.258849](https://doi.org/10.1145/258734.258849)
+    pub fn without_spare_vertices(
+        &self,
+        within: Bounds3,
+        tolerance: &Tolerance,
+    ) -> Result<Self, SolidError> {
+        tolerance.validate()?;
+        if !self.is_closed() {
+            return Err(SolidError::Open);
+        }
+        let mut reduction = Reduction::new(self, 10.0 * tolerance.grid);
+        let within = within.expanded(tolerance.fit).unwrap_or(within);
+        let points = reduction.pieces.points.iter();
+        reduction.is_fixed = points.map(|&point| !within.contains(point)).collect();
+        reduction.run(0.1 * tolerance.fit);
+        let less = reduction.pieces.solid(tolerance)?;
+        let is_sound = less.is_closed()
+            && less.shells() == self.shells()
+            && less.defects().len() <= self.defects().len();
+        Ok(if is_sound { less } else { self.clone() })
+    }
 }
 
 /// The tangents at both ends of each sharp edge, from the end with the smaller number.
@@ -600,6 +632,8 @@ struct Reduction {
     around: Vec<Vec<u32>>,
     /// The smallest height of a new triangle, in mm.
     thinnest: f64,
+    /// The vertices that stay where they are.
+    is_fixed: Vec<bool>,
 }
 
 impl Reduction {
@@ -645,6 +679,7 @@ impl Reduction {
             versions: vec![0; count],
             around,
             thinnest,
+            is_fixed: vec![false; count],
         }
     }
 
@@ -656,7 +691,11 @@ impl Reduction {
         let [a, b] = ends.map(|vertex| vertex as usize);
         let quadric = self.quadrics[a].plus(self.quadrics[b]);
         let [p, q] = ends.map(|vertex| self.point(vertex));
-        let places = [p, q, p.midpoint(q)];
+        let places = match ends.map(|vertex| self.is_fixed[vertex as usize]) {
+            [true, _] => [p; 3],
+            [_, true] => [q; 3],
+            _ => [p, q, p.midpoint(q)],
+        };
         let costs = places.map(|place| (quadric.at(place - self.center), place));
         let mut best = costs[0];
         for other in costs {
@@ -693,13 +732,16 @@ impl Reduction {
         while let Some(candidate) = queue.pop() {
             let [kept, lost] = candidate.ends;
             let versions = candidate.ends.map(|vertex| self.versions[vertex as usize]);
+            let is_fixed = candidate.ends.map(|end| self.is_fixed[end as usize]);
             if versions != candidate.versions
+                || is_fixed == [true; 2]
                 || !self.is_close(&candidate, error)
                 || !self.is_possible(&candidate)
             {
                 continue;
             }
             self.pieces.points[kept as usize] = candidate.place;
+            self.is_fixed[kept as usize] = is_fixed.contains(&true);
             let other = self.quadrics[lost as usize];
             self.quadrics[kept as usize] = self.quadrics[kept as usize].plus(other);
             let origins = std::mem::take(&mut self.origins[lost as usize]);

@@ -57,7 +57,11 @@ mod solid_boolean_tests;
 #[cfg(test)]
 mod solid_creation_tests;
 #[cfg(test)]
+mod solid_exactness_tests;
+#[cfg(test)]
 mod solid_face_tests;
+#[cfg(test)]
+mod solid_selection_tests;
 #[cfg(test)]
 mod solid_shaping_tests;
 #[cfg(test)]
@@ -79,9 +83,9 @@ pub use kinematics::{
 };
 pub use morphology::{
     Approximated, Bite, Ceiling, Contact, CurveOffset, Cutter, CutterSurface, Deformation,
-    DistanceGrid, EdgeKind, FaceSpot, Finish, Footprint, HeightField, Join, Lattice, LatticeKind,
-    MaterialField, Obstacles, SeenFrom, SharpLine, Sheet, SolidFace, Sweep, Thread, ToolBody,
-    ToolMotion, ToolPose,
+    DistanceGrid, EdgeKind, FaceSpot, Finish, Footprint, HeightField, Hole, HoleKind, Join,
+    Lattice, LatticeKind, MaterialField, Mended, Obstacles, SeenFrom, SharpLine, Sheet, SolidFace,
+    SurfacePatch, Sweep, Thread, ToolBody, ToolMotion, ToolPose,
 };
 pub use numeric::{Exact, Interval, Orientation};
 pub use primitives::{

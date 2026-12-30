@@ -17,6 +17,8 @@ use crate::view::PATH_SHARE;
 /// The smallest and largest size of a picture, in pixels.
 const SIZES: [u32; 2] = [64, 2048];
 
+/// What is selected.
+const SELECTED: [u8; 3] = [0x5c, 0xc8, 0xf5];
 /// The colours of the objects, which repeat, and of what hangs.
 const OBJECTS: [[u8; 3]; 4] = [
     [102, 170, 232],
@@ -138,8 +140,8 @@ fn style(role: Role) -> ([u8; 3], &'static str) {
 impl Operation for DrawObjects {
     type Response = Picture;
     const NAME: &'static str = "draw_objects";
-    const SUMMARY: &'static str = "Draws the objects on the bed, and in another colour the sides that hang too far to print \
-         without supports.";
+    const SUMMARY: &'static str = "Draws the objects on the bed, and in other colours the sides that hang too far to print \
+         without supports, and what is selected.";
     const EFFECT: Effect = Effect::ReadOnly;
     const IS_IDEMPOTENT: bool = true;
 
@@ -171,6 +173,21 @@ impl Operation for DrawObjects {
                 let color = if is_hanging { HANGING } else { color };
                 triangles.push(([a, b, c], normal, color));
             }
+        }
+        if let Some(shape) = session.selection_shape()
+            && !shape.triangles.is_empty()
+        {
+            /// So that it hides the object below it, in mm.
+            const ABOVE: f64 = 0.02;
+            let [x, y] = session.document().object(shape.object)?.placement.offset_mm;
+            for corners in &shape.triangles {
+                let [a, b, c] = *corners;
+                if let Some(normal) = (b - a).cross(c - a).normalized() {
+                    let shift = Vec3::new(x, y, 0.0) + normal * ABOVE;
+                    triangles.push((corners.map(|corner| corner + shift), normal, SELECTED));
+                }
+            }
+            legend.push(LegendEntry::new(SELECTED, "what is selected"));
         }
         if triangles.is_empty() {
             return Err(OperationError::NoObjects);

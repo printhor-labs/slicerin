@@ -14,6 +14,7 @@ mod lift;
 #[cfg(test)]
 mod reference;
 mod section;
+mod shared;
 mod solids;
 pub(crate) mod subdivision;
 mod triangulation;

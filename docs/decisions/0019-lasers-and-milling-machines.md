@@ -35,7 +35,7 @@ Date: 2026-12-27.
 
 With three axes, a tool only comes from above, so what remains of the material is one height for each point of the plane: a field of heights
 represents it completely, up to the distance of its lines. This is the usual method for this case (Van Hook 1986). It is small, simple and fast enough to run
-at each export in the browser. The adaptive distance field is more general: it is needed for tools that lean while they cut (milestone 17); for a part
+at each export in the browser. The adaptive distance field is more general: it is needed for tools that lean while they cut ([0023](0023-continuous-five-axes.md)); for a part
 that is turned between cuts, [0022](0022-indexed-milling.md) uses one field for each side. The
 interface between `motion` and `kernel::morphology` (`Blank`, `Verified::remains`) does not say which one is used, so it can take its place.
 

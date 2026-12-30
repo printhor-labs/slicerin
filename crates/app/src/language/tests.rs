@@ -23,9 +23,11 @@ const APP: &[&str] = &[
     include_str!("../ui/printer.rs"),
     include_str!("../ui/result.rs"),
     include_str!("../ui/saved.rs"),
+    include_str!("../ui/selection.rs"),
     include_str!("../ui/settings.rs"),
     include_str!("../ui/shapes.rs"),
     include_str!("../ui/tools.rs"),
+    include_str!("../view/mod.rs"),
 ];
 
 /// The files with errors that may reach the user.

@@ -599,11 +599,25 @@ impl<'a> Tool<'a> {
         };
         let a = seen(first, is_first_turned);
         let b = seen(second, is_second_turned);
+        let distance = a.distance(&b);
         let radius = self.contacts[&first].radius;
-        if a.distance(&b) > (0.05 * radius).max(2.0 * self.fit) {
+        let exact = (0.05 * radius).max(2.0 * self.fit);
+        if distance > exact.max(self.play([first, second], [is_first_turned, is_second_turned])) {
             return None;
         }
-        let common = a.middle(&b);
+        let mut common = a.middle(&b);
+        if distance > exact {
+            // Between both, it must still be outside of the faces.
+            let place = |point: Point3, away: Vec3| {
+                let away = away - normal * away.dot(normal);
+                away.normalized()
+                    .map_or(point, |away| point + away * distance)
+            };
+            let [left, right] = self.sides_of(first, is_first_turned);
+            common.beyond_left = place(common.beyond_left, left);
+            common.beyond_right = place(common.beyond_right, right);
+            common.tip = place(common.tip, left + right);
+        }
         let turned = |is_turned: bool| {
             if is_turned {
                 common.reversed()
@@ -615,6 +629,36 @@ impl<'a> Tool<'a> {
             (first, turned(is_first_turned)),
             (second, turned(is_second_turned)),
         ])
+    }
+
+    /// The directions from the ball of an edge to its left and right face, seen along it or against it.
+    fn sides_of(&self, edge: usize, is_turned: bool) -> [Vec3; 2] {
+        let [left, right] = self.contacts[&edge].sides;
+        if is_turned {
+            [right, left]
+        } else {
+            [left, right]
+        }
+    }
+
+    /// How far apart the sections of two edges may be because their faces are round ones that a file only has as
+    /// flat pieces.
+    ///
+    /// A face that turns by `a` moves the points of contact by up to about `a · r / cos²(b / 2)`, if the
+    /// normals of both faces differ by `b`. A sharp corner between two different faces gets no play.
+    fn play(&self, edges: [usize; 2], is_turned: [bool; 2]) -> f64 {
+        /// Both faces may turn, and the edge is not perpendicular to them.
+        const SAFETY: f64 = 3.0;
+        /// Two balls may touch the same flat piece, and still not be equally far from the edge. In radians.
+        const LEAST: f64 = 0.02;
+        let a = self.sides_of(edges[0], is_turned[0]);
+        let b = self.sides_of(edges[1], is_turned[1]);
+        let turn = a[0].angle_to(b[0]).max(a[1].angle_to(b[1]));
+        if turn > self.surface.limit {
+            return 0.0;
+        }
+        let steep = to_corner(a).norm_squared().max(to_corner(b).norm_squared());
+        (SAFETY * turn + LEAST) * self.contacts[&edges[0]].radius * steep
     }
 
     /// The part of the ball at a corner with three faces, and the sections where the edges

@@ -1,7 +1,7 @@
 # 0014: objects from photos
 
-Status: accepted and implemented. Photos taken with a phone are the goal, because the project owner has no stereo camera. Tried with
-one set of real photos and this sheet; **their exactness has not been measured**, see "What is missing".
+Status: accepted and implemented. Photos taken with a phone are the goal, because the project owner has no stereo camera. Tried several
+times with real photos and this sheet; **their exactness has not been measured**, see "What is missing".
 
 ## Decision
 

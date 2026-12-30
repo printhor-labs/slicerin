@@ -125,33 +125,42 @@ impl TriangleEdges {
     }
 
     /// Number of parts of the surface that are not connected by edges.
+    pub fn components(&self) -> usize {
+        let numbers = self.component_numbers(|_| true);
+        numbers.into_iter().max().map_or(0, |last| last + 1)
+    }
+
+    /// For each triangle, the number of the connected part of the surface to which it belongs. Parts
+    /// are only connected across half-edges that `is_crossed` accepts.
     ///
     /// # References
     ///
     /// - [Component](https://en.wikipedia.org/wiki/Component_(graph_theory))
-    pub fn components(&self) -> usize {
-        let mut visited = vec![false; self.twins.len() / 3];
+    pub fn component_numbers(&self, is_crossed: impl Fn(usize) -> bool) -> Vec<usize> {
+        const UNKNOWN: usize = usize::MAX;
+        let mut numbers = vec![UNKNOWN; self.twins.len() / 3];
         let mut pending = Vec::new();
         let mut count = 0;
-        for start in 0..visited.len() {
-            if visited[start] {
+        for start in 0..numbers.len() {
+            if numbers[start] != UNKNOWN {
                 continue;
             }
-            count += 1;
-            visited[start] = true;
+            numbers[start] = count;
             pending.push(start);
             while let Some(triangle) = pending.pop() {
                 for half_edge in 3 * triangle..3 * triangle + 3 {
-                    let Some(twin) = self.twin(half_edge) else {
+                    let Some(twin) = self.twin(half_edge).filter(|_| is_crossed(half_edge)) else {
                         continue;
                     };
-                    if !std::mem::replace(&mut visited[twin / 3], true) {
+                    if numbers[twin / 3] == UNKNOWN {
+                        numbers[twin / 3] = count;
                         pending.push(twin / 3);
                     }
                 }
             }
+            count += 1;
         }
-        count
+        numbers
     }
 }
 

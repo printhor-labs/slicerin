@@ -10,6 +10,7 @@ mod photos;
 mod pictures;
 mod planning;
 mod printability;
+mod selection;
 mod tools;
 
 pub use advice::{
@@ -32,9 +33,10 @@ pub use inspection::{
 };
 pub(crate) use modelling::materials;
 pub use modelling::{
-    Axis, Combination, CombineObjects, CopyObject, CreateObject, EdgeList, EdgeSummary, EditObject,
-    ExactFace, FaceList, FaceName, FaceSummary, GetRecipe, ListEdges, ListFaces, MadeObject,
-    RecipeResponse, Side, SplitObject, StepChange, StepSummary,
+    Axis, Combination, CombineObjects, CopyObject, CreateObject, CutMark, CutObject, CutSide,
+    CutTool, EdgeList, EdgeSummary, EditObject, ExactFace, FaceList, FaceName, FaceSummary,
+    GetRecipe, ListEdges, ListFaces, MadeObject, RecipeResponse, Side, SplitObject, StepChange,
+    StepSummary,
 };
 pub(crate) use output::report;
 pub use output::{Deposit, Gcode, Report, VerifyPlan, WriteGcode};
@@ -47,6 +49,12 @@ pub use planning::{
     DiagnosticGroup, DiagnosticPlace, Occurrence, PlanId, PlanObjects, PlanSummary, PreparedPlan,
 };
 pub use printability::{CheckObject, Printability, PrintabilityIssue, PrintabilityName};
+pub(crate) use selection::Selection;
+pub use selection::{
+    ClearSelection, CurrentSelection, EditSelection, GetSelection, HoleList, HoleName, HoleSummary,
+    ListHoles, Select, SelectionAction, SelectionEdit, SelectionKind, SelectionShape,
+    SelectionSummary,
+};
 pub use tools::{
     ForgetTool, KeepTool, KeptTool, ListTools, NamedTool, ToolLibrary, ToolList, ToolPlace, UseTool,
 };
@@ -168,10 +176,16 @@ const OPERATIONS: &[Entry] = &[
     entry::<GetRecipe>(),
     entry::<ListEdges>(),
     entry::<ListFaces>(),
+    entry::<ListHoles>(),
+    entry::<Select>(),
+    entry::<GetSelection>(),
+    entry::<ClearSelection>(),
+    entry::<EditSelection>(),
     entry::<EditObject>(),
     entry::<CopyObject>(),
     entry::<CombineObjects>(),
     entry::<SplitObject>(),
+    entry::<CutObject>(),
     entry::<InspectObject>(),
     entry::<CheckObject>(),
     entry::<SectionObject>(),
@@ -210,8 +224,12 @@ imported models. To extrude something from a face or to cut into it, add or remo
 it chooses the face by the direction that it looks to, and `list_faces` shows the faces. To make a part higher, a wall thicker or a hole wider, push or pull the whole face with the step \"move_face\"; the shape \"face_outline\" makes a lid or a rim from the outline of a face. Make the form first, and finish it afterwards: `list_edges` shows which edges can \
 become round or get a chamfer. Other steps flatten a surface, erase a detail in a box, smooth a rough \
 surface such as that of a scan, refine a coarse round one, simplify a heavy one, add a texture, and twist, taper or bend the part. Shapes include \
-threads, outlines of letters, and outlines along a path in space. `split_object` cuts an object into pieces, and `copy_object` and `combine_objects` work with whole parts. Holes come out a little \
+threads, outlines of letters, and outlines along a path in space. `split_object` cuts an object into equal pieces, `cut_object` cuts it with a plane or a box, and `copy_object` and `combine_objects` work with whole parts. Holes come out a little \
 narrower than drawn, so give screws about 0.2 to 0.4 mm more diameter.
+The user can point at a part of an object: when they say \"this hole\", \"here\" or \"the selected face\", call \
+`get_selection` first. It gives the place in the coordinates of the recipe, for any step, and what `edit_selection` \
+can do: fill a hole or make an object that fits into it, repair defects, or change a surface or its edges. You can also point: `select` \
+shows the user a place, and `list_holes` finds all holes. A model with defects is repaired with the step \"repair\".
 A file with points of a real object (a scan) becomes an object whose first step, a scan, calculates \
 the surface through them. It is always closed: `inspect_object` tells which part was measured and \
 where it is a guess, so look there first and tell the user. Usual next steps, all with \

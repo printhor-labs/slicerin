@@ -2788,3 +2788,173 @@ fn tools_of_the_mill_are_kept() {
     user.click("Delete 6 mm, pine");
     assert!(user.harness.query_by_label("Use 6 mm, pine").is_none());
 }
+
+/// Scrolls to a control and presses it.
+fn reach(user: &mut User, label: &str) {
+    user.harness.get_by_label(label).scroll_to_me();
+    user.harness.run();
+    user.click(label);
+    // Changing a part of a file takes longer, so it is done away from the page.
+    while user.sees("Cancel") {
+        user.work();
+    }
+}
+
+/// Clicks a place of the scene without moving it.
+fn click_scene(user: &mut User, at: eframe::egui::Pos2) {
+    user.harness.hover_at(at);
+    user.harness.run();
+    user.harness.drag_at(at);
+    user.harness.drop_at(at);
+    user.harness.run();
+}
+
+#[test]
+fn the_page_only_shows_what_can_be_done_with_the_selection() {
+    let mut user = User::new();
+    user.open(&[("step.stl", STEP)]);
+    assert!(user.sees("Orientation") && user.sees("Cut…"));
+    user.click("Top");
+    user.click("Surface");
+    assert!(user.sees("Click a surface."));
+    // The page is not about the whole part any more.
+    assert!(!user.sees("Orientation") && !user.sees("Cut…"));
+    let at = middle(&user);
+    click_scene(&mut user, at + vec2(-30.0, 0.0));
+    assert!(user.sees("Surface of step.stl"));
+    assert!(user.sees("Push or pull"));
+    assert!(!user.sees("Fill the hole"));
+    reach(&mut user, "Push or pull");
+    assert!(user.sees("You can undo it"));
+    // The object has another form now, so that nothing is selected.
+    assert!(!user.sees("Surface of step.stl"));
+    user.click("Undo");
+    user.click("Whole part");
+    assert!(user.sees("Orientation") && !user.sees("Click a surface."));
+
+    // Escape goes back as well.
+    user.click("Hole");
+    assert!(!user.sees("Orientation"));
+    user.harness.key_press(Key::Escape);
+    user.harness.run();
+    assert!(user.sees("Orientation"));
+}
+
+#[test]
+fn a_ring_goes_around_a_box() {
+    let mut user = User::new();
+    user.click("Box");
+    user.click("Fit");
+    user.click("Front");
+    user.click("Ring");
+    let at = middle(&user);
+    click_scene(&mut user, at + vec2(20.0, 0.0));
+    assert!(
+        user.sees("Ring of Box"),
+        "{:?}",
+        user.sees("nothing goes around")
+    );
+    reach(&mut user, "Chamfer the edges");
+    assert!(user.sees("You can undo it"));
+}
+
+#[test]
+fn holes_are_filled_and_get_a_part_that_fits() {
+    let mut user = User::new();
+    user.open(&[("plate.stl", PLATE)]);
+    user.click("Hole");
+    reach(&mut user, "List the holes");
+    assert!(user.sees("1. Through the part"));
+    let hole = user
+        .harness
+        .query_all_by_label_contains("1. Through the part");
+    hole.last().unwrap().click();
+    user.harness.run();
+    assert!(user.sees("Hole of plate.stl"));
+    reach(&mut user, "Make a part that fits");
+    assert!(user.sees("The part that fits into the hole is on the bed."));
+    assert!(user.sees("plate.stl plug"));
+    user.click("Undo");
+    // The selection of the part with the hole is still there.
+    reach(&mut user, "Fill the hole");
+    assert!(user.sees("The part is changed."));
+    assert!(!user.sees("Hole of plate.stl"));
+}
+
+#[test]
+fn a_part_is_cut_with_a_plane_and_a_box() {
+    let mut user = User::new();
+    user.open(&[("plate.stl", PLATE)]);
+    user.click("Cut…");
+    assert!(user.sees("Cut plate.stl") && !user.sees("Orientation"));
+    reach(&mut user, "With a box");
+    assert!(user.sees("The inside"));
+    reach(&mut user, "Do not cut");
+    assert!(user.sees("Orientation"));
+
+    user.click("Cut…");
+    reach(&mut user, "Cut here");
+    assert!(user.sees("The part is cut. You can undo it."));
+    assert!(user.sees("2 parts on the bed") && user.sees("Orientation"));
+}
+
+#[test]
+fn a_cut_is_moved_in_the_scene_along_one_axis() {
+    let mut user = User::new();
+    user.click("Box");
+    user.click("Fit");
+    user.click("Front");
+    user.click("Cut…");
+    let value = |user: &User, name: &str| {
+        let role = eframe::egui::accesskit::Role::SpinButton;
+        let field = user.harness.get_by_role_and_label(role, name);
+        field.accesskit_node().numeric_value().unwrap()
+    };
+    let drag = |user: &mut User, from: eframe::egui::Vec2, by: eframe::egui::Vec2| {
+        let start = middle(user) + from;
+        user.harness.hover_at(start);
+        user.harness.run();
+        user.harness.drag_at(start);
+        user.harness.run();
+        user.harness.hover_at(start + by);
+        user.harness.run();
+        user.harness.drop_at(start + by);
+        user.harness.run();
+    };
+    assert_eq!([value(&user, "X"), value(&user, "Z")], [10.0, 10.0]);
+    // The arrow to the right.
+    drag(&mut user, vec2(50.0, 0.0), vec2(60.0, 40.0));
+    let moved = value(&user, "X");
+    assert!(moved > 10.5 && value(&user, "Z") == 10.0, "{moved}");
+    // Only up and down, also at the middle.
+    reach(&mut user, "Only Z");
+    drag(&mut user, vec2(60.0, 0.0), vec2(60.0, 40.0));
+    let low = value(&user, "Z");
+    assert!(value(&user, "X") == moved && low < 9.5, "{low}");
+    // Beside the cut, the pointer turns the view and the cut stays.
+    drag(&mut user, vec2(-150.0, 0.0), vec2(-60.0, 40.0));
+    assert_eq!([value(&user, "X"), value(&user, "Z")], [moved, low]);
+    reach(&mut user, "Across the axis Z");
+    user.write("Z", "10");
+    reach(&mut user, "Cut here");
+    assert!(user.sees("2 parts on the bed"));
+}
+
+#[test]
+fn the_tools_for_selecting_fit_on_a_phone() {
+    for (width, height) in [(360.0, 560.0), (780.0, 340.0)] {
+        let mut user = phone(width, height);
+        user.open(&[("plate.stl", PLATE)]);
+        for label in ["Whole part", "Hole", "Surface", "Ring", "Loop", "Cut…"] {
+            user.harness.get_by_label(label).scroll_to_me();
+            user.harness.run();
+            assert_reachable(&user, label);
+        }
+        reach(&mut user, "Cut…");
+        for label in ["With a box", "Only X", "Cut here", "Do not cut"] {
+            user.harness.get_by_label(label).scroll_to_me();
+            user.harness.run();
+            assert_reachable(&user, label);
+        }
+    }
+}

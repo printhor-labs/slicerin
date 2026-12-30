@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::fold::{with_inner_corners, with_shared_corners, without_folds};
 use super::sliver::without_slivers;
 use super::surface::{Surface, Surfaces};
 use crate::geometry::Path2;
@@ -214,6 +217,16 @@ pub enum SolidError {
     /// A round face would have no radius left.
     #[error("the distance is larger than the radius of the face: to close a hole, erase it")]
     Vanished,
+    /// A part of a hole is too narrow for a filling with this clearance.
+    #[error(
+        "the clearance is too large: it must be smaller than half the width of the narrowest part of the hole"
+    )]
+    NoRoom,
+    /// Parts of the surface would touch at an edge or a point.
+    #[error(
+        "parts of the surface would touch each other at an edge or a point, so the result would not be sound: repair the object first"
+    )]
+    Touching,
     /// The coordinates are too large to tell points apart that are a grid step away.
     #[error("coordinates up to {size} mm are too large for a grid of {grid} mm")]
     TooLarge {
@@ -304,6 +317,108 @@ impl Solid {
         let surfaces = surfaces.chosen(sources.into_iter());
         let mesh = Mesh::new(vertices, &triangles, &surfaces);
         Self { mesh }
+    }
+
+    /// The same without folds: places where the surface lies on itself, at most `limit` mm apart, and
+    /// surrounds nothing. `None` if there is nothing else. No vertex moves.
+    pub(crate) fn without_folds(self, limit: f64) -> Option<Self> {
+        // A fold hangs on the rest of the surface at a side with more than two triangles, or at a corner.
+        let mut solid = self;
+        let mut defects = solid.defects().len();
+        // Closing one may show corners that another one lacks.
+        while defects > 0 {
+            let next = solid.clone().with_fewer_folds(limit)?;
+            let left = next.defects().len();
+            if left >= defects {
+                break;
+            }
+            (solid, defects) = (next, left);
+        }
+        Some(solid)
+    }
+
+    fn with_fewer_folds(self, limit: f64) -> Option<Self> {
+        const ROUNDS: usize = 8;
+        let mut mesh = self.mesh;
+        for _ in 0..ROUNDS {
+            let sided = with_shared_corners(&mesh.vertices, &mesh.triangles, limit);
+            let is_sided = sided.is_some();
+            mesh = mesh.replaced(sided);
+            let inner = with_inner_corners(&mesh.vertices, &mesh.triangles, limit);
+            if !is_sided && inner.is_none() {
+                break;
+            }
+            mesh = mesh.replaced(inner);
+        }
+        let sides = mesh.crowded_sides();
+        let has_crowded_side = |&[a, b, c]: &[u32; 3]| {
+            let mut own = [[a, b], [b, c], [c, a]].into_iter();
+            own.any(|[a, b]| sides.binary_search(&[a.min(b), a.max(b)]).is_ok())
+        };
+        let seeds = (0..mesh.triangles.len()).filter(|&t| has_crowded_side(&mesh.triangles[t]));
+        let changed = without_folds(&mesh.vertices, &mesh.triangles, seeds, limit);
+        let mesh = mesh.replaced(changed);
+        (!mesh.triangles.is_empty()).then_some(Self { mesh })
+    }
+
+    /// Some of the triangles, or `None` if there are none.
+    fn chosen(&self, kept: &[usize]) -> Option<Self> {
+        let mesh = &self.mesh;
+        let triangles: Vec<[u32; 3]> = kept.iter().map(|&index| mesh.triangles[index]).collect();
+        let surfaces = mesh.surfaces.chosen(kept.iter().copied());
+        let mesh = Mesh::new(&mesh.vertices, &triangles, &surfaces);
+        (!kept.is_empty()).then_some(Self { mesh })
+    }
+
+    /// The same without connected surfaces whose two sides are at most `limit` mm apart on average:
+    /// `2 V / A`. Such films remain where rounding moved faces that lie on each other. `None` if
+    /// there is nothing else.
+    ///
+    /// # References
+    ///
+    /// - [Surface-area-to-volume ratio](https://en.wikipedia.org/wiki/Surface-area-to-volume_ratio)
+    pub(crate) fn without_films(self, limit: f64) -> Option<Self> {
+        let mesh = &self.mesh;
+        // Where more than two triangles meet, a film may hang on something else.
+        let sides = mesh.crowded_sides();
+        let crowded = |half_edge: usize| {
+            let [a, b] = ends(&mesh.triangles, half_edge);
+            sides.binary_search(&[a.min(b), a.max(b)]).ok()
+        };
+        let numbers = mesh
+            .edges
+            .component_numbers(|half_edge| crowded(half_edge).is_none());
+        let count = numbers.iter().max().map_or(0, |last| last + 1);
+        // A point of each surface near which its volume is exact enough, and both measures.
+        let mut measures: Vec<Option<(Point3, f64, f64)>> = vec![None; count];
+        for (corners, &number) in mesh.corners().zip(&numbers) {
+            let (origin, volume, area) = measures[number].get_or_insert((corners[0], 0.0, 0.0));
+            let [a, b, c] = corners.map(|corner| corner - *origin);
+            *volume += a.dot(b.cross(c)) / 6.0;
+            *area += (b - a).cross(c - a).norm() / 2.0;
+        }
+        let is_film = |measure: &Option<(Point3, f64, f64)>| {
+            measure.is_none_or(|(_, volume, area)| 2.0 * volume.abs() <= limit * area)
+        };
+        let mut is_film: Vec<bool> = measures.iter().map(is_film).collect();
+        // Without it, the rest must still be closed: it has each side as often in both directions.
+        let mut balance: BTreeMap<(usize, usize), i32> = BTreeMap::new();
+        for half_edge in 0..3 * numbers.len() {
+            if let Some(side) = crowded(half_edge) {
+                let [a, b] = ends(&mesh.triangles, half_edge);
+                *balance.entry((numbers[half_edge / 3], side)).or_default() +=
+                    if a < b { 1 } else { -1 };
+            }
+        }
+        for ((number, _), _) in balance.iter().filter(|(_, balance)| **balance != 0) {
+            is_film[*number] = false;
+        }
+        if !is_film.contains(&true) {
+            return Some(self);
+        }
+        let kept = (0..numbers.len()).filter(|&triangle| !is_film[numbers[triangle]]);
+        let kept: Vec<usize> = kept.collect();
+        self.chosen(&kept)
     }
 
     /// The solid after a transform, which may also mirror it.
@@ -442,6 +557,28 @@ impl Mesh {
         }
     }
 
+    /// The sides that more than two triangles share, sorted.
+    fn crowded_sides(&self) -> Vec<[u32; 2]> {
+        let crowded = self.edges.edge_defects().iter();
+        let crowded = crowded.filter(|defect| defect.0 == DefectKind::CrowdedEdge);
+        let mut sides: Vec<[u32; 2]> = crowded
+            .map(|defect| ends(&self.triangles, defect.1))
+            .map(|[a, b]| [a.min(b), a.max(b)])
+            .collect();
+        sides.sort_unstable();
+        sides
+    }
+
+    /// The mesh with other triangles between the same vertices, if there are some. Each has the surface
+    /// of an old one, whose number comes with it.
+    fn replaced(self, changed: Option<(Vec<[u32; 3]>, Vec<usize>)>) -> Self {
+        let Some((triangles, sources)) = changed else {
+            return self;
+        };
+        let surfaces = self.surfaces.chosen(sources.into_iter());
+        Self::new(&self.vertices, &triangles, &surfaces)
+    }
+
     /// The mesh after joining border vertices at most `distance` apart, how many moved
     /// and how far, or `None` if there are no gaps or none of them gets smaller.
     fn with_closed_gaps(&self, distance: f64) -> Option<(Self, usize, f64)> {
@@ -486,6 +623,28 @@ impl Mesh {
     /// `None` if it is only a triangle.
     pub fn surface(&self, triangle: usize) -> Option<&Surface> {
         self.surfaces.get(triangle)
+    }
+
+    /// The positions of the triangles at the [defects](Solid::defects), sorted.
+    pub fn defective_triangles(&self) -> Vec<usize> {
+        let sides = self.edges.edge_defects().iter();
+        let sides = sides.map(|defect| ends(&self.triangles, defect.1));
+        let sides: BTreeSet<[u32; 2]> = sides.map(|[a, b]| [a.min(b), a.max(b)]).collect();
+        let pinched = self
+            .edges
+            .pinched_vertices(&self.triangles, self.vertices.len());
+        let has_defect = |&[a, b, c]: &[u32; 3]| {
+            let own = [[a, b], [b, c], [c, a]].map(|[a, b]| [a.min(b), a.max(b)]);
+            let corners = [a, b, c];
+            own.iter().any(|side| sides.contains(side))
+                || corners
+                    .iter()
+                    .any(|corner| pinched.binary_search(corner).is_ok())
+        };
+        let count = 0..self.triangles.len();
+        count
+            .filter(|&index| has_defect(&self.triangles[index]))
+            .collect()
     }
 
     pub(crate) fn surfaces(&self) -> &Surfaces {

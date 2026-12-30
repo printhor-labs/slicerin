@@ -81,6 +81,12 @@ pub enum RecipeError {
     /// The outline of a face cannot be that much wider or narrower.
     #[error("the outline of the face cannot get this margin: {0}")]
     Margin(#[source] RegionError),
+    /// No hole is near a place.
+    #[error("there is no hole at this place; `list_holes` shows which there are")]
+    NoHole,
+    /// No border of a surface is near a place.
+    #[error("the surface at this place has no border with sharp edges")]
+    NoBorder,
     /// The outline of a face without a face.
     #[error("`face_outline` needs `on`, the face whose outline it takes")]
     NotOnFace,
@@ -260,6 +266,42 @@ pub enum OperationError {
     NotCloud {
         /// Name of the file.
         name: String,
+    },
+    /// Nothing is selected, or the object has changed since.
+    #[error(
+        "nothing is selected: select a hole, a surface, a border or the defects of an object first"
+    )]
+    NoSelection,
+    /// The place does not have what should be selected.
+    #[error("there is no {0} at this place: choose another point or another kind of selection")]
+    NothingSelected(&'static str),
+    /// Neither a surface nor faces go around at the place.
+    #[error(
+        "nothing goes around the object here: a ring is the wall of a hole, the side of a pin, or the sides of an object one after another. Click next to an edge that the ring should cross"
+    )]
+    NoRing,
+    /// The object is sound.
+    #[error("the surface of the object has no defects")]
+    NoDefects,
+    /// The selection is of another kind.
+    #[error("this cannot be done with what is selected; `get_selection` tells what is possible")]
+    NotForSelection,
+    /// A point is missing or not finite.
+    #[error("a point `at_mm` with three finite coordinates is needed")]
+    NoPlace,
+    /// A box has no volume.
+    #[error("each coordinate of the end of the box must be larger than that of its start")]
+    NoBox,
+    /// A cut leaves everything on one side.
+    #[error("the cut does not go through the object")]
+    MissedCut,
+    /// An angle is too large.
+    #[error("`{name}` must be from 0 to 180 degrees, but it is {value}")]
+    Angle {
+        /// Name of the field.
+        name: &'static str,
+        /// The angle, in degrees.
+        value: f64,
     },
     /// Objects cannot be combined like this.
     #[error("give from 2 to 100 different objects to combine")]
