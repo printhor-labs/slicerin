@@ -227,6 +227,11 @@ impl<'a> Shape<'a> {
     /// At the end of a side, the triangles around the corner are followed as long as they have the same
     /// number.
     pub(super) fn borders(&self, numbers: &[usize]) -> Vec<Loop> {
+        self.borders_from(numbers, 0..3 * numbers.len())
+    }
+
+    /// The same for the loops that start at some half-edges.
+    fn borders_from(&self, numbers: &[usize], starts: impl Iterator<Item = usize>) -> Vec<Loop> {
         let edges = self.mesh.edges();
         let next = |half_edge: usize| half_edge - half_edge % 3 + (half_edge + 1) % 3;
         let inner = |half_edge: usize| {
@@ -235,7 +240,7 @@ impl<'a> Shape<'a> {
         };
         let mut is_visited = vec![false; 3 * numbers.len()];
         let mut loops = Vec::new();
-        for start in 0..is_visited.len() {
+        for start in starts {
             let mut run = Vec::new();
             let mut current = start;
             while !is_visited[current] && inner(current).is_none() {
@@ -346,10 +351,8 @@ impl<'a> Shape<'a> {
         for &triangle in &walls {
             numbers[triangle] = 1;
         }
-        let borders = self.borders(&numbers).into_iter();
-        let borders: Vec<Loop> = borders
-            .filter(|border| numbers[border[0] / 3] == 1)
-            .collect();
+        let own = walls.iter().flat_map(|&t| 3 * t..3 * t + 3);
+        let borders = self.borders_from(&numbers, own);
         let mouths: Vec<_> = borders.iter().map(|border| self.points(border)).collect();
         let corners = walls.iter().flat_map(|&t| self.corners(t));
         Some(Hole {
@@ -451,47 +454,88 @@ impl<'a> Shape<'a> {
     fn holes_in_round_areas(&self, found: &[Vec<usize>]) -> Vec<Vec<usize>> {
         /// Surfaces with less area than others are left out after so many.
         const MOST: usize = 64;
-        let mut is_known = vec![false; self.normals.len()];
-        found.iter().flatten().for_each(|&t| is_known[t] = true);
-        let mut is_taken = is_known.clone();
-        let mut areas = Vec::new();
-        for seed in 0..is_taken.len() {
+        const KNOWN: usize = usize::MAX;
+        let count = self.normals.len();
+        let mut is_taken = vec![false; count];
+        found.iter().flatten().for_each(|&t| is_taken[t] = true);
+        // Each triangle belongs to one continuous area, or to a hole that is known.
+        let mut numbers = vec![KNOWN; count];
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        let mut round = Vec::new();
+        for seed in 0..count {
             if is_taken[seed] {
                 continue;
             }
             let area = self.smooth(seed, SMOOTH, f64::INFINITY, &mut is_taken);
+            area.iter().for_each(|&t| numbers[t] = members.len());
             let plane = self.normals[area[0]]
                 .and_then(|normal| Plane::from_normal(self.corners(area[0])[0], normal));
             let is_flat = plane.is_none_or(|plane| area.iter().all(|&t| self.is_in(plane, t)));
             if !is_flat {
-                let size = |&t: &usize| {
-                    let [a, b, c] = self.corners(t);
-                    (b - a).cross(c - a).norm()
-                };
-                areas.push((area.iter().map(size).sum::<f64>(), area));
+                let sizes = area.iter().map(|&t| size(&self.corners(t)));
+                round.push((sizes.sum::<f64>(), members.len()));
+            }
+            members.push(area);
+        }
+        round.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // Which areas are next to each other, and which are next to a known hole.
+        let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
+        let mut is_known = vec![false; members.len()];
+        for (half_edge, &own) in numbers
+            .iter()
+            .enumerate()
+            .flat_map(|(t, own)| [(3 * t, own), (3 * t + 1, own), (3 * t + 2, own)])
+        {
+            let twin = self
+                .mesh
+                .edges()
+                .twin(half_edge)
+                .map(|twin| numbers[twin / 3]);
+            match twin {
+                Some(other) if own != KNOWN && other != own => {
+                    if other == KNOWN {
+                        is_known[own] = true;
+                    } else {
+                        neighbours[own].push(other);
+                    }
+                }
+                _ => {}
             }
         }
-        areas.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for others in &mut neighbours {
+            others.sort_unstable();
+            others.dedup();
+        }
         let mut holes = Vec::new();
-        for (_, area) in areas.into_iter().take(MOST) {
-            let mut is_done = vec![false; is_known.len()];
-            area.iter().for_each(|&triangle| is_done[triangle] = true);
-            let is_area = is_done.clone();
-            for &triangle in &area {
-                for half_edge in 3 * triangle..3 * triangle + 3 {
-                    let twin = self.mesh.edges().twin(half_edge).map(|twin| twin / 3);
-                    let Some(seed) = twin.filter(|&twin| !is_done[twin]) else {
-                        continue;
-                    };
-                    let piece = self.grown(seed, &mut is_done, |_, other| !is_area[other]);
-                    if piece.iter().any(|&triangle| is_known[triangle]) {
-                        continue;
+        for (_, area) in round.into_iter().take(MOST) {
+            let mut is_done = vec![false; members.len()];
+            is_done[area] = true;
+            for &seed in &neighbours[area] {
+                if is_done[seed] {
+                    continue;
+                }
+                is_done[seed] = true;
+                let mut piece = vec![seed];
+                let mut next = 0;
+                while next < piece.len() {
+                    for &other in &neighbours[piece[next]] {
+                        if !is_done[other] {
+                            is_done[other] = true;
+                            piece.push(other);
+                        }
                     }
-                    let hole = self.hole(piece);
-                    if let Some(hole) = hole.filter(|hole| self.is_hollow(-hole.volume)) {
-                        hole.triangles.iter().for_each(|&t| is_known[t] = true);
-                        holes.push(hole.triangles);
-                    }
+                    next += 1;
+                }
+                if piece.iter().any(|&area| is_known[area]) {
+                    continue;
+                }
+                let mut walls: Vec<usize> =
+                    piece.iter().flat_map(|&a| members[a].clone()).collect();
+                walls.sort_unstable();
+                let hole = self.hole(walls);
+                if let Some(hole) = hole.filter(|hole| self.is_hollow(-hole.volume)) {
+                    piece.iter().for_each(|&area| is_known[area] = true);
+                    holes.push(hole.triangles);
                 }
             }
         }

@@ -4,7 +4,7 @@
 //! of a room with a door is not like that: with a cover over it, one can still go in through the door.
 //! So what counts here is only the edge of the mouth and the wall around it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
 use super::patch::patched;
@@ -95,7 +95,8 @@ impl Shape<'_> {
             }
         }
         let holes = found.into_iter().filter_map(|passage| {
-            let filling = self.between(&passage.near, &passage.far).ok()?;
+            let cover = self.cover(&passage.near).ok()?;
+            let filling = between(&passage.near, &passage.far, &cover);
             let volume = volume(&filling);
             let fit = self.tolerance.fit;
             (volume > fit * fit * fit).then_some(())?;
@@ -105,7 +106,7 @@ impl Shape<'_> {
                 kind: HoleKind::Through,
                 triangles: Vec::new(),
                 bounds: Bounds3::from_points(passage.near.iter().chain(&passage.far).copied())?,
-                filling: self.between(&passage.near, &wide).ok()?,
+                filling: between(&passage.near, &wide, &cover),
                 mouths: vec![passage.near, passage.far],
                 volume,
                 borders: Vec::new(),
@@ -318,21 +319,37 @@ impl Shape<'_> {
         nearest.map(|(_, depth)| depth)
     }
 
-    /// A closed surface between two loops with the same number of points. The first one runs clockwise
-    /// seen from outside.
-    fn between(&self, near: &[Point3], far: &[Point3]) -> Result<Vec<[Point3; 3]>, SolidError> {
-        let mut surface = patched(far, &self.tolerance)?;
-        let front = patched(near, &self.tolerance)?;
-        surface.extend(front.into_iter().map(|[a, b, c]| [a, c, b]));
-        // The covers look to opposite sides, away from each other.
-        let count = near.len();
-        for index in 0..count {
-            let next = (index + 1) % count;
-            surface.push([near[index], near[next], far[next]]);
-            surface.push([near[index], far[next], far[index]]);
-        }
-        Ok(surface)
+    /// The triangles of a cover over a loop, by the numbers of its points.
+    fn cover(&self, points: &[Point3]) -> Result<Vec<[usize; 3]>, SolidError> {
+        let key = |point: Point3| [point.x, point.y, point.z].map(f64::to_bits);
+        let places = points.iter().enumerate();
+        let places: BTreeMap<_, _> = places.map(|(index, &point)| (key(point), index)).collect();
+        let cover = patched(points, &self.tolerance)?.into_iter();
+        // Its corners are the points of the loop.
+        Ok(cover
+            .map(|corners| corners.map(|corner| places.get(&key(corner)).copied().unwrap_or(0)))
+            .collect())
     }
+}
+
+/// A closed surface between two loops with the same number of points, whose covers have the same
+/// triangles. The first one runs clockwise seen from outside.
+fn between(near: &[Point3], far: &[Point3], cover: &[[usize; 3]]) -> Vec<[Point3; 3]> {
+    let mut surface: Vec<[Point3; 3]> = Vec::with_capacity(2 * (cover.len() + near.len()));
+    surface.extend(cover.iter().map(|corners| corners.map(|index| far[index])));
+    // The covers look to opposite sides, away from each other.
+    surface.extend(
+        cover
+            .iter()
+            .map(|&[a, b, c]| [a, c, b].map(|index| near[index])),
+    );
+    let count = near.len();
+    for index in 0..count {
+        let next = (index + 1) % count;
+        surface.push([near[index], near[next], far[next]]);
+        surface.push([near[index], far[next], far[index]]);
+    }
+    surface
 }
 
 /// Twice the area of a loop, along its normal.
@@ -420,7 +437,7 @@ impl Hole {
         let shape = Shape::new(solid.mesh(), tolerance);
         for factor in FACTORS {
             let [near, far] = [near, far].map(|loop_| widened(loop_, -factor * clearance));
-            let surface = shape.between(&near, &far)?;
+            let surface = between(&near, &far, &shape.cover(&near)?);
             let made = Solid::from_triangles(&surface, tolerance)?.solid;
             let is_free = made
                 .mesh()
