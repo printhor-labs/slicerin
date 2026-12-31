@@ -16,7 +16,21 @@ const MAX_CONNECTION: f64 = 3.0;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chain {
     pub path: Path2,
+    /// The bead, or its widest place if its width changes.
     pub bead: Bead,
+    /// The width at each joint, if it changes.
+    pub widths: Vec<f64>,
+}
+
+impl Chain {
+    /// A chain with the same bead everywhere.
+    pub fn new(path: Path2, bead: Bead) -> Self {
+        Self {
+            path,
+            bead,
+            widths: Vec::new(),
+        }
+    }
 }
 
 /// Fills an area without gaps.
@@ -64,7 +78,7 @@ pub fn solid(
             row.line = Line::new(row.line.start + shift, row.line.end + shift);
         }
         let paths = connect(&rows, &outline, spacing, tolerance);
-        chains.extend(paths.into_iter().map(|path| Chain { path, bead }));
+        chains.extend(paths.into_iter().map(|path| Chain::new(path, bead)));
     }
     Ok(chains)
 }
@@ -118,7 +132,10 @@ pub fn sparse(
             None => Vec::new(),
         },
     };
-    Ok(paths.into_iter().map(|path| Chain { path, bead }).collect())
+    Ok(paths
+        .into_iter()
+        .map(|path| Chain::new(path, bead))
+        .collect())
 }
 
 /// Lines along X with a distance between them. They are not joined, because the ends move from layer to layer, and what
@@ -133,11 +150,8 @@ pub fn straight(area: &Region2, spacing: f64, bead: Bead, tolerance: &Tolerance)
         // Shorter ones only make the nozzle stop and go.
         row.line.start.distance(row.line.end) > bead.width / 2.0
     });
-    rows.map(|row| Chain {
-        path: Curve2::from(row.line).into(),
-        bead,
-    })
-    .collect()
+    rows.map(|row| Chain::new(Curve2::from(row.line).into(), bead))
+        .collect()
 }
 
 /// Joins lines of consecutive rows into chains that go back and forth.

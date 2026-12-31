@@ -145,6 +145,18 @@ pub enum InfillPattern {
     Gyroid,
 }
 
+/// The way of the nozzle in the infill without gaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SolidPattern {
+    /// Parallel lines. Behind a hole or a corner, the nozzle stops and starts again at another place.
+    #[default]
+    Lines,
+    /// Parallel lines with a bead around them. The nozzle goes along it from some lines to the next ones and never
+    /// stops within a connected area. Where it passes twice, each pass has half of the material.
+    Continuous,
+}
+
 /// The form of the supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -276,6 +288,8 @@ pub struct ProcessSettings {
     pub arc_tolerance_mm: f64,
     /// The shape of the infill with gaps.
     pub infill_pattern: InfillPattern,
+    /// The way of the nozzle in the infill without gaps, such as the top and the bottom. Bridges always have lines.
+    pub solid_infill_pattern: SolidPattern,
     /// How much longer a travel may be to go around the walls instead of over them, in mm.
     pub max_detour_mm: f64,
     /// Speed of the walls that hang over the air, in mm/s.
@@ -399,6 +413,7 @@ impl Default for ProcessSettings {
             min_bead_width_mm: 0.3,
             arc_tolerance_mm: 0.025,
             infill_pattern: InfillPattern::Lines,
+            solid_infill_pattern: SolidPattern::Lines,
             max_detour_mm: 30.0,
             overhang_speed_mm_s: 15.0,
             bridge_speed_mm_s: 25.0,

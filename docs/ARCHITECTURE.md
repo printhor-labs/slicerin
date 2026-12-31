@@ -35,6 +35,7 @@ Status: draft. The way from a model or a drawing to G-code for 3D printers, lase
 - [0027](decisions/0027-curved-layers.md): curved layers (CLFDM) as one field over the plane, which planning does not know about.
 - [0028](decisions/0028-z-antialiasing.md): Z anti-aliasing moves the visible beads of a finished flat program to the surface.
 - [0029](decisions/0029-supports.md): supports touch what they hold up, stand on something, and are chosen by points on the overhangs.
+- [0030](decisions/0030-continuous-solid-infill.md): infill without gaps as one bead for each connected area.
 
 Slicerin turns geometry into machine motion. It targets FDM printing first, then cutting (laser, plasma, drag knife) and
 milling with three to five axes. It is written in Rust and runs entirely in the browser as WebAssembly:
@@ -496,6 +497,9 @@ leave uncovered, fills the rest with a pattern, and visits everything by the nea
 [0004](decisions/0004-printing-and-services.md) explains the widths and distances of the beads, and
 [0006](decisions/0006-print-quality.md) the seams, bridges, supports, patterns, travels and cooling. All objects of a
 document are planned together: their sections are united first, so later stages know nothing about objects.
+
+With `solid_infill_pattern = continuous`, `fdm/src/continuous.rs` fills each connected area without gaps with a single bead, which goes from some lines to the next
+along a strip at the edge ([decision 0030](decisions/0030-continuous-solid-infill.md)).
 
 `Solid::overhangs` (`kernel::morphology`) finds what hangs in the air, and which of it is a bridge; `engine/src/operations/supports.rs` keeps the choice of the user
 as points in the coordinates of the recipe. `fdm/src/support.rs` plans the supports of all layers before the first one is planned, as sheets of lines or as branches

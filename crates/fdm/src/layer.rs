@@ -14,10 +14,11 @@ use slicerin_motion::Role;
 
 use crate::bead::Bead;
 use crate::bridge;
+use crate::continuous;
 use crate::infill::{self, Chain};
 use crate::plan::Preparation;
 use crate::route::{Room, Task};
-use crate::settings::{FdmSettings, InfillPattern, SupportStyle};
+use crate::settings::{FdmSettings, InfillPattern, SolidPattern, SupportStyle};
 use crate::support::{Loose, Support};
 use crate::surfaces::{self, Common};
 use crate::walls::{self, Beads, Stroke};
@@ -122,10 +123,10 @@ impl<'a> LayerPlanner<'a> {
                 .region;
             skirt = self.skirt(&base, bead)?;
         }
-        let task = |Chain { path, bead }| Task {
+        let task = |Chain { path, bead, widths }| Task {
             path,
             bead,
-            widths: Vec::new(),
+            widths,
             role: Role::Support,
             is_loop: false,
         };
@@ -242,10 +243,7 @@ impl<'a> LayerPlanner<'a> {
             let loops = level.region.loops();
             // A shorter one is only a dot.
             let loops = loops.filter(|path| path.length(self.tolerance.fit) > bead.width);
-            chains.extend(loops.map(|path| Chain {
-                path: path.clone(),
-                bead,
-            }));
+            chains.extend(loops.map(|path| Chain::new(path.clone(), bead)));
             if level.region.is_empty() {
                 break;
             }
@@ -323,10 +321,7 @@ impl<'a> LayerPlanner<'a> {
             };
             // From the middle of the wall of the support to the outer side of that of the part.
             let start = start - along * (bead.width / 2.0);
-            ties.push(Chain {
-                path: Curve2::from(Line::new(start, end)).into(),
-                bead,
-            });
+            ties.push(Chain::new(Curve2::from(Line::new(start, end)).into(), bead));
         }
         Ok(ties)
     }
@@ -371,10 +366,7 @@ impl<'a> LayerPlanner<'a> {
                 if wall.is_empty() {
                     chains.extend(lines(&part, dense, Rotation2::QUARTER_TURN)?);
                 }
-                chains.extend(wall.loops().map(|path| Chain {
-                    path: path.clone(),
-                    bead,
-                }));
+                chains.extend(wall.loops().map(|path| Chain::new(path.clone(), bead)));
             }
             let inside = within(area)?;
             let roof = roof.intersection(&inside, self.tolerance)?.region;
@@ -495,6 +487,10 @@ impl<'a> LayerPlanner<'a> {
             reach: bead.width + f64::from(process.walls) * spacing,
         };
         let how = (process.infill_pattern, process.infill_density);
+        let fill_solid = match process.solid_infill_pattern {
+            SolidPattern::Lines => infill::solid,
+            SolidPattern::Continuous => continuous::solid,
+        };
         let top = self.layers[index].top;
         let mut levels = walls.levels;
         levels.reverse();
@@ -502,7 +498,7 @@ impl<'a> LayerPlanner<'a> {
             walls: levels,
             strokes: walls.strokes,
             bridges,
-            solid: infill::solid(&solid, direction, bead, self.tolerance)?,
+            solid: fill_solid(&solid, direction, bead, self.tolerance)?,
             sparse: infill::sparse(&fill.sparse, how, top, direction, bead, self.tolerance)?,
             room,
         };
@@ -745,10 +741,10 @@ impl Island {
             (self.sparse, Role::Infill),
         ];
         let fill = fill.into_iter().map(|(chains, role)| {
-            let task = |Chain { path, bead }| Task {
+            let task = |Chain { path, bead, widths }| Task {
                 path,
                 bead,
-                widths: Vec::new(),
+                widths,
                 role,
                 is_loop: false,
             };

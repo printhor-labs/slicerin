@@ -75,3 +75,15 @@ G-code (2.7 s and 4.1 s before surfaces gave way as a whole, because the equatio
   [doi:10.48550/arXiv.2406.03966](https://doi.org/10.48550/arXiv.2406.03966)
 - D. Ahlers, F. Wasserfall, N. Hendrich, J. Zhang (2019), *3D Printing of Nonplanar Layers for Smooth Surface Generation*,
   [doi:10.1109/COASE.2019.8843116](https://doi.org/10.1109/COASE.2019.8843116)
+- D. Chakraborty, B. Aneesh Reddy, A. Roy Choudhury (2008), *Extruder path generation for Curved Layer Fused Deposition Modeling*,
+  [doi:10.1016/j.cad.2007.10.014](https://doi.org/10.1016/j.cad.2007.10.014)
+- B. Huang, S. B. Singamneni (2015), *Curved Layer Adaptive Slicing (CLAS) for fused deposition modelling*,
+  [doi:10.1108/RPJ-06-2013-0059](https://doi.org/10.1108/RPJ-06-2013-0059)
+- Y. Jin, J. Du, Y. He, G. Fu (2016), *Modeling and process planning for curved layer fused deposition*,
+  [doi:10.1007/s00170-016-9743-5](https://doi.org/10.1007/s00170-016-9743-5)
+- L. Pelzer, C. Hopmann (2021), *Additive manufacturing of non-planar layers with variable layer height*,
+  [doi:10.1016/j.addma.2020.101697](https://doi.org/10.1016/j.addma.2020.101697)
+- With more axes: C. Dai et al. (2018), *Support-free volume printing by multi-axis motion*,
+  [doi:10.1145/3197517.3201342](https://doi.org/10.1145/3197517.3201342); G. Fang et al. (2020), *Reinforced FDM*,
+  [doi:10.1145/3414685.3417834](https://doi.org/10.1145/3414685.3417834); T. Zhang et al. (2022), *S³-Slicer: A General Slicing Framework for
+  Multi-Axis 3D Printing*, [doi:10.1145/3550454.3555516](https://doi.org/10.1145/3550454.3555516)

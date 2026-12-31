@@ -59,7 +59,7 @@ The web app and the command line turn STL and 3MF files, and point clouds of sca
 | Geometry repair and treatment | Finds and repairs open borders, edges with more than two triangles and parts that face the wrong way, drops triangles without area, unites bodies that overlap and resolves surfaces that cross themselves. Hardly tried with damaged files from practice, and not measured with extremely large models | **Beta** |
 | Selection and cuts | Selects holes, also windows and doors, surfaces, rings, loops and defects, by a click or from an assistant, and offers what can be done with them: fill, make a part that fits, move, smooth, round, chamfer or repair. Cuts with a plane or a box that moves in the scene | **Beta** |
 | Part creation | Parts from named dimensions and steps: primitives, extrusions, threads, lattices, round edges, textures, and faces that can be moved | **Beta** |
-| 3D printing | Walls of variable width, infill patterns, bridges, supports, brim, seams and cooling, for Marlin, Klipper and Printhor; parts have been printed with Printhor | **Beta** |
+| 3D printing | Walls of variable width, infill patterns, solid infill in one stroke (only tried in simulation), bridges, supports, brim, seams and cooling, for Marlin, Klipper and Printhor; parts have been printed with Printhor | **Beta** |
 | Overhangs and supports | Colours what hangs in the air, and lets you choose which overhangs get supports: all, none or one by one, without those that are only bridges. Supports are lines or branches like a tree. What would start in the air is cut off, with a warning. Only tried in simulation in this form | **Beta** |
 | Export for diagnostics | If the parts cannot be sliced, a ZIP file with the smallest piece that still fails and the settings, found by slicing pieces again and again; also in the command line and for assistants | **Beta** |
 | Curved layers (CLFDM) | Layers that follow a top that is almost level, so that it has no steps, with a check that nozzle and head do not touch the print. Only tried in simulation; no part has been printed with it yet | **Beta** |
@@ -274,6 +274,18 @@ does not have rotary axes yet and ignores them: by USB such a program is refused
 
 Set `head_diameter_mm` and `head_height_mm` of the machine, so that the wide part of the spindle above the holder is checked too.
 Try it in the air first.
+
+### Solid infill without stops
+
+The infill without gaps, such as the top and the bottom, consists of parallel lines. Behind a hole or a corner the nozzle has to stop and start again at another
+place. With `solid_infill_pattern` = `continuous` (page of the process), it prints a line around the area too and uses it to get from some lines to the
+next ones, so each connected area is a single bead:
+
+```json
+{ "process": { "solid_infill_pattern": "continuous" } }
+```
+
+Where the nozzle passes twice, each pass has half of the material. Areas that are apart still need a travel between them, and bridges always have lines.
 
 ### Curved layers (CLFDM)
 

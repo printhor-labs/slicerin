@@ -5,7 +5,7 @@
 use slicerin_engine::{
     Bytes, ChangeSettings, DiagnosticCode, Firmware, Gcode, ImportModel, InfillPattern,
     InspectObject, LayerShape, ObjectId, OpenJob, PlanObjects, Role, SaveJob, Seam, Session,
-    Settings, SupportStyle, WriteGcode,
+    Settings, SolidPattern, SupportStyle, WriteGcode,
 };
 use slicerin_gcode::{Command, Move, parse};
 use slicerin_kernel::{Bounds3, Curve};
@@ -113,6 +113,58 @@ fn a_plate_with_arcs_matches_its_golden_file() {
         settings.process.infill_density = 0.1;
     });
     check("plate.gcode", include_str!("golden/plate.gcode"), &gcode);
+}
+
+fn continuous(settings: &mut Settings) {
+    coarse(settings);
+    settings.machine.arcs = true;
+    settings.process.infill_density = 0.1;
+    settings.process.solid_infill_pattern = SolidPattern::Continuous;
+}
+
+#[test]
+fn a_plate_with_continuous_infill_matches_its_golden_file() {
+    let gcode = sliced(PLATE, continuous);
+    let text = include_str!("golden/continuous.gcode");
+    check("continuous.gcode", text, &gcode);
+}
+
+/// The nozzle travels less often, and the material is the same.
+#[test]
+fn continuous_infill_has_fewer_travels() {
+    let lines = sliced(PLATE, |settings| {
+        continuous(settings);
+        settings.process.solid_infill_pattern = SolidPattern::Lines;
+    });
+    let joined = sliced(PLATE, continuous);
+    let travels = |gcode: &Gcode| moves(gcode).iter().filter(|m| m.volume <= 0.0).count();
+    let (before, after) = (travels(&lines), travels(&joined));
+    assert!(after < before, "{after} instead of {before}");
+    let change = joined.report.volume_mm3 / lines.report.volume_mm3 - 1.0;
+    assert!(change.abs() < 5e-3, "{change}");
+}
+
+/// Its beads change their width, which the layers that are not flat have to keep.
+#[test]
+fn continuous_infill_works_with_all_shapes_of_layers() {
+    for shape in [
+        LayerShape::Antialiased,
+        LayerShape::Conformal,
+        LayerShape::ConformalAntialiased,
+    ] {
+        let volume = |pattern: SolidPattern| {
+            let mut settings = Settings::default();
+            settings.process.layer_shape = shape;
+            settings.process.solid_infill_pattern = pattern;
+            let (mut session, object) = session(STEP, settings);
+            let objects = vec![object];
+            let plan = session.run(&PlanObjects { objects }, &()).unwrap().plan;
+            let gcode = session.run(&WriteGcode { plan }, &()).unwrap();
+            gcode.report.volume_mm3
+        };
+        let change = volume(SolidPattern::Continuous) / volume(SolidPattern::Lines) - 1.0;
+        assert!(change.abs() < 0.01, "{shape:?}: {change}");
+    }
 }
 
 /// Bézier curves are an option next to arcs, and only for Printhor.

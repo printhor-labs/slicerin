@@ -19,6 +19,7 @@
 mod antialias;
 mod bead;
 mod bridge;
+mod continuous;
 mod curved;
 mod gyroid;
 mod infill;
@@ -38,6 +39,6 @@ pub use parallel::run as plan_prepared;
 pub use plan::{FdmInput, FdmPart, PlanError, Preparation, plan};
 pub use settings::{
     FdmSettings, Firmware, InfillPattern, LayerShape, MachineSettings, MaterialSettings, PrimeLine,
-    ProcessSettings, Seam, SupportStyle,
+    ProcessSettings, Seam, SolidPattern, SupportStyle,
 };
 pub use slicerin_cam::settings::InvalidSetting;
