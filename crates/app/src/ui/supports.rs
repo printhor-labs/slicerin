@@ -49,10 +49,21 @@ impl SupportCard {
                     ("Without supports", theme::OVERHANG),
                     ("Bridges", theme::BRIDGE),
                 ] {
-                    let size = egui::vec2(12.0, 12.0);
-                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 3.0, color);
-                    ui.label(tr(name));
+                    // A colour and its name stay in the same row.
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let name = ui
+                        .painter()
+                        .layout_no_wrap(tr(name).to_string(), font, theme::TEXT);
+                    let size = egui::vec2(18.0 + name.size().x, name.size().y);
+                    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    let middle = egui::pos2(rect.left() + 6.0, rect.center().y);
+                    let square = egui::Rect::from_center_size(middle, egui::Vec2::splat(12.0));
+                    ui.painter().rect_filled(square, 3.0, color);
+                    let label =
+                        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, name.text());
+                    response.widget_info(|| label.clone());
+                    let start = rect.left_top() + egui::vec2(18.0, 0.0);
+                    ui.painter().galley(start, name, theme::TEXT);
                 }
             });
             form::row(ui, "Overhangs", |ui| {

@@ -83,6 +83,8 @@ const CLIENT = `<!DOCTYPE html><title>Client</title><style>body { margin: 0; bac
     frame.style.width = next.width + "px";
     frame.style.height = "100px";
     frame.src = next.around;
+    // A busy client gives the page its place only after it has started.
+    if (next.isLate) frame.style.display = "none";
     document.body.append(frame);
   });
   window.state = () => ({ calls, ...inside });
@@ -96,6 +98,7 @@ const CLIENT = `<!DOCTYPE html><title>Client</title><style>body { margin: 0; bac
     else if (method === "ui/notifications/initialized") {
       reply({ method: "ui/notifications/tool-input", params: { arguments: {} } });
       reply({ method: "ui/notifications/tool-result", params: setup.result });
+      if (setup.isLate) setTimeout(() => { frame.style.display = ""; }, 300);
       setup.done();
     } else if (method === "ui/notifications/size-changed") {
       inside.size = params;
@@ -223,8 +226,8 @@ try {
   const { result: { contents: [{ text: html, mimeType }] } } = await ask("resources/read", { uri });
   check(mimeType === KIND, "the page is a resource");
 
-  const open = async (result, { width = 720, rules = "claude", locale = "en-US" } = {}) => {
-    const setup = { result, html, width, locale, around: `http://localhost:${port}/${rules}` };
+  const open = async (result, { width = 720, rules = "claude", locale = "en-US", isLate = false } = {}) => {
+    const setup = { result, html, width, locale, isLate, around: `http://localhost:${port}/${rules}` };
     const start = Date.now();
     await run(`open_(${JSON.stringify(setup)})`);
     return start;
@@ -248,11 +251,16 @@ try {
   await use("import_file", { file: "step.stl" });
   await visible(await open(await use("show_model")), "a part is visible");
   const [still] = [await settled(), await picture("part")];
-  const { size } = await run("state()");
-  check(size.width === 720 && size.height === 480, `the page tells its size: ${size.width} x ${size.height}`);
+  const isFull = async () => { const { size } = await run("state()"); return size?.width === 720 && size.height === 480; };
+  await until(isFull, "the page tells its size");
+  check(true, "the page tells its size");
   await drag(360, 300, 460);
   check((await settled()) !== still, "the user turns it");
   await picture("part-turned");
+
+  await open(await use("show_model"), { isLate: true });
+  await until(isFull, "the page tells its size when it gets its place late");
+  check(true, "the page tells its size when it gets its place late");
 
   await use("plan_objects");
   const print = await use("show_model", { plan: 1 });
