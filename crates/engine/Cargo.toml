@@ -27,6 +27,9 @@ slicerin-reconstruct.workspace = true
 thiserror.workspace = true
 ttf-parser.workspace = true
 
+[dev-dependencies]
+zip.workspace = true
+
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test.workspace = true
 

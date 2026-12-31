@@ -3,6 +3,7 @@
 mod advice;
 mod documents;
 mod exchange;
+mod failure;
 mod inspection;
 mod modelling;
 mod output;
@@ -11,6 +12,7 @@ mod pictures;
 mod planning;
 mod printability;
 mod selection;
+mod supports;
 mod tools;
 
 pub use advice::{
@@ -27,6 +29,7 @@ pub use exchange::{
     Bytes, ExportModel, ExportedModel, ImportModel, MakePhotoSheet, ModelFormat, NamedFile,
     PHOTO_ADVICE, PhotoSheet, is_drawing, is_photo, is_scan,
 };
+pub use failure::{ExportFailure, FailureCase};
 pub use inspection::{
     DefectGroup, DefectName, InspectObject, Measurements, RepairSummary, SectionObject,
     SectionSummary,
@@ -54,6 +57,9 @@ pub use selection::{
     ClearSelection, CurrentSelection, EditSelection, GetSelection, HoleList, HoleName, HoleSummary,
     ListHoles, Select, SelectionAction, SelectionEdit, SelectionKind, SelectionShape,
     SelectionSummary,
+};
+pub use supports::{
+    ChooseSupports, ListOverhangs, OverhangList, OverhangShape, OverhangSummary, SupportChoice,
 };
 pub use tools::{
     ForgetTool, KeepTool, KeptTool, ListTools, NamedTool, ToolLibrary, ToolList, ToolPlace, UseTool,
@@ -181,6 +187,8 @@ const OPERATIONS: &[Entry] = &[
     entry::<GetSelection>(),
     entry::<ClearSelection>(),
     entry::<EditSelection>(),
+    entry::<ListOverhangs>(),
+    entry::<ChooseSupports>(),
     entry::<EditObject>(),
     entry::<CopyObject>(),
     entry::<CombineObjects>(),
@@ -196,6 +204,7 @@ const OPERATIONS: &[Entry] = &[
     entry::<DrawLayer>(),
     entry::<VerifyPlan>(),
     entry::<WriteGcode>(),
+    entry::<ExportFailure>(),
 ];
 
 /// What an AI model should know before it uses the operations. Each host adds what it does in its
@@ -219,6 +228,17 @@ instead of making steps. Propose them for tops that are almost level but curved,
 steep, flat or very detailed parts. Ask the user first to measure the nozzle and the head (nozzle_length_mm, head_diameter_mm, nozzle_tip_mm and \
 nozzle_cone_deg, in the section machine): with wrong values the head could hit the print. If a diagnostic says that only a part of the \
 top is followed, tell the user what limits it.
+A smaller step is layer_shape \"antialiased\" (Z anti-aliasing): the layers stay flat, and only the beads that nothing covers move by at most half a \
+layer to the surface. Propose it if the user sees steps on a gentle slope of a part that is otherwise steep, tall or detailed, or if the head has too little \
+room for curved layers. With layer_shape \"conformal_antialiased\" the layers are curved and their beads hide the steps that remain: propose it if the top is \
+followed only partly. Beads can only rise if max_layer_height_mm is more than layer_height_mm. Both need a printer whose Z axis moves precisely, and the size of the nozzle tip (nozzle_tip_mm).
+What hangs in the air needs supports. `list_overhangs` finds these surfaces, and `choose_supports` decides for each one, for all or for none; without a \
+choice, the setting supports (in the section process) decides for all. Bridges of up to 30 mm between two sides are \
+left out then (is_bridge), unless support_skip_bridges is off. High and thin supports need support_ties. The support_style \
+\"organic\" makes branches that touch the part less and need less material, best for rounded and detailed parts; \"lines\" is firmer, best for large level \
+areas.
+If planning fails or the program is not safe although the objects and the settings are right, it is a defect of Slicerin: say so, and that \
+it can be exported as a small file for diagnosis.
 To make a part, describe it to yourself with its main dimensions first, and ask the user about those \
 that are missing and matter. Then use `create_object` with a recipe: named parameters for the \
 dimensions that may change, and one step for each feature, with a name that the user would \

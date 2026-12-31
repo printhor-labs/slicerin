@@ -44,6 +44,41 @@ pub fn run(preparation: &Preparation, monitor: &dyn Monitor) -> Result<Program, 
     )
 }
 
+/// The results of a calculation for each number below `count`, with as many threads as processors.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn map<T: Send, E: Send>(
+    count: usize,
+    make: impl Fn(usize) -> Result<T, E> + Sync,
+) -> Result<Vec<T>, E> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let next = AtomicUsize::new(0);
+    let mut found: Vec<(usize, Result<T, E>)> = std::thread::scope(|scope| {
+        let work = || {
+            let numbers = std::iter::repeat_with(|| next.fetch_add(1, Ordering::Relaxed));
+            let numbers = numbers.take_while(|index| *index < count);
+            numbers
+                .map(|index| (index, make(index)))
+                .collect::<Vec<_>>()
+        };
+        let threads: Vec<_> = (0..threads.min(count)).map(|_| scope.spawn(work)).collect();
+        let found = threads.into_iter().map(|thread| match thread.join() {
+            Ok(found) => found,
+            Err(panic) => std::panic::resume_unwind(panic),
+        });
+        found.flatten().collect()
+    });
+    found.sort_unstable_by_key(|(index, _)| *index);
+    found.into_iter().map(|(_, result)| result).collect()
+}
+
+/// The results of a calculation for each number below `count`. There are no threads here.
+#[cfg(target_arch = "wasm32")]
+pub fn map<T, E>(count: usize, make: impl Fn(usize) -> Result<T, E>) -> Result<Vec<T>, E> {
+    (0..count).map(make).collect()
+}
+
 /// Plans all layers with as many threads as processors, while this one puts them in order.
 ///
 /// # References

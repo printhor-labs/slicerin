@@ -33,7 +33,8 @@ pub struct Tool {
 }
 
 /// Operations that this page does in another way, or that need a plan or files.
-const LEFT_OUT: [&str; 10] = [
+const LEFT_OUT: [&str; 11] = [
+    "export_failure",
     "make_photo_sheet",
     "check_photos",
     "save_job",

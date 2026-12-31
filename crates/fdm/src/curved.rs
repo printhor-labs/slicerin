@@ -72,7 +72,10 @@ pub fn prepare(
         Point2::new(middle.x, middle.y)
     });
     let Some(field) = field else {
-        monitor.diagnostic(Diagnostic::new(DiagnosticCode::NothingToFollow, 0, place));
+        // Otherwise the beads may still find something.
+        if !process.layer_shape.is_antialiased() {
+            monitor.diagnostic(Diagnostic::new(DiagnosticCode::NothingToFollow, 0, place));
+        }
         return Ok(None);
     };
     if field.followed() < MOST_OF_IT {
@@ -195,8 +198,22 @@ fn chain(curve: &Curve3, field: &LayerField, tolerance: f64) -> Vec<(Lifted, f64
             });
             lifted.to_vec()
         } else {
-            // A layer is level, and travels only move sideways or up and down.
-            field.lift(Line::new(start, end), from.z, tolerance)
+            // A layer is level, unless its beads follow the surface.
+            let mut lifted = field.lift(Line::new(start, end), from.z.max(to.z), tolerance);
+            if from.z != to.z {
+                let length = start.distance(end);
+                for Lifted { point, factor } in &mut lifted {
+                    let share = Point2::new(point.x, point.y).distance(start) / length;
+                    let flat = from.z + (to.z - from.z) * share;
+                    let above = flat - field.base();
+                    point.z = if above > 0.0 {
+                        field.base() + *factor * above
+                    } else {
+                        flat
+                    };
+                }
+            }
+            lifted
         };
         let skipped = usize::from(!chain.is_empty());
         chain.extend(lifted.into_iter().skip(skipped).map(|lifted| {
@@ -216,7 +233,7 @@ fn bead(work: &Work) -> Option<(Profile, Profile, Role)> {
 }
 
 /// Area of the section of a bead at a share of its length, in mm².
-fn section(engagement: Engagement, share: f64) -> f64 {
+pub fn section(engagement: Engagement, share: f64) -> f64 {
     let Engagement::Deposit { width, height } = engagement else {
         return 0.0;
     };
@@ -228,7 +245,7 @@ fn section(engagement: Engagement, share: f64) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -239,7 +256,7 @@ mod tests {
     use crate::settings::LayerShape;
 
     /// A lens of 30 mm × 24 mm and 6 mm high in the middle, or a box of the same height.
-    fn part(top: impl Fn(f64, f64) -> f64) -> Solid {
+    pub(crate) fn part(top: impl Fn(f64, f64) -> f64) -> Solid {
         let at = |x: i32, y: i32| Point3::new(f64::from(x), f64::from(y), 0.0);
         let up = |p: Point3| Point3::new(p.x, p.y, top(p.x, p.y));
         let mut triangles = Vec::new();
@@ -268,21 +285,25 @@ mod tests {
         solid
     }
 
-    fn dome(x: f64, y: f64) -> f64 {
+    pub(crate) fn dome(x: f64, y: f64) -> f64 {
         6.0 - ((x - 15.0) * (x - 15.0) + (y - 12.0) * (y - 12.0)) / 160.0
     }
 
-    fn settings(layer_shape: LayerShape) -> FdmSettings {
+    pub(crate) fn settings(layer_shape: LayerShape) -> FdmSettings {
         let mut settings = FdmSettings::default();
         settings.process.layer_shape = layer_shape;
         settings.process.skirt_loops = 0;
         settings
     }
 
-    fn planned(solid: &Solid, settings: &FdmSettings) -> Program {
+    pub(crate) fn planned(solid: &Solid, settings: &FdmSettings) -> Program {
         let origin = Point3::new(-50.0, -50.0, 0.0);
         let input = FdmInput {
-            parts: &[FdmPart { solid, origin }],
+            parts: &[FdmPart {
+                solid,
+                origin,
+                supported: None,
+            }],
             tolerance: &Tolerance::default(),
         };
         plan(&input, settings, &()).unwrap()
@@ -290,7 +311,11 @@ mod tests {
 
     /// Distances of the top beads from the surface, for places that are far enough from the sides: the highest bead at
     /// each place of a grid.
-    fn distances(program: &Program) -> Vec<f64> {
+    pub(crate) fn distances(program: &Program) -> Vec<f64> {
+        distances_from(program, &dome)
+    }
+
+    pub(crate) fn distances_from(program: &Program, surface: &dyn Fn(f64, f64) -> f64) -> Vec<f64> {
         let mut tops = vec![f64::MIN; 22 * 16];
         for step in &program.steps {
             let Step::Work(work) = step else { continue };
@@ -300,7 +325,7 @@ mod tests {
                 let (x, y) = (point.x - 50.0 - 4.0, point.y - 50.0 - 4.0);
                 if (0.0..22.0).contains(&x) && (0.0..16.0).contains(&y) {
                     let top = &mut tops[y as usize * 22 + x as usize];
-                    *top = top.max(point.z - dome(x + 4.0, y + 4.0));
+                    *top = top.max(point.z - surface(x + 4.0, y + 4.0));
                 }
             }
         }

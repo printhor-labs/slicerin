@@ -121,6 +121,8 @@ pub enum Role {
     OuterWall,
     /// The outlines inside the visible one.
     InnerWall,
+    /// The parts of walls that are more over the air than over the layer below.
+    Overhang,
     /// The inside of a surface that must be closed, such as the top and the bottom.
     SolidInfill,
     /// The inside of the part, with gaps.

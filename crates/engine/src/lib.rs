@@ -44,22 +44,23 @@ pub use error::{CallError, OperationError, RecipeError};
 pub use job::{JobFile, JobObject};
 pub use operations::{
     AdjustSettings, Alternative, ArrangeBy, ArrangeObjects, Axis, Bytes, ChangeSettings,
-    CheckObject, CheckPhotos, CheckedPhoto, ClearSelection, Combination, CombineObjects,
-    CompareAlternatives, Comparison, CopyObject, CreateDocument, CreateObject, CurrentSelection,
-    CutMark, CutObject, CutSide, CutTool, DefectGroup, DefectName, Deposit, Description,
-    DiagnosticGroup, DiagnosticPlace, Done, DrawLayer, DrawObjects, EdgeList, EdgeSummary,
-    EditObject, EditSelection, Effect, Estimate, ExactFace, ExportModel, ExportedModel, FaceList,
-    FaceName, FaceSummary, ForgetTool, GUIDE, Gcode, GetRecipe, GetSelection, GetSettings,
-    HoleList, HoleName, HoleSummary, ImportModel, InspectObject, KeepTool, KeptTool, LayObject,
-    LegendEntry, ListEdges, ListFaces, ListHoles, ListObjects, ListTools, MadeObject,
-    MakePhotoSheet, Measurements, ModelFormat, NamedFile, NamedTool, Needs, NewPlacement,
-    ObjectList, ObjectSummary, Occurrence, OpenJob, Operation, Orientation, PHOTO_ADVICE,
-    PhotoCheck, PhotoGap, PhotoHint, PhotoLook, PhotoPlace, PhotoSheet, PhotoStep, PhotoVerdict,
-    Picture, PlaceObject, PlanId, PlanObjects, PlanSummary, PreparedPlan, Printability,
-    PrintabilityIssue, PrintabilityName, RecipeResponse, RedoChange, RemoveObject, RenameObject,
-    RepairSummary, Report, SaveJob, SectionObject, SectionSummary, Select, SelectionAction,
-    SelectionEdit, SelectionKind, SelectionShape, SelectionSummary, SettingsResponse, Side,
-    SmallPicture, SplitObject, StepChange, StepSummary, SuggestOrientations, Suggestions,
+    CheckObject, CheckPhotos, CheckedPhoto, ChooseSupports, ClearSelection, Combination,
+    CombineObjects, CompareAlternatives, Comparison, CopyObject, CreateDocument, CreateObject,
+    CurrentSelection, CutMark, CutObject, CutSide, CutTool, DefectGroup, DefectName, Deposit,
+    Description, DiagnosticGroup, DiagnosticPlace, Done, DrawLayer, DrawObjects, EdgeList,
+    EdgeSummary, EditObject, EditSelection, Effect, Estimate, ExactFace, ExportFailure,
+    ExportModel, ExportedModel, FaceList, FaceName, FaceSummary, FailureCase, ForgetTool, GUIDE,
+    Gcode, GetRecipe, GetSelection, GetSettings, HoleList, HoleName, HoleSummary, ImportModel,
+    InspectObject, KeepTool, KeptTool, LayObject, LegendEntry, ListEdges, ListFaces, ListHoles,
+    ListObjects, ListOverhangs, ListTools, MadeObject, MakePhotoSheet, Measurements, ModelFormat,
+    NamedFile, NamedTool, Needs, NewPlacement, ObjectList, ObjectSummary, Occurrence, OpenJob,
+    Operation, Orientation, OverhangList, OverhangShape, OverhangSummary, PHOTO_ADVICE, PhotoCheck,
+    PhotoGap, PhotoHint, PhotoLook, PhotoPlace, PhotoSheet, PhotoStep, PhotoVerdict, Picture,
+    PlaceObject, PlanId, PlanObjects, PlanSummary, PreparedPlan, Printability, PrintabilityIssue,
+    PrintabilityName, RecipeResponse, RedoChange, RemoveObject, RenameObject, RepairSummary,
+    Report, SaveJob, SectionObject, SectionSummary, Select, SelectionAction, SelectionEdit,
+    SelectionKind, SelectionShape, SelectionSummary, SettingsResponse, Side, SmallPicture,
+    SplitObject, StepChange, StepSummary, SuggestOrientations, Suggestions, SupportChoice,
     ToolLibrary, ToolList, ToolPlace, TurnObject, UndoChange, UseTool, VerifyPlan, WriteGcode,
     catalogue, check_looks, is_drawing, is_photo, is_scan, look_at_frame, look_at_photo,
 };
@@ -80,7 +81,7 @@ pub use slicerin_cam::settings::{Controller, InvalidSetting};
 pub use slicerin_cut::{CutProcess, CutSettings, Filled, LaserMachine, SheetSettings};
 pub use slicerin_fdm::{
     Firmware, InfillPattern, LayerShape, MachineSettings, MaterialSettings, PrimeLine,
-    ProcessSettings, Seam,
+    ProcessSettings, Seam, SupportStyle,
 };
 // A host carries the bytes between it and the printer.
 pub use slicerin_gcode::{Outcome, Protocol, RehearsalError, Stream, StreamState};

@@ -5,7 +5,7 @@
 use slicerin_engine::{
     Bytes, ChangeSettings, DiagnosticCode, Firmware, Gcode, ImportModel, InfillPattern,
     InspectObject, LayerShape, ObjectId, OpenJob, PlanObjects, Role, SaveJob, Seam, Session,
-    Settings, WriteGcode,
+    Settings, SupportStyle, WriteGcode,
 };
 use slicerin_gcode::{Command, Move, parse};
 use slicerin_kernel::{Bounds3, Curve};
@@ -164,6 +164,7 @@ fn supports_match_their_golden_file() {
         coarse(settings);
         settings.machine.firmware = Firmware::Klipper;
         settings.process.supports = true;
+        settings.process.support_skip_bridges = false;
         settings.process.brim_width_mm = 2.0;
         settings.process.seam = Seam::Aligned;
         settings.process.infill_pattern = InfillPattern::Gyroid;
@@ -173,6 +174,21 @@ fn supports_match_their_golden_file() {
         include_str!("golden/supports.gcode"),
         &gcode,
     );
+}
+
+/// Branches, which lines hold on to at regular heights.
+#[test]
+fn organic_supports_match_their_golden_file() {
+    let gcode = sliced(GATE, |settings| {
+        coarse(settings);
+        settings.process.supports = true;
+        settings.process.support_skip_bridges = false;
+        settings.process.support_style = SupportStyle::Organic;
+        settings.process.support_ties = true;
+        settings.process.support_tie_height_mm = 2.0;
+    });
+    let text = include_str!("golden/organic.gcode");
+    check("organic.gcode", text, &gcode);
 }
 
 #[test]
@@ -239,6 +255,32 @@ fn curved_layers_match_their_golden_file() {
     check("curved.gcode", include_str!("golden/curved.gcode"), &gcode);
 }
 
+/// The layers of this print are level, and the beads on the steps of the lens follow it.
+#[test]
+fn antialiased_layers_match_their_golden_file() {
+    let gcode = sliced(&lens(), |settings| {
+        coarse(settings);
+        settings.process.layer_shape = LayerShape::Antialiased;
+        settings.process.max_layer_height_mm = 0.42;
+    });
+    let text = include_str!("golden/antialiased.gcode");
+    check("antialiased.gcode", text, &gcode);
+}
+
+/// Curved layers that may not be steep enough for the lens, with beads that hide the steps that are left.
+#[test]
+fn antialiased_curved_layers_match_their_golden_file() {
+    let gcode = sliced(&lens(), |settings| {
+        coarse(settings);
+        settings.process.layer_shape = LayerShape::ConformalAntialiased;
+        settings.process.max_layer_height_mm = 0.42;
+        settings.process.max_layer_slope_deg = 6.0;
+        settings.machine.nozzle_length_mm = 10.0;
+    });
+    let text = include_str!("golden/curved_antialiased.gcode");
+    check("curved_antialiased.gcode", text, &gcode);
+}
+
 /// The margin that `slicerin_fdm::plan` documents: 3 % less, or 1 % more.
 #[test]
 fn dense_parts_get_their_volume() {
@@ -277,12 +319,16 @@ fn supports_and_patterns_get_their_volume() {
     };
     let gcode = sliced(GATE, |settings| {
         settings.process.supports = true;
+        settings.process.support_skip_bridges = false;
         settings.process.support_density = 0.5;
     });
-    // 0.7 mm to each post and beyond the front and the back, and one layer below the bar.
-    let expected = 0.5 * (10.0 - 1.4) * (8.0 + 1.4) * 3.8;
+    // 0.7 mm to each post, and half a bead and two more beads beyond the front and the back. A closed wall of one bead goes
+    // around the lines, and all of it touches the bar.
+    let (width, depth, bead) = (10.0 - 1.4, 8.0 + 2.0 * 1.125, 0.45);
+    let inside = (width - 2.0 * bead) * (depth - 2.0 * bead);
+    let expected = (width * depth - inside + 0.5 * inside) * 4.0;
     let error = deposited(&gcode, Role::Support) / expected - 1.0;
-    assert!(error.abs() < 0.15, "{error}");
+    assert!(error.abs() < 0.05, "{error}");
 
     // The inside of a cube of 20 mm, without walls and 9 layers without gaps.
     for (pattern, directions) in [

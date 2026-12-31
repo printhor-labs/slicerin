@@ -228,6 +228,8 @@ impl Diagnostic {
             | DiagnosticCode::HiddenSurface
             | DiagnosticCode::UnfinishedSurface
             | DiagnosticCode::WeakHold
+            | DiagnosticCode::OnlySinking
+            | DiagnosticCode::LooseSupport
             | DiagnosticCode::PartlyFollowed => Severity::Warning,
         }
     }
@@ -276,6 +278,10 @@ pub enum DiagnosticCode {
     NothingToFollow,
     /// The layers follow only a part of the top.
     PartlyFollowed,
+    /// The beads that follow the surface cannot rise.
+    OnlySinking,
+    /// A support had nothing to stand on, so it was left out from there up.
+    LooseSupport,
 }
 
 impl DiagnosticCode {
@@ -360,8 +366,16 @@ impl DiagnosticCode {
                 "A part of the top keeps its steps, because the layers would be too thin, too thick or too steep there, or \
                  would rise into the print head beside the nozzle."
             }
+            Self::OnlySinking => {
+                "The highest bead that the settings allow is not higher than a layer. So the beads on a slope only go down \
+                 to the surface, never up, and about half of each step stays."
+            }
+            Self::LooseSupport => {
+                "Nothing is below this support, neither the bed nor the part nor a wider piece of the support, so its beads would \
+                 be laid in the air. It was left out from here up, and what it should hold up hangs."
+            }
             Self::NothingToFollow => {
-                "Curved layers help where the top of the part is almost level but not flat. This part has no such \
+                "Following the surface helps where the top of the part is almost level but not flat. This part has no such \
                  surface that is large enough, or its slope is more than the head allows, so its layers are flat."
             }
         }
@@ -415,8 +429,16 @@ impl DiagnosticCode {
                 "Measure how far the nozzle comes out below the head and how wide the head is, and put both into the \
                  settings of the printer: the usual values are careful. Thinner and thicker layers also help.",
             ),
+            Self::OnlySinking => Some(
+                "Make the largest layer height at least half more than the layer height, or use thinner layers. A bead can \
+                 be at most as high as wide.",
+            ),
+            Self::LooseSupport => Some(
+                "Look at this place in the preview. Turn the part, try the other form of supports, or make the distance between \
+                 the supports and the sides of the part smaller.",
+            ),
             Self::NothingToFollow => Some(
-                "Nothing has to be done. Turn the part or allow more slope to get curved layers.",
+                "Nothing has to be done. Turn the part or allow more slope if the print should follow its surface.",
             ),
         }
     }
@@ -455,8 +477,10 @@ impl fmt::Display for DiagnosticCode {
             Self::UnfinishedSurface => "the finisher does not reach a part of the surface",
             Self::WeakHold => "the part hardly touches what holds it",
             Self::PartlyFollowed => "the layers follow only a part of the top",
+            Self::OnlySinking => "the beads can only sink to the surface, not rise to it",
+            Self::LooseSupport => "a support had nothing to stand on, so it was cut off",
             Self::NothingToFollow => {
-                "flat layers are as good for this part, so they are not curved"
+                "flat layers are as good for this part, so the print does not follow its surface"
             }
         })
     }

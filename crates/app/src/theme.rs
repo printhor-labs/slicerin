@@ -36,6 +36,12 @@ pub const ACCENT: Color32 = Color32::from_rgb(0xf7, 0xb5, 0x4b);
 pub const ACCENT_STRONG: Color32 = Color32::from_rgb(0xff, 0xc6, 0x6b);
 /// What is selected of a part, in the scene.
 pub const SELECTED: Color32 = Color32::from_rgb(0x5c, 0xc8, 0xf5);
+/// What hangs in the air, in the scene.
+pub const OVERHANG: Color32 = Color32::from_rgb(0xff, 0x4d, 0x4d);
+/// What hangs in the air and gets supports.
+pub const SUPPORTED: Color32 = Color32::from_rgb(0x4a, 0xd0, 0x7d);
+/// What hangs in the air but is held at both ends, so it needs no supports.
+pub const BRIDGE: Color32 = Color32::from_rgb(0xa9, 0x8b, 0xff);
 /// Where a part is going to be cut.
 pub const CUT: Color32 = Color32::from_rgb(0xff, 0x5d, 0x8f);
 /// Behind what is selected.
@@ -58,7 +64,7 @@ pub const AXES: [Color32; 3] = [
 ];
 /// The kinds of movement, in the order of [`Preview`](slicerin_engine::Preview): the roles
 /// and then the travels.
-pub const KINDS: [Color32; 17] = [
+pub const KINDS: [Color32; 18] = [
     Color32::from_rgb(0xf7, 0xb5, 0x4b),
     Color32::from_rgb(0x9b, 0xc5, 0xff),
     Color32::from_rgb(0x61, 0xd8, 0x8e),
@@ -68,6 +74,7 @@ pub const KINDS: [Color32; 17] = [
     Color32::from_rgb(0xb8, 0xae, 0x8a),
     Color32::from_rgb(0x3f, 0x9e, 0xb5),
     Color32::from_rgb(0xc9, 0x7b, 0x52),
+    OVERHANG,
     // Cuts, engravings and lines of a laser.
     Color32::from_rgb(0xff, 0x6b, 0x4a),
     Color32::from_rgb(0xa9, 0x8b, 0xff),
@@ -185,11 +192,16 @@ pub fn number(
     field: egui::DragValue<'_>,
 ) -> egui::Response {
     let size = [width, ui.spacing().interact_size.y];
-    if !is_touched(ui) {
-        return ui.add_sized(size, field.speed(speed));
+    let is_touched = is_touched(ui);
+    let speed = if is_touched { 0.0 } else { speed };
+    let response = ui.add_sized(size, field.speed(speed));
+    if response.clicked() {
+        // `egui` only makes it a field for text the next time that it is drawn. Until then nothing asks for the keyboard
+        // of a phone, and the browser closes it, so it is drawn again at once.
+        ui.ctx()
+            .request_discard("a number becomes a field for text");
     }
-    let response = ui.add_sized(size, field.speed(0.0));
-    if response.dragged() {
+    if is_touched && response.dragged() {
         let along = egui::vec2(0.0, response.drag_delta().y);
         ui.scroll_with_delta_animation(along, egui::style::ScrollAnimation::none());
     }

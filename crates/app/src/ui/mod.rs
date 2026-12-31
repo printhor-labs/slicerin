@@ -1,6 +1,7 @@
 //! The panels around the scene.
 
 pub mod chat;
+mod form;
 mod help;
 mod model;
 mod photos;
@@ -10,6 +11,7 @@ pub mod saved;
 pub mod selection;
 mod settings;
 mod shapes;
+mod supports;
 pub mod tools;
 mod walk;
 
@@ -129,6 +131,56 @@ impl Room {
             Self::Wide
         }
     }
+
+    /// The one that the page has now.
+    pub fn current(ctx: &egui::Context) -> Self {
+        let chosen = ctx.data(|data| data.get_temp::<(Self, f32)>(egui::Id::NULL));
+        chosen.map_or_else(|| Self::of(ctx.content_rect().size()), |(room, _)| room)
+    }
+
+    /// Chooses the one for the page. The keyboard of a tablet takes half of the height, but the controls stay where they
+    /// are while the user writes: another layout would draw the field somewhere else, and it would lose the focus.
+    pub fn choose(ctx: &egui::Context, size: egui::Vec2, is_typing: bool) -> Self {
+        ctx.data_mut(|data| {
+            let before = data.get_temp::<(Self, f32)>(egui::Id::NULL);
+            let kept = before.filter(|(_, width)| is_typing && *width == size.x);
+            let room = kept.map_or_else(|| Self::of(size), |(room, _)| room);
+            data.insert_temp(egui::Id::NULL, (room, size.x));
+            room
+        })
+    }
+}
+
+/// The usual button to copy something: two sheets, one over the other.
+pub fn copy_button(ui: &mut Ui) -> egui::Response {
+    let side = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr("Copy")));
+    let is_active = response.hovered() || response.has_focus();
+    let painter = ui.painter();
+    if is_active {
+        painter.rect_filled(rect, 6.0, theme::SURFACE_3);
+    }
+    let color = if is_active { theme::TEXT } else { theme::MUTED };
+    let stroke = egui::Stroke::new(1.5, color);
+    let sheet = |shift: f32| {
+        let center = rect.center() + egui::Vec2::splat(shift);
+        egui::Rect::from_center_size(center, vec2(9.0, 11.0))
+    };
+    // Only what the front one leaves of the back one: its upper left corner.
+    let back = sheet(-2.0);
+    let corner = [
+        back.left_bottom() + vec2(1.0, -2.0),
+        back.left_bottom() + vec2(0.0, -3.0),
+        back.left_top() + vec2(0.0, 1.5),
+        back.left_top() + vec2(1.5, 0.0),
+        back.right_top() + vec2(-3.0, 0.0),
+        back.right_top() + vec2(-2.0, 1.0),
+    ];
+    painter.add(egui::Shape::line(corner.to_vec(), stroke));
+    painter.rect_stroke(sheet(2.0), 2.0, stroke, egui::StrokeKind::Middle);
+    response
 }
 
 /// The step of a page on a phone: a number above a name.

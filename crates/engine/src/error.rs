@@ -168,6 +168,9 @@ pub enum OperationError {
     /// The file could not be written.
     #[error("the file cannot be written: {0}")]
     Export(String),
+    /// There is no failure to export.
+    #[error("nothing is wrong with these objects: their G-code can be written")]
+    NoFailure,
     /// There is nothing to plan.
     #[error("the document has no objects")]
     NoObjects,
@@ -275,6 +278,9 @@ pub enum OperationError {
     /// The place does not have what should be selected.
     #[error("there is no {0} at this place: choose another point or another kind of selection")]
     NothingSelected(&'static str),
+    /// The place does not hang in the air.
+    #[error("there is no overhang at this place; `list_overhangs` shows which there are")]
+    NoOverhang,
     /// Neither a surface nor faces go around at the place.
     #[error(
         "nothing goes around the object here: a ring is the wall of a hole, the side of a pin, or the sides of an object one after another. Click next to an edge that the ring should cross"

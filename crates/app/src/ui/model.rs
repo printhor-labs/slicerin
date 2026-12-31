@@ -7,10 +7,12 @@ use std::f64::consts::PI;
 use eframe::egui::{self, Button, DragValue, RichText, Ui};
 use slicerin_engine::{ArrangeBy, DefectName, ModelFormat, ObjectId, Placement, Rotation3, Vec3};
 
+use super::form::{self, Number};
 use super::help::muted;
 use super::photos::{Cameras, PhotosCard};
 use super::selection::{CutCard, SelectionCard, scope};
 use super::settings::tidy;
+use super::supports::SupportCard;
 use super::{Room, card, fact, shapes, warning};
 use crate::host::Frame;
 use crate::language::tr;
@@ -29,6 +31,7 @@ pub struct ModelPage {
     photos: PhotosCard,
     selection: SelectionCard,
     cut: CutCard,
+    supports: SupportCard,
 }
 
 /// What the user wants from the page.
@@ -57,6 +60,7 @@ impl Default for ModelPage {
             photos: PhotosCard::default(),
             selection: SelectionCard::default(),
             cut: CutCard::default(),
+            supports: SupportCard::default(),
         }
     }
 }
@@ -123,16 +127,21 @@ impl ModelPage {
             self.draft = None;
             self.name = None;
             view.cutting = None;
+            view.is_supporting = false;
             ui.ctx().request_repaint();
             return request;
         }
         // Three contexts: a cut, a detail of the part, or the whole part. The page only shows what can be done there.
+        if Room::current(ui.ctx()) != Room::Wide {
+            card(ui, "What a click selects", |ui| scope(ui, studio, view));
+        }
         if view.cutting.is_some() {
             self.cut.show(ui, studio, &part, view);
             return request;
         }
-        if Room::of(ui.ctx().content_rect().size()) != Room::Wide {
-            card(ui, "What a click selects", |ui| scope(ui, studio, view));
+        if view.is_supporting {
+            self.supports.show(ui, studio, &part, view);
+            return request;
         }
         if SelectionCard::is_open(studio, view) {
             self.selection.show(ui, studio, &part, view);
@@ -149,9 +158,6 @@ impl ModelPage {
             ui.scope(|ui| describe(ui, &part));
             ui.horizontal_wrapped(|ui| {
                 let one = Some(part.summary.object);
-                if ui.button(tr("Cut…")).clicked() {
-                    self.cut.start(&part, view);
-                }
                 if let Some(file) = export(ui, studio, one) {
                     request = Some(file);
                 }
@@ -195,23 +201,26 @@ impl ModelPage {
         let before = part.summary.placement;
         let mut after = self.draft.unwrap_or(before);
         let is_done = Cell::new(false);
-        let edit = |ui: &mut Ui, name: &str, value: &mut f64, speed: f64, unit: &str| {
-            let widget = DragValue::new(value)
-                .max_decimals(3)
-                .custom_formatter(|value, _| tidy(value).to_string())
-                .update_while_editing(false)
-                .suffix(unit.to_owned());
-            let label = ui.label(RichText::new(tr(name)).color(theme::MUTED));
-            let response = theme::number(ui, 82.0, speed, widget).labelled_by(label.id);
+        let note = |response: &egui::Response| {
             let has_ended = response.changed() && !response.dragged() || response.drag_stopped();
             is_done.set(is_done.get() || has_ended);
+        };
+        let edit = |ui: &mut Ui, name: &str, value: &mut f64, speed: f64, unit: &'static str| {
+            let number = Number {
+                is_live: false,
+                ..Number::new(value, unit, speed)
+            };
+            let response = form::number(ui, name, number);
+            note(&response);
             response.changed()
         };
-        ui.horizontal(|ui| {
-            let [x, y] = &mut after.offset_mm;
-            edit(ui, "X", x, 0.2, " mm");
-            edit(ui, "Y", y, 0.2, " mm");
+        let [x, y] = after.offset_mm.each_mut().map(|value| Number {
+            is_live: false,
+            ..Number::new(value, " mm", 0.2)
         });
+        for answer in form::numbers(ui, [("X", true, x), ("Y", true, y)]) {
+            note(&answer);
+        }
         let text = "From the middle of the bed. You can also drag the part.";
         ui.label(RichText::new(tr(text)).small().color(theme::MUTED));
         ui.horizontal(|ui| {

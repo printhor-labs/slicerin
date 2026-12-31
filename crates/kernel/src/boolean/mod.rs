@@ -71,8 +71,8 @@ pub struct Measured {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoteKind {
     /// Two curves that touch or almost coincide have no well-defined intersection,
-    /// so a small gap remains between them. It is measured, and the limit is the largest one
-    /// that a loop may have.
+    /// so there is a small gap between them. A short side closes it if it is wider than the `chord` tolerance. It is
+    /// measured, and the limit is the largest one that a loop may have.
     LooseJoint,
     /// Two curves were cut where they seem to cross, but it could not be proven that
     /// they cross there exactly once. They are almost parallel, or one of them turns

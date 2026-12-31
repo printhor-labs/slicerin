@@ -547,3 +547,54 @@ fn a_door_down_to_the_ground_in_front_is_found() {
     assert_eq!((filled.shells(), filled.defects()), (1, vec![]));
     assert_close!(filled.volume(), house.volume() + 408.0, 1.0);
 }
+
+#[test]
+fn overhangs_are_found_one_by_one() {
+    // A table with two tops on one leg: the lower one is a wedge that leans 45° at one side.
+    let leg = block([-2.0, -2.0, 0.0], [2.0, 2.0, 20.0]);
+    let top = block([-10.0, -10.0, 20.0], [10.0, 10.0, 22.0]);
+    let shelf = block([1.0, -2.0, 8.0], [8.0, 2.0, 10.0]);
+    let table = leg.union(&top, &tolerance()).unwrap();
+    let table = table.union(&shelf, &tolerance()).unwrap();
+    let found = table.overhangs(0.8, 0.01);
+    // What lies on the bed is none.
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_close!(found[0].area, 400.0 - 16.0, 1e-9);
+    assert_close!(found[1].area, 6.0 * 4.0, 1e-9);
+    for overhang in &found {
+        assert!(overhang.is_near(&table, overhang.point, 1e-6));
+    }
+    assert!(!found[0].is_near(&table, found[1].point, 1.0));
+    assert!(!found[1].is_near(&table, Point3::new(5.0, 0.0, 10.0), 1.0));
+}
+
+#[test]
+fn only_what_leans_enough_hangs() {
+    // The side of a cone that becomes wider leans by atan(5 / 5) = 45°.
+    let cone = Solid::cone(5.0, 10.0, 5.0, &tolerance()).unwrap();
+    assert_eq!(cone.overhangs(44_f64.to_radians(), 0.01).len(), 1);
+    assert_eq!(cone.overhangs(46_f64.to_radians(), 0.01).len(), 0);
+}
+
+#[test]
+fn a_bridge_is_held_at_both_ends() {
+    // A table on two walls, with a top that reaches beyond them on one side only in the second case.
+    let wall = |x: f64| block([x, 0.0, 0.0], [x + 2.0, 20.0, 10.0]);
+    let table = |end: f64| {
+        let top = block([0.0, 0.0, 10.0], [end, 20.0, 12.0]);
+        let walls = wall(0.0).union(&wall(14.0), &tolerance()).unwrap();
+        walls.union(&top, &tolerance()).unwrap()
+    };
+    let found = table(16.0).overhangs(0.8, 0.01);
+    assert_eq!(found.len(), 1);
+    assert_close!(found[0].span.unwrap(), 12.0, 1e-9);
+    let found = table(22.0).overhangs(0.8, 0.01);
+    let spans: Vec<_> = found.iter().map(|overhang| overhang.span).collect();
+    assert_eq!(found.len(), 2);
+    assert!(spans[0].is_some() && spans[1].is_none(), "{spans:?}");
+    // A top on one leg is held nowhere at its sides.
+    let leg = block([-2.0, -2.0, 0.0], [2.0, 2.0, 20.0]);
+    let top = block([-10.0, -10.0, 20.0], [10.0, 10.0, 22.0]);
+    let found = leg.union(&top, &tolerance()).unwrap().overhangs(0.8, 0.01);
+    assert_eq!(found[0].span, None);
+}

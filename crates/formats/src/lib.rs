@@ -3,6 +3,7 @@
 //! Files come from anywhere, so every reader treats them as untrusted: it never panics,
 //! checks the size before using memory, and says where the problem is.
 
+pub mod archive;
 pub mod drawing;
 pub mod dxf;
 pub mod photo;

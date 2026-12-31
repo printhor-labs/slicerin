@@ -449,7 +449,7 @@ fn a_result_is_discarded_and_made_again() {
 }
 
 #[test]
-fn the_real_model_takes_the_place_of_the_layers_below() {
+fn the_real_model_leaves_the_choice_of_the_layers_to_the_user() {
     let mut user = follow();
     user.click("Whole layers");
     user.write("Layer", "7");
@@ -457,13 +457,18 @@ fn the_real_model_takes_the_place_of_the_layers_below() {
         let scene = user.harness.get_by_label("Scene of the machine");
         scene.accesskit_node().description().unwrap()
     };
-    assert_eq!(scene(&user), "layers 1 to 7 of 24");
-    user.click("Real model below");
-    assert_eq!(scene(&user), "layers 7 to 7 of 24");
-    user.click("Path");
-    assert_eq!(scene(&user), "layers 7 to 7 of 24");
-    user.click("Real model below");
-    assert_eq!(scene(&user), "layers 1 to 7 of 24");
+    let (all, one) = ("layers 1 to 7 of 24", "layers 7 to 7 of 24");
+    for mode in ["Whole layers", "Path"] {
+        user.click(mode);
+        for _ in 0..2 {
+            assert_eq!(scene(&user), all);
+            user.click("Only this one");
+            assert_eq!(scene(&user), one);
+            user.click("Only this one");
+            // The same with the model, and then without it again.
+            user.click("Real model below");
+        }
+    }
 }
 
 #[test]
@@ -1307,6 +1312,48 @@ fn a_part_lies_on_the_face_that_was_clicked() {
     user.harness.run();
     assert!(user.sees("40.00 × 10.00 × 20.00 mm"));
     assert!(!user.sees("Click the face"));
+}
+
+#[test]
+fn the_keyboard_and_other_tools_leave_laying_on_a_face() {
+    let mut user = User::new();
+    user.open(&[("plate.stl", PLATE)]);
+    for key in [Key::Enter, Key::Escape] {
+        user.click("Lay on a face");
+        assert!(user.sees("Click the face"));
+        user.harness.key_press(key);
+        user.harness.run();
+        assert!(!user.sees("Click the face"), "{key:?}");
+        assert!(user.sees("Orientation"), "{key:?}");
+        assert!(user.asked.borrow().jobs.is_empty());
+    }
+    for tool in ["Hole", "Cut", "Whole part"] {
+        user.click("Whole part");
+        user.click("Lay on a face");
+        user.click(tool);
+        assert!(!user.sees("Click the face"), "{tool}");
+    }
+}
+
+/// The tool that cuts is one of those over the scene, and works like them.
+#[test]
+fn the_cut_is_beside_the_other_tools() {
+    let mut user = User::new();
+    user.open(&[("plate.stl", PLATE)]);
+    let place = |user: &User, name: &str| user.harness.get_by_label(name).rect();
+    assert_eq!(
+        place(&user, "Cut").center().y,
+        place(&user, "Loop").center().y
+    );
+    assert!(place(&user, "Cut").left() > place(&user, "Loop").right());
+    user.click("Hole");
+    user.click("Cut");
+    assert!(user.sees("Cut plate.stl") && !user.sees("List the holes"));
+    user.click("Hole");
+    assert!(!user.sees("Cut plate.stl") && user.sees("List the holes"));
+    user.click("Cut");
+    user.click("Whole part");
+    assert!(!user.sees("Cut plate.stl") && user.sees("Orientation"));
 }
 
 #[test]
@@ -2813,12 +2860,12 @@ fn click_scene(user: &mut User, at: eframe::egui::Pos2) {
 fn the_page_only_shows_what_can_be_done_with_the_selection() {
     let mut user = User::new();
     user.open(&[("step.stl", STEP)]);
-    assert!(user.sees("Orientation") && user.sees("Cut…"));
+    assert!(user.sees("Orientation"));
     user.click("Top");
     user.click("Surface");
     assert!(user.sees("Click a surface."));
     // The page is not about the whole part any more.
-    assert!(!user.sees("Orientation") && !user.sees("Cut…"));
+    assert!(!user.sees("Orientation"));
     let at = middle(&user);
     click_scene(&mut user, at + vec2(-30.0, 0.0));
     assert!(user.sees("Surface of step.stl"));
@@ -2885,14 +2932,14 @@ fn holes_are_filled_and_get_a_part_that_fits() {
 fn a_part_is_cut_with_a_plane_and_a_box() {
     let mut user = User::new();
     user.open(&[("plate.stl", PLATE)]);
-    user.click("Cut…");
+    user.click("Cut");
     assert!(user.sees("Cut plate.stl") && !user.sees("Orientation"));
     reach(&mut user, "With a box");
     assert!(user.sees("The inside"));
     reach(&mut user, "Do not cut");
     assert!(user.sees("Orientation"));
 
-    user.click("Cut…");
+    user.click("Cut");
     reach(&mut user, "Cut here");
     assert!(user.sees("The part is cut. You can undo it."));
     assert!(user.sees("2 parts on the bed") && user.sees("Orientation"));
@@ -2904,7 +2951,7 @@ fn a_cut_is_moved_in_the_scene_along_one_axis() {
     user.click("Box");
     user.click("Fit");
     user.click("Front");
-    user.click("Cut…");
+    user.click("Cut");
     let value = |user: &User, name: &str| {
         let role = eframe::egui::accesskit::Role::SpinButton;
         let field = user.harness.get_by_role_and_label(role, name);
@@ -2921,11 +2968,12 @@ fn a_cut_is_moved_in_the_scene_along_one_axis() {
         user.harness.drop_at(start + by);
         user.harness.run();
     };
-    assert_eq!([value(&user, "X"), value(&user, "Z")], [10.0, 10.0]);
+    // The height is that of the middle of a layer.
+    assert_eq!([value(&user, "X"), value(&user, "Z")], [10.0, 10.1]);
     // The arrow to the right.
     drag(&mut user, vec2(50.0, 0.0), vec2(60.0, 40.0));
     let moved = value(&user, "X");
-    assert!(moved > 10.5 && value(&user, "Z") == 10.0, "{moved}");
+    assert!(moved > 10.5 && value(&user, "Z") == 10.1, "{moved}");
     // Only up and down, also at the middle.
     reach(&mut user, "Only Z");
     drag(&mut user, vec2(60.0, 0.0), vec2(60.0, 40.0));
@@ -2945,16 +2993,237 @@ fn the_tools_for_selecting_fit_on_a_phone() {
     for (width, height) in [(360.0, 560.0), (780.0, 340.0)] {
         let mut user = phone(width, height);
         user.open(&[("plate.stl", PLATE)]);
-        for label in ["Whole part", "Hole", "Surface", "Ring", "Loop", "Cut…"] {
+        for label in ["Whole part", "Hole", "Surface", "Ring", "Loop", "Cut"] {
             user.harness.get_by_label(label).scroll_to_me();
             user.harness.run();
             assert_reachable(&user, label);
         }
-        reach(&mut user, "Cut…");
+        reach(&mut user, "Cut");
         for label in ["With a box", "Only X", "Cut here", "Do not cut"] {
             user.harness.get_by_label(label).scroll_to_me();
             user.harness.run();
             assert_reachable(&user, label);
+        }
+    }
+}
+
+/// Whether the browser would keep the keyboard of a phone open. It closes as soon as no field asks for text.
+fn asks_for_text(user: &User) -> bool {
+    user.harness.output().platform_output.ime.is_some()
+}
+
+/// The keyboard of a phone takes half of the screen while it opens. If the field leaves the screen even for one frame,
+/// it closes again.
+#[test]
+fn the_keyboard_of_a_phone_stays_open() {
+    use eframe::egui::accesskit::Role;
+    for (width, height, keyboard) in [
+        (360.0, 560.0, 260.0),
+        (390.0, 660.0, 300.0),
+        (780.0, 340.0, 180.0),
+        // A tablet on its side.
+        (1024.0, 700.0, 340.0),
+    ] {
+        for (page, field, role) in [
+            ("Model", "Name", Role::TextInput),
+            ("Model", "Scale", Role::SpinButton),
+            ("Model", "Turn by", Role::SpinButton),
+            ("Process", "Layer height", Role::SpinButton),
+            ("Machine", "Head diameter", Role::SpinButton),
+        ] {
+            let mut user = phone(width, height);
+            user.open(&[("step.stl", STEP)]);
+            let tab = user.harness.get_by_role_and_label(Role::Button, page);
+            tab.click();
+            user.harness.run();
+            let node = user.harness.get_by_role_and_label(role, field);
+            node.scroll_to_me();
+            user.harness.run();
+            user.harness.get_by_role_and_label(role, field).click();
+            let context = format!("{field} at {width} × {height}");
+            // It has to ask in the same frame, or an iPhone does not open the keyboard.
+            user.harness.step();
+            assert!(asks_for_text(&user), "{context}: at once");
+            for hidden in [0.4, 0.8, 1.0, 1.0, 1.0, 1.0] {
+                user.harness
+                    .set_size(vec2(width, height - keyboard * hidden));
+                user.harness.step();
+                assert!(asks_for_text(&user), "{context}: {hidden} of the keyboard");
+            }
+        }
+    }
+}
+
+/// Slices a part whose skirt leaves the bed.
+fn fail_to_slice(user: &mut User) {
+    user.open(&[("step.stl", STEP)]);
+    let width = Settings::default().work_space().width;
+    user.write("X", &format!("{}", width / 2.0 - 7.0));
+    user.harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    user.harness.run();
+    user.work();
+    assert!(user.sees("not safe"));
+}
+
+#[test]
+fn a_failure_is_exported_for_diagnosis() {
+    let mut user = User::new();
+    user.open(&[("bad.stl", b"solid nothing")]);
+    // Not every error is one of slicing, but all can be copied.
+    assert!(user.harness.query_by_label("Copy").is_some());
+    assert!(!user.sees("Export for diagnostics"));
+    fail_to_slice(&mut user);
+    let [copy, export] =
+        ["Copy", "Export for diagnostics"].map(|name| user.harness.get_by_label(name).rect());
+    assert!(
+        (copy.center().y - export.center().y).abs() < 1.0,
+        "{copy} {export}"
+    );
+    user.click("Export for diagnostics");
+    assert!(user.sees("Looking for the smallest piece"));
+    user.work();
+    assert!(user.sees("The case is saved"));
+    assert!(!user.sees("Export for diagnostics"));
+    let saved = user.asked.borrow().saved.clone();
+    let (name, content) = saved.last().unwrap();
+    assert!(
+        name == "step-failure.zip" && content.starts_with(b"PK"),
+        "{name}"
+    );
+}
+
+#[test]
+fn an_error_fits_on_a_phone() {
+    for (width, height) in [(360.0, 560.0), (780.0, 340.0)] {
+        let mut user = User::new();
+        fail_to_slice(&mut user);
+        user.asked.borrow_mut().has_camera = true;
+        user.harness.set_size(vec2(width, height));
+        user.harness.run();
+        assert_reachable(&user, "Copy");
+        assert_reachable(&user, "Export for diagnostics");
+    }
+}
+
+#[test]
+fn hidden_warnings_and_notes_stay_hidden() {
+    use eframe::egui::accesskit::Toggled;
+    let (mut user, mut kept) = (User::new(), Kept::default());
+    let slice = |user: &mut User| {
+        user.harness
+            .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+        user.harness.run();
+        user.finish_job();
+        user.click("Path");
+        user.click("Whole layers");
+    };
+    let is_on = |user: &User, name: &str| {
+        let toggled = user.harness.get_by_label(name).accesskit_node().toggled();
+        toggled == Some(Toggled::True)
+    };
+    user.open(&[("step.stl", STEP)]);
+    slice(&mut user);
+    let shown: Vec<&str> = ["Show the warnings", "Show the notes"]
+        .into_iter()
+        .filter(|name| user.harness.query_by_label(name).is_some())
+        .collect();
+    assert!(!shown.is_empty());
+    for name in &shown {
+        assert!(is_on(&user, name));
+        reach(&mut user, name);
+        assert!(!is_on(&user, name));
+    }
+    // Neither the next result nor the next visit shows them again.
+    user.click("Discard result");
+    slice(&mut user);
+    assert!(shown.iter().all(|name| !is_on(&user, name)));
+    user.comes_back(&mut kept);
+    user.open(&[("step.stl", STEP)]);
+    slice(&mut user);
+    assert!(shown.iter().all(|name| !is_on(&user, name)));
+}
+
+/// A leg with a top on both sides of it.
+fn table() -> serde_json::Value {
+    let part = |name: &str, size: [f64; 3], at: [f64; 3]| {
+        serde_json::json!({ "name": name, "do": { "add": {
+            "shape": { "box": { "size_mm": size } }, "at_mm": at,
+        } } })
+    };
+    serde_json::json!({ "name": "table", "recipe": { "steps": [
+        part("leg", [6.0, 20.0, 10.0], [0.0; 3]),
+        part("left", [10.0, 20.0, 2.0], [-8.0, 0.0, 8.0]),
+        part("right", [14.0, 20.0, 2.0], [10.0, 0.0, 8.0]),
+    ] } })
+}
+
+#[test]
+fn overhangs_get_supports_one_by_one() {
+    let mut user = User::new();
+    user.click("Assistant");
+    let made = user.assistant_asks("create_object", table());
+    assert!(matches!(made, Some(Ok(_))), "{made:?}");
+    user.click("Supports");
+    let [large, small] = ["1. 280.0 mm², 8.0 mm", "2. 200.0 mm², 8.0 mm"];
+    assert!(user.sees("No overhang gets supports."));
+    let chosen = |user: &User| {
+        [large, small].map(|label| {
+            let role = eframe::egui::accesskit::Role::CheckBox;
+            let row = user.harness.get_by_role_and_label(role, label);
+            row.accesskit_node().toggled() == Some(eframe::egui::accesskit::Toggled::True)
+        })
+    };
+    assert_eq!(chosen(&user), [false, false]);
+    user.click(large);
+    assert_eq!(chosen(&user), [true, false]);
+    user.click(small);
+    assert_eq!(chosen(&user), [true, true]);
+    user.click(large);
+    assert_eq!(chosen(&user), [false, true]);
+    user.click("Mark all");
+    assert_eq!(chosen(&user), [true, true]);
+    user.click("Clear all");
+    assert_eq!(chosen(&user), [false, false]);
+    user.click(small);
+    user.click("Organic");
+    // Escape says that the user is done.
+    user.harness.key_press(Key::Escape);
+    user.harness.run();
+    assert!(!user.sees("Mark all"));
+
+    user.harness
+        .key_press_modifiers(Modifiers::COMMAND, Key::Enter);
+    user.harness.run();
+    user.finish_job();
+    user.click("Save job");
+    let job: JobFile = serde_json::from_str(&user.saved().1).unwrap();
+    assert_eq!(job.objects[0].supports.as_ref().map(Vec::len), Some(1));
+    let style = serde_json::to_value(job.settings.process.support_style).unwrap();
+    assert_eq!(style, "organic");
+}
+
+/// The cards of the tools stay inside of a phone, and long numbers do not push anything away.
+#[test]
+fn the_tools_fit_on_a_phone_with_few_decimals() {
+    let mut user = phone(360.0, 560.0);
+    user.open(&[("step.stl", STEP)]);
+    for tool in ["Supports", "Cut"] {
+        reach(&mut user, tool);
+        let fields = user.harness.root().children_recursive();
+        for field in fields.filter(|node| {
+            node.accesskit_node().is_text_input() || node.accesskit_node().numeric_value().is_some()
+        }) {
+            let bounds = field.rect();
+            assert!(
+                bounds.right() <= 360.5 && bounds.left() >= -0.5,
+                "{tool}: {bounds:?}"
+            );
+            let text = field.accesskit_node().value().unwrap_or_default();
+            let decimals = text.split_once('.').map_or(0, |(_, all)| {
+                all.chars().take_while(char::is_ascii_digit).count()
+            });
+            assert!(decimals <= 3, "{tool}: {text}");
         }
     }
 }

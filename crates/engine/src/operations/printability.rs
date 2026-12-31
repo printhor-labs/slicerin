@@ -193,16 +193,25 @@ impl Operation for CheckObject {
                 let touching = settings.process.first_layer_height_mm / 2.0;
                 let stand = Orientation::measure(solid, -Vec3::Z, limit, touching);
                 let size = measured.size_mm;
+                let hanging = if placed.supports.is_some() {
+                    let shapes = session.overhangs(object)?;
+                    let without = shapes.iter().filter(|shape| !shape.summary.is_supported);
+                    without.map(|shape| shape.summary.area_mm2).sum()
+                } else if settings.process.supports {
+                    0.0
+                } else {
+                    stand.overhang
+                };
                 // A few overhanging triangles of a small hole do no harm.
-                if !settings.process.supports && stand.overhang > 10.0 * width * width {
+                if hanging > 10.0 * width * width {
                     add(
                         Name::Overhang,
-                        Some(stand.overhang),
+                        Some(hanging),
                         None,
                         format!(
                             "{:.0} mm² hang in the air. Small bridges may work. Otherwise turn it \
-                     (suggest_orientations), switch supports on, or change the form.",
-                            stand.overhang
+                     (suggest_orientations), choose supports for it (choose_supports), or change the form.",
+                            hanging
                         ),
                     );
                 }

@@ -133,7 +133,7 @@ pub struct BeadOptions {
     pub speeds: [f32; 2],
     /// Whether movements without material are visible.
     pub travels: bool,
-    /// Whether the parts are there in the place of the layers below the last one. After milling, it is
+    /// Whether the parts are there, cut open below the last layer. After milling, it is
     /// what remains of the material, with all layers.
     pub shows_model: bool,
     /// Whether the material around the parts that no cutter touches is visible.
@@ -153,7 +153,7 @@ pub struct BeadOptions {
 struct Uniforms {
     projection: [[f32; 4]; 4],
     light: [f32; 4],
-    kinds: [[f32; 4]; 17],
+    kinds: [[f32; 4]; 18],
     speeds: [[f32; 4]; 3],
     options: [f32; 4],
     top: [u32; 4],

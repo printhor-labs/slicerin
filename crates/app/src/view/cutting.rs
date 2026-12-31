@@ -19,6 +19,43 @@ const LENGTH: f64 = 84.0;
 /// Movements are whole multiples of this, in mm.
 const STEP: f64 = 0.1;
 
+/// The heights of the flat layers of a print, from the bed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerSteps {
+    /// Height of the first layer, in mm.
+    pub first: f64,
+    /// Height of the others, in mm.
+    pub other: f64,
+}
+
+impl LayerSteps {
+    /// The middle of the layer that is nearest to a height. A cut there leaves whole layers on both sides, however the numbers
+    /// are rounded.
+    pub fn snap(self, z: f64) -> f64 {
+        let Self { first, other } = self;
+        let above = ((z - first) / other - 0.5).round();
+        // Without the last digits of the sum, which nobody wants to read.
+        let round = |value: f64| (value * 1e6).round() / 1e6;
+        if above >= 0.0 && z > first {
+            round(first + (above + 0.5) * other)
+        } else {
+            round(first / 2.0)
+        }
+    }
+
+    /// The tool so high that what cuts across the layers is in the middle of one: the plane, or the lower side of
+    /// a box, or its upper side if the lower one is below the part. A vertical plane stays as it is.
+    pub fn align(self, tool: &CutTool) -> CutTool {
+        let z = match *tool {
+            CutTool::Plane { normal, .. } if normal[2].abs() < 1e-9 => return *tool,
+            CutTool::Plane { at_mm, .. } => at_mm[2],
+            CutTool::Box { from_mm, .. } if from_mm[2] > 0.0 => from_mm[2],
+            CutTool::Box { to_mm, .. } => to_mm[2],
+        };
+        moved(tool, [0.0, 0.0, self.snap(z) - z])
+    }
+}
+
 /// The tool of a cut that is not made yet.
 #[derive(Debug, Clone)]
 pub struct Cutting {
@@ -26,6 +63,8 @@ pub struct Cutting {
     pub tool: CutTool,
     /// The only axis along which it moves, if the user wants so: which of [`AXES`].
     pub only: Option<usize>,
+    /// The layers of the print, if it moves from the middle of one to that of the next.
+    pub layers: Option<LayerSteps>,
     /// Where the pointer has taken it.
     drag: Option<Drag>,
     /// What the pointer is over.
@@ -95,6 +134,7 @@ impl Cutting {
         Self {
             tool,
             only: None,
+            layers: None,
             drag: None,
             pointed: None,
             marks: None,
@@ -185,6 +225,9 @@ impl Cutting {
         };
         if by.iter().all(|value| value.abs() < 5000.0) {
             self.tool = moved(&drag.start, by);
+            if let Some(layers) = self.layers.filter(|_| by[2] != 0.0) {
+                self.tool = layers.align(&self.tool);
+            }
         }
     }
 
@@ -277,7 +320,7 @@ impl Cutting {
         painter.circle(center, radius, theme::TEXT, (2.0, theme::ON_ACCENT));
         if self.is_dragged() {
             let at = middle(&self.tool);
-            let text = format!("X {:.1}  Y {:.1}  Z {:.1} mm", at[0], at[1], at[2]);
+            let text = format!("X {:.1}  Y {:.1}  Z {:.2} mm", at[0], at[1], at[2]);
             let place = rect.shrink(24.0).clamp(center + vec2(0.0, 34.0));
             let font = egui::FontId::proportional(15.0);
             let middle = egui::Align2::CENTER_CENTER;
@@ -353,6 +396,54 @@ mod tests {
         cutting.follow(ray(from + by, camera));
         cutting.release();
         is_taken
+    }
+
+    #[test]
+    fn a_level_cut_moves_from_layer_to_layer() {
+        let layers = LayerSteps {
+            first: 0.2,
+            other: 0.2,
+        };
+        for (z, snapped) in [
+            (0.29, 0.3),
+            (0.41, 0.5),
+            (0.39, 0.3),
+            (0.05, 0.1),
+            (-3.0, 0.1),
+            (5.02, 5.1),
+        ] {
+            assert!(
+                (layers.snap(z) - snapped).abs() < 1e-9,
+                "{z}: {}",
+                layers.snap(z)
+            );
+        }
+        let thick = LayerSteps {
+            first: 0.3,
+            other: 0.2,
+        };
+        assert!((thick.snap(0.45) - 0.4).abs() < 1e-9 && (thick.snap(0.2) - 0.15).abs() < 1e-9);
+
+        let mut camera = Camera::new(Point3::new(5.0, 5.0, 5.0), 20.0);
+        camera.look(-Vec3::Y);
+        for (normal, is_aligned) in [([0.0, 0.0, 1.0], true), ([1.0, 0.0, 0.0], false)] {
+            // Somebody has written this height.
+            let mut cutting = Cutting::new(CutTool::Plane {
+                at_mm: [5.0, 5.0, 5.04],
+                normal,
+            });
+            cutting.layers = Some(layers);
+            cutting.only = Some(2);
+            assert!(drag(&mut cutting, &camera, RECT.center(), vec2(0.0, 0.0)));
+            assert!((middle(&cutting.tool)[2] - 5.04).abs() < 1e-9);
+            assert!(drag(&mut cutting, &camera, RECT.center(), vec2(0.0, 45.0)));
+            let z = middle(&cutting.tool)[2];
+            let share = (z - 0.1) / 0.2;
+            assert!(
+                z < 5.0 && ((share - share.round()).abs() < 1e-6) == is_aligned,
+                "{z}"
+            );
+        }
     }
 
     #[test]

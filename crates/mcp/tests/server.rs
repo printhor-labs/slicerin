@@ -89,7 +89,8 @@ fn a_part_is_improved_and_sliced() {
 
     let found = client.use_tool("suggest_orientations", json!({ "object": object }));
     let placement = &found["suggestions"][0]["placement"];
-    let settings = json!({ "process": { "supports": true, "walls": 3 } });
+    let settings =
+        json!({ "process": { "supports": true, "support_skip_bridges": false, "walls": 3 } });
     let request = json!({ "alternatives": [
         { "name": "as it is", "settings": settings },
         { "name": "turned", "settings": settings,
@@ -244,7 +245,7 @@ fn the_server_describes_itself() {
     let message = client.message("tools/list", json!({}));
     let listed = without.answer(&message, &()).unwrap();
     let count = listed["result"]["tools"].as_array().unwrap().len();
-    assert_eq!(count + 8, tools.len());
+    assert_eq!(count + 9, tools.len());
 }
 
 #[test]
@@ -439,6 +440,32 @@ fn a_scan_becomes_a_model_for_other_programs() {
     assert_eq!(again["objects"][0]["name"], "ball");
     let copy = client.use_tool("inspect_object", json!({ "object": 2 }));
     assert_eq!(copy["triangles"], found["triangles"]);
+}
+
+#[test]
+fn a_failure_is_saved_for_a_report() {
+    let mut client = Client::new();
+    client.use_tool("import_file", json!({ "file": "gate.stl" }));
+    let nothing = client.refusal("save_failure", json!({ "file": "case.zip" }));
+    assert!(
+        !client
+            .files
+            .list()
+            .unwrap()
+            .contains(&"case.zip".to_owned()),
+        "{nothing}"
+    );
+    // The skirt around the part leaves the bed.
+    let placement = json!({ "offset_mm": [98, 0] });
+    client.use_tool(
+        "place_object",
+        json!({ "object": 1, "placement": placement }),
+    );
+    let refused = client.refusal("save_failure", json!({ "file": "case.txt" }));
+    assert!(refused.contains(".zip"), "{refused}");
+    client.use_tool("save_failure", json!({ "file": "case.zip" }));
+    let content = client.files.read("case.zip").unwrap();
+    assert!(content.starts_with(b"PK"));
 }
 
 #[test]
@@ -670,6 +697,12 @@ fn every_tool_works_and_answers_as_it_says() {
             json!({ "object": 2, "axis": [0, 0, 1], "angle_rad": 1.5 }),
         ),
         ("lay_object", json!({ "object": 2, "down": [0, 0, -1] })),
+        ("list_overhangs", json!({ "object": 1 })),
+        (
+            "choose_supports",
+            json!({ "object": 1, "choice": { "all": {} } }),
+        ),
+        ("undo_change", json!({})),
         ("arrange_objects", json!({})),
         ("get_recipe", json!({ "object": 1 })),
         ("list_edges", json!({ "object": 1 })),
@@ -782,8 +815,8 @@ fn every_tool_works_and_answers_as_it_says() {
     }
     let after = client.use_tool("list_objects", json!({}));
     assert!(after["objects"].as_array().unwrap().len() > 1);
-    // It needs photos, and has a test of its own.
-    let elsewhere = ["check_photo_files"];
+    // They need photos or a failure, and have tests of their own.
+    let elsewhere = ["check_photo_files", "save_failure"];
     left.retain(|name| !elsewhere.contains(&name.as_str()));
     assert_eq!(left, Vec::<String>::new(), "no test uses these tools");
 }

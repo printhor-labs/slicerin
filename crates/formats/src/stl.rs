@@ -308,6 +308,28 @@ pub fn write(triangles: impl IntoIterator<Item = [Point3; 3]>) -> Vec<u8> {
     bytes
 }
 
+/// Writes triangles as an STL file with text. It is about five times as large as a binary one, but its numbers are the
+/// shortest that give exactly the same coordinates when [`read`] reads them, so that nothing moves.
+///
+/// # References
+///
+/// - [STL](https://en.wikipedia.org/wiki/STL_(file_format))
+pub fn write_text(triangles: impl IntoIterator<Item = [Point3; 3]>) -> String {
+    let mut text = String::from("solid slicerin\n");
+    for corners in triangles {
+        let [p, q, r] = corners;
+        let normal = (q - p).cross(r - p).normalized().unwrap_or(Vec3::ZERO);
+        let normal = [normal.x as f32, normal.y as f32, normal.z as f32];
+        let [x, y, z] = normal;
+        text += &format!("facet normal {x} {y} {z}\nouter loop\n");
+        for Point3 { x, y, z } in corners {
+            text += &format!("vertex {x} {y} {z}\n");
+        }
+        text += "endloop\nendfacet\n";
+    }
+    text + "endsolid slicerin\n"
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::{collection::vec, prelude::*, sample::Index};
@@ -326,6 +348,18 @@ facet normal 0 0 1
 endfacet
 endsolid two words
 ";
+
+    #[test]
+    fn text_keeps_every_coordinate() {
+        let third = 1.0 / 3.0;
+        let corners = [
+            Point3::new(third, -200.0 * third, 1e-9),
+            Point3::new(-0.0, 1e21, 5e-324),
+            Point3::new(64.883_415_191_339_8, 0.1 + 0.2, 26.1),
+        ];
+        let text = write_text([corners; 2]);
+        assert_eq!(read_all(text.as_bytes()).unwrap(), [corners; 2]);
+    }
 
     fn read_all(bytes: &[u8]) -> Result<Vec<[Point3; 3]>, StlError> {
         read(bytes, &Limits::default())

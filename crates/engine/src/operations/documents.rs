@@ -322,7 +322,12 @@ impl Operation for OpenJob {
                     _ => Arc::clone(found),
                 }
             };
-            let object = Placed { object, placement };
+            let supports = reference.supports.clone();
+            let object = Placed {
+                object,
+                placement,
+                supports,
+            };
             let used = document.objects.insert(reference.id, object);
             let next = reference.id.0.checked_add(1).filter(|_| used.is_none());
             let next = next.ok_or(OperationError::JobIdentifier {

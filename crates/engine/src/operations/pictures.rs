@@ -126,6 +126,7 @@ fn style(role: Role) -> ([u8; 3], &'static str) {
         Role::Support => ([90, 200, 130], "supports"),
         Role::Brim => ([120, 210, 220], "brim"),
         Role::Skirt => ([140, 145, 160], "skirt"),
+        Role::Overhang => ([230, 60, 50], "overhanging walls"),
         Role::PrimeLine => ([165, 125, 95], "prime line"),
         Role::Cut => ([240, 120, 60], "cuts"),
         Role::Engrave => ([190, 90, 200], "engraved areas"),

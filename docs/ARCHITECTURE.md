@@ -33,6 +33,8 @@ Status: draft. The way from a model or a drawing to G-code for 3D printers, lase
   STEP. It replaces what 0017 says about sections and coincident surfaces. Phases 0 to 2 of 6 exist.
 - [0026](decisions/0026-selection-repair-and-cuts.md): one selection in the session that decides what can be done, repair, and cuts.
 - [0027](decisions/0027-curved-layers.md): curved layers (CLFDM) as one field over the plane, which planning does not know about.
+- [0028](decisions/0028-z-antialiasing.md): Z anti-aliasing moves the visible beads of a finished flat program to the surface.
+- [0029](decisions/0029-supports.md): supports touch what they hold up, stand on something, and are chosen by points on the overhangs.
 
 Slicerin turns geometry into machine motion. It targets FDM printing first, then cutting (laser, plasma, drag knife) and
 milling with three to five axes. It is written in Rust and runs entirely in the browser as WebAssembly:
@@ -467,7 +469,7 @@ collisions from `kinematics`.
 | `spatial` | Candidates that may touch or be near | Bounding volume hierarchy, welding of points with a hash table, k-d tree of points | GPU |
 | `geometry` | Evaluate, split, measure and convert shapes | Curves in the plane and in space, NURBS, helices, paths, regions, solids made of triangles, arcs and Bézier curves for polygons, exact surfaces of triangles | |
 | `boolean` | Regularised union, intersection, difference; clipping | 2D and 3D with exact arrangements, hatching, plane sections of solids | – |
-| `distance` | Closest point, inside or outside, deviation | Point location in a region, with the winding rule of `topology`; ways around its edge; middle lines of narrow places; closest point of a mesh | Distance fields |
+| `distance` | Closest point, inside or outside, deviation | Point location in a region, with the winding rule of `topology`; ways around its edge; middle lines of narrow places; closest point of a mesh, and the height of what looks up | Distance fields |
 | `morphology` | Offset, Minkowski sum, swept volume, tool compensation, removed material | Offsets of curves, regions and solids; extrusion, revolution, sweeps, threads and lattices; finished edges, changed surfaces and moved faces; selection of holes, surfaces and borders, and repair; shapes of cutters, where they touch a surface, and what they remove; free places for footprints | Adaptive field of removed material |
 | `kinematics` | Rigid motion in time, limits, collisions | Speed along a path, with a certificate; rotary tables and heads that tilt, also while they turn | Collisions |
 
@@ -495,6 +497,10 @@ leave uncovered, fills the rest with a pattern, and visits everything by the nea
 [0006](decisions/0006-print-quality.md) the seams, bridges, supports, patterns, travels and cooling. All objects of a
 document are planned together: their sections are united first, so later stages know nothing about objects.
 
+`Solid::overhangs` (`kernel::morphology`) finds what hangs in the air, and which of it is a bridge; `engine/src/operations/supports.rs` keeps the choice of the user
+as points in the coordinates of the recipe. `fdm/src/support.rs` plans the supports of all layers before the first one is planned, as sheets of lines or as branches
+(`organic.rs`), cuts off what stands on nothing and lets them go on up until they touch the part ([decision 0029](decisions/0029-supports.md)).
+
 With `layer_shape = conformal` the layers follow the top of the part ([decision 0027](decisions/0027-curved-layers.md)). `LayerField` (`kernel::morphology`)
 moves the parts to a space in which these layers are flat, `fdm` plans there, and `fdm/src/curved.rs` moves the program back. `motion::verify`
 then follows what is printed on a field of heights (`Printed`) and refuses the program if the nozzle or the head touches it.
@@ -502,6 +508,10 @@ then follows what is printed on a field of heights (`Printed`) and refuses the p
 Not all surfaces of a part can be followed at once: the level end of a chimney stands in a roof with a slope, and a bow may rise more than the room
 below the head. The field follows the largest area exactly and lets the rest give way completely, instead of making everything a little wrong. Each
 surface that it follows is where a layer ends. The limits of slope, height and room always hold, before `motion::verify` checks them again.
+
+With `layer_shape = antialiased` the layers are flat, and `fdm/src/antialias.rs` moves the beads that nothing covers in the finished program
+([decision 0028](decisions/0028-z-antialiasing.md)). `Tops` (`kernel::distance`) knows the height of the surface, and `Locator::distance` how far a bead is from what the
+next layer covers.
 
 ### Services and common models
 

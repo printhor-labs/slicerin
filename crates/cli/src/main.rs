@@ -122,6 +122,9 @@ struct SliceArgs {
     /// Save the settings and references to the models, to repeat the job.
     #[arg(long, value_name = "JSON")]
     save_job: Option<PathBuf>,
+    /// If it fails, save the smallest piece of the parts that still fails, with the settings, as a ZIP file.
+    #[arg(long, value_name = "ZIP")]
+    save_failure: Option<PathBuf>,
     /// Write the intermediate results into a folder, to debug.
     #[arg(long, value_name = "FOLDER")]
     dump: Option<PathBuf>,

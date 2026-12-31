@@ -6,17 +6,18 @@ use slicerin_cam::monitor::{Diagnostic, DiagnosticCode, Monitor, Stage};
 use slicerin_cam::planar::{self, Layer, LayerError};
 use slicerin_kernel::{
     Frame, LayerField, Path2, Point2, Point3, Region2, RegionError, Resolved, Solid, SolidError,
-    Tolerance, Vec3,
+    Tolerance, Tops, Vec3,
 };
 use slicerin_motion::{Program, Role};
 use thiserror::Error;
 
+use crate::antialias;
 use crate::curved::{self, Curved};
 use crate::layer::{LayerPlan, LayerPlanner};
 use crate::prime;
 use crate::route::{Route, Task};
-use crate::settings::{FdmSettings, LayerShape};
-use crate::support;
+use crate::settings::FdmSettings;
+use crate::support::{self, Loose, Support, Supporting};
 use slicerin_cam::settings::InvalidSetting;
 
 /// Part of the progress for cutting the solid. The rest is for filling the layers.
@@ -40,6 +41,9 @@ pub struct FdmPart<'a> {
     /// The point of the solid, in its own coordinates, that goes to the origin of the
     /// machine. What is below it is not printed.
     pub origin: Point3,
+    /// The surfaces that get supports, as triangles of the solid, whatever the settings say. `None` leaves it to
+    /// [`ProcessSettings::supports`](crate::ProcessSettings::supports).
+    pub supported: Option<&'a [[Point3; 3]]>,
 }
 
 /// Why a part cannot be printed.
@@ -128,9 +132,13 @@ pub struct Preparation {
     pub(crate) tolerance: Tolerance,
     pub(crate) layers: Vec<Layer>,
     pub(crate) sections: Vec<Region2>,
-    pub(crate) supports: Vec<Region2>,
+    pub(crate) supports: Vec<Support>,
+    /// Where supports were cut off.
+    pub(crate) loose: Vec<Loose>,
     /// The way back from the flat layers to the curved ones, if they are curved.
     pub(crate) field: Option<LayerField>,
+    /// The surfaces that look up, if the beads on them follow them.
+    pub(crate) surfaces: Option<Tops>,
 }
 
 impl Preparation {
@@ -142,9 +150,11 @@ impl Preparation {
     ) -> Result<Self, PlanError> {
         settings.validate().map_err(PlanError::Settings)?;
         let mut top = check_size(input, settings)?;
-        let curved = match settings.process.layer_shape {
-            LayerShape::Flat => None,
-            LayerShape::Conformal => curved::prepare(input, settings, monitor)?,
+        let shape = settings.process.layer_shape;
+        let curved = if shape.is_curved() {
+            curved::prepare(input, settings, monitor)?
+        } else {
+            None
         };
         let (field, solids) = match curved {
             Some(Curved { field, solids }) => (Some(field), solids),
@@ -154,7 +164,9 @@ impl Preparation {
         let flat = solids.iter().map(|solid| FdmPart {
             solid,
             origin: Point3::ORIGIN,
+            supported: None,
         });
+        let chosen = support::chosen(input, &settings.process, field.as_ref());
         let flat: Vec<FdmPart> = flat.collect();
         let input = &FdmInput {
             parts: if field.is_some() { &flat } else { input.parts },
@@ -164,22 +176,31 @@ impl Preparation {
             let tops = solids.iter().map(|solid| solid.bounds().max().z);
             top = tops.fold(0.0, f64::max);
         }
+        // With curved layers, these are the surfaces where the layers are flat.
+        let surfaces = shape.is_antialiased().then(|| {
+            let parts = input.parts.iter();
+            Tops::new(parts.map(|part| (part.solid, Point3::ORIGIN - part.origin)))
+        });
         let layers = settings.layer_heights().layers(0.0, top)?;
         let sections = cut(input, &layers, settings.process.arc_tolerance_mm, monitor)?;
-        let supports = support::supports(
-            &sections,
-            &layers,
-            &settings.process,
-            || !monitor.is_cancelled(),
-            input.tolerance,
-        );
+        let supports = Supporting {
+            sections: &sections,
+            layers: &layers,
+            process: &settings.process,
+            chosen: chosen.as_deref(),
+            tolerance: input.tolerance,
+        };
+        let supports = supports.plan(|| !monitor.is_cancelled());
+        let supports = supports.map_err(|source| PlanError::Region { layer: 0, source })?;
         Ok(Self {
             settings: *settings,
             tolerance: *input.tolerance,
             layers,
             sections,
-            supports: supports.map_err(|source| PlanError::Region { layer: 0, source })?,
+            supports: supports.layers,
+            loose: supports.loose,
             field,
+            surfaces,
         })
     }
 
@@ -236,7 +257,19 @@ impl Preparation {
             let width = self.settings.process.bead_width_mm;
             return Err(PlanError::Nothing { width });
         }
-        let program = route.finish();
+        let mut program = route.finish();
+        if let Some(tops) = &self.surfaces {
+            let print = antialias::Print {
+                settings: &self.settings,
+                tolerance: &self.tolerance,
+                layers: &self.layers,
+                sections: &self.sections,
+                supports: &self.supports,
+                tops,
+                field: self.field.as_ref(),
+            };
+            program = print.follow(program, monitor)?;
+        }
         Ok(match &self.field {
             Some(field) => curved::lift(program, field, &self.settings, &self.tolerance),
             None => program,
@@ -265,10 +298,12 @@ impl Preparation {
         let LayerPlan {
             mut islands,
             supports,
+            low_supports,
+            ties,
             skirt,
             ..
         } = plan;
-        if islands.is_empty() && supports.is_empty() {
+        if islands.is_empty() && supports.is_empty() && low_supports.is_empty() {
             return false;
         }
         let top = self.layers[index].top;
@@ -279,6 +314,8 @@ impl Preparation {
         for around in skirt {
             route.print(vec![around], top);
         }
+        // First, because the nozzle is lower than the rest of the layer.
+        route.print(low_supports, top - self.settings.process.support_air_mm);
         route.print(supports, top);
         let is_part = !islands.is_empty();
         while !islands.is_empty() {
@@ -290,6 +327,8 @@ impl Preparation {
                 route.print(tasks, top);
             }
         }
+        // Last, because they need both ends.
+        route.print(ties, top);
         if let Some(short) = route.finish_layer() {
             let start = section.loops().next().map(Path2::start);
             let position = start.unwrap_or(Point2::ORIGIN);
@@ -312,7 +351,11 @@ impl Preparation {
             bounds.expanded(task.bead.width / 2.0).unwrap_or(bounds)
         };
         let islands = plan.islands.iter().flat_map(|island| &island.tasks);
-        let mut others = islands.flatten().chain(&plan.supports).chain(&plan.skirt);
+        let others = islands
+            .flatten()
+            .chain(&plan.supports)
+            .chain(&plan.low_supports);
+        let mut others = others.chain(&plan.skirt);
         let own = place(&prime);
         let bed = self.settings.machine().work_area;
         let is_on_bed = own.min().x >= bed.min().x
@@ -339,7 +382,8 @@ impl Preparation {
             paths: &section,
         });
         let tasks = plan.islands.iter().flat_map(|island| &island.tasks);
-        let tasks: Vec<_> = tasks.flatten().chain(&plan.supports).collect();
+        let tasks = tasks.flatten().chain(&plan.supports);
+        let tasks: Vec<_> = tasks.chain(&plan.low_supports).chain(&plan.ties).collect();
         for (name, roles) in [
             ("walls", &[Role::OuterWall, Role::InnerWall][..]),
             ("solid", &[Role::SolidInfill]),
@@ -501,6 +545,7 @@ mod tests {
             parts: &[FdmPart {
                 solid,
                 origin: Point3::new(-50.0, -50.0, 0.0),
+                supported: None,
             }],
             tolerance: &Tolerance::default(),
         };
@@ -745,24 +790,26 @@ mod tests {
         // The walls of that layer are slower over the air.
         let hanging = work(&program).filter(|work| {
             let middle = work.curve.point(0.5);
-            work.role == Role::OuterWall
+            work.role == Role::Overhang
                 && (middle.z - 4.2).abs() < 1e-9
                 && work.speed == 15.0
                 && (55.0..65.0).contains(&middle.x)
         });
-        assert_eq!(hanging.count(), 2);
+        assert_eq!(hanging.count(), 4);
 
         settings.process.supports = true;
         let program = planned(&gate(), &settings, &()).unwrap();
         let supports = work(&program).filter(|work| work.role == Role::Support);
-        let tops = supports.map(|work| {
+        let below_bar = supports.filter_map(|work| {
             let middle = work.curve.point(0.5);
-            assert!(!(50.0..55.0).contains(&middle.x) || !(50.0..58.0).contains(&middle.y));
-            middle.z
+            let is_in_post = (50.0..55.0).contains(&middle.x) && (50.0..58.0).contains(&middle.y);
+            assert!(!is_in_post);
+            let is_below = (55.0..65.0).contains(&middle.x) && (50.0..58.0).contains(&middle.y);
+            is_below.then_some(middle.z)
         });
-        // One empty layer below the bar.
-        let top = tops.fold(0.0, f64::max);
-        assert!((top - 3.8).abs() < 1e-9, "{top}");
+        // The bar starts at 4 mm, and they touch it.
+        let top = below_bar.fold(0.0, f64::max);
+        assert!((top - 4.0).abs() < 1e-9, "{top}");
         verify(&program, &settings.machine(), &Tolerance::default()).unwrap();
     }
 

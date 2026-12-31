@@ -9,15 +9,15 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use slicerin_engine::{
-    ArrangeBy, ArrangeObjects, Bounds3, Bytes, CallError, ChangeSettings, ClearSelection,
-    CompareAlternatives, CreateObject, CutObject, Done, EditObject, EditSelection, ExportModel,
-    FileReference, ForgetTool, Form, GetRecipe, HoleSummary, ImportModel, InspectObject,
-    InvalidSetting, JobFile, JobKind, KeepTool, LayObject, ListHoles, ListObjects, MakePhotoSheet,
-    Measurements, ModelFormat, NamedFile, ObjectId, ObjectSummary, OpenJob, Operation,
-    OperationError, PlaceObject, Placement, Point3, Profile, Recipe, RecipeResponse, RedoChange,
-    RemoveObject, RenameObject, SaveJob, ScanJob, Select, SelectionEdit, SelectionKind,
-    SelectionSummary, Session, Settings, ToolLibrary, UndoChange, UseTool, Vec3, WorkSpace,
-    is_photo, is_scan,
+    ArrangeBy, ArrangeObjects, Bounds3, Bytes, CallError, ChangeSettings, ChooseSupports,
+    ClearSelection, CompareAlternatives, CreateObject, CutObject, Done, EditObject, EditSelection,
+    ExportFailure, ExportModel, FailureCase, FileReference, ForgetTool, Form, GetRecipe,
+    HoleSummary, ImportModel, InspectObject, InvalidSetting, JobFile, JobKind, KeepTool, LayObject,
+    ListHoles, ListObjects, MakePhotoSheet, Measurements, ModelFormat, NamedFile, ObjectId,
+    ObjectSummary, OpenJob, Operation, OperationError, OverhangSummary, PlaceObject, Placement,
+    Point3, Profile, Recipe, RecipeResponse, RedoChange, RemoveObject, RenameObject, SaveJob,
+    ScanJob, Select, SelectionEdit, SelectionKind, SelectionSummary, Session, Settings,
+    SupportChoice, ToolLibrary, UndoChange, UseTool, Vec3, WorkSpace, is_photo, is_scan,
 };
 
 use crate::assistant::{self, Answer};
@@ -47,6 +47,7 @@ pub struct Studio {
     job: Option<Job>,
     /// The form of what is selected of a part, to draw it.
     highlight: Option<Highlight>,
+    hanging: Vec<PartOverhangs>,
     /// How often the form of an object has changed.
     form_count: u64,
     /// What the user did while something was calculated. It is done afterwards.
@@ -56,6 +57,10 @@ pub struct Studio {
     /// Photos of an object that is not calculated yet.
     photos: Photos,
     result: Option<SlicedJob>,
+    /// The job that makes the current result, or the one that failed with this text.
+    slicing: Option<(Job, Option<String>)>,
+    /// The name and the content of a file for the user, until the app takes it.
+    exported: Option<(String, Vec<u8>)>,
     status: Status,
     /// Where the settings were read from, until the app asks.
     settings_name: Option<String>,
@@ -87,6 +92,39 @@ pub struct Highlight {
     pub lines: Vec<Vec<Point3>>,
 }
 
+/// A surface of a part that hangs in the air, as it is drawn.
+#[derive(Debug, Clone)]
+pub struct Hanging {
+    /// What is known about it.
+    pub summary: OverhangSummary,
+    /// The positions of its triangles in those of the part, sorted.
+    pub numbers: Vec<usize>,
+    /// Its triangles, a little above those of the part.
+    pub triangles: Arc<Vec<[Point3; 3]>>,
+}
+
+/// The overhangs of a part, and what they were found for.
+#[derive(Debug, Clone)]
+struct PartOverhangs {
+    object: ObjectId,
+    triangles: Arc<Vec<[Point3; 3]>>,
+    settings: [f64; 3],
+    is_on: [bool; 2],
+    chosen: Option<Vec<[f64; 3]>>,
+    all: Vec<Hanging>,
+    /// Those with supports, those without and bridges without, together.
+    drawn: [Arc<Vec<[Point3; 3]>>; 3],
+}
+
+/// Triangles a little above those of a part, by some mm, so that they hide them.
+fn raised(triangles: &[[Point3; 3]], above: f64) -> Vec<[Point3; 3]> {
+    let raised = triangles.iter().map(|&[a, b, c]| {
+        let normal = (b - a).cross(c - a).normalized().unwrap_or(Vec3::ZERO);
+        [a, b, c].map(|corner| corner + normal * above)
+    });
+    raised.collect()
+}
+
 /// A job that is running.
 #[derive(Debug, Clone)]
 struct Run {
@@ -97,6 +135,8 @@ struct Run {
     progress: f64,
     /// Whether it makes a new result, and does not only find something out.
     is_slicing: bool,
+    /// Whether it exports the failure of an earlier one.
+    is_export: bool,
     /// What needs the surface that it calculates.
     next: Option<Action>,
 }
@@ -755,6 +795,112 @@ impl Studio {
         self.highlight.as_ref()
     }
 
+    /// Finds the overhangs of all parts again if something has changed. Of very large parts only if the user `needs` them,
+    /// because it takes some time.
+    pub fn find_overhangs(&mut self, needs: bool) {
+        /// More triangles than this take more than a moment.
+        const LARGE: usize = 1_000_000;
+        /// How far the triangles are above those of the part, in mm.
+        const ABOVE: f64 = 0.015;
+        let settings = self.session.settings();
+        let (process, is_printer) = (settings.process, settings.profile == Profile::Printer);
+        let mut old = std::mem::take(&mut self.hanging);
+        if !is_printer {
+            return;
+        }
+        let key = [
+            process.support_angle_deg,
+            process.first_layer_height_mm,
+            process.bead_width_mm,
+        ];
+        for part in &self.parts {
+            let object = part.summary.object;
+            let chosen = self.session.chosen_supports(object);
+            let is_same = |known: &PartOverhangs| {
+                known.object == object
+                    && Arc::ptr_eq(&known.triangles, &part.triangles)
+                    && known.settings == key
+                    && known.is_on == [process.supports, process.support_skip_bridges]
+                    && known.chosen.as_deref() == chosen
+            };
+            if let Some(position) = old.iter().position(is_same) {
+                self.hanging.push(old.swap_remove(position));
+                continue;
+            }
+            if part.triangles.len() > LARGE && !needs {
+                continue;
+            }
+            // A part that cannot be measured says so elsewhere.
+            let found = self.session.overhangs(object).unwrap_or_default();
+            let mut drawn = [Vec::new(), Vec::new(), Vec::new()];
+            let all = found.into_iter().map(|shape| {
+                let triangles = raised(&shape.triangles, ABOVE);
+                let which = match (shape.summary.is_supported, shape.summary.is_bridge) {
+                    (true, _) => 0,
+                    (false, false) => 1,
+                    (false, true) => 2,
+                };
+                drawn[which].extend_from_slice(&triangles);
+                Hanging {
+                    summary: shape.summary,
+                    numbers: shape.numbers,
+                    triangles: Arc::new(triangles),
+                }
+            });
+            let all = all.collect();
+            self.hanging.push(PartOverhangs {
+                object,
+                triangles: Arc::clone(&part.triangles),
+                settings: key,
+                is_on: [process.supports, process.support_skip_bridges],
+                chosen: chosen.map(<[_]>::to_vec),
+                all,
+                drawn: drawn.map(Arc::new),
+            });
+        }
+    }
+
+    /// The overhangs of a part, the largest ones first, as [`find_overhangs`](Self::find_overhangs) found them.
+    pub fn overhangs(&self, object: ObjectId) -> &[Hanging] {
+        let mut hanging = self.hanging.iter();
+        let found = hanging.find(|found| found.object == object);
+        found.map_or(&[], |found| &found.all)
+    }
+
+    /// The triangles of the overhangs of a part with supports, of those without, and of bridges without.
+    pub fn drawn_overhangs(&self, object: ObjectId) -> Option<&[Arc<Vec<[Point3; 3]>>; 3]> {
+        let mut hanging = self.hanging.iter();
+        let found = hanging.find(|found| found.object == object)?;
+        Some(&found.drawn)
+    }
+
+    /// Whether the settings decide which overhangs of a part get supports.
+    pub fn has_automatic_supports(&self, object: ObjectId) -> bool {
+        self.session.chosen_supports(object).is_none()
+    }
+
+    /// Chooses which overhangs of a part get supports.
+    pub fn choose_supports(&mut self, object: ObjectId, choice: SupportChoice) {
+        match self.session.run(&ChooseSupports { object, choice }, &()) {
+            Ok(_) => self.changed(),
+            Err(error) => self.complain(error.to_string()),
+        }
+    }
+
+    /// Gives supports to an overhang, or takes them away.
+    pub fn toggle_supports(&mut self, object: ObjectId, index: usize) {
+        let Some(overhang) = self.overhangs(object).get(index) else {
+            return;
+        };
+        let at_mm = vec![overhang.summary.at_mm];
+        let choice = if overhang.summary.is_supported {
+            SupportChoice::Remove { at_mm }
+        } else {
+            SupportChoice::Add { at_mm }
+        };
+        self.choose_supports(object, choice);
+    }
+
     /// A number that changes with the form of the selected part, and when another one is selected.
     pub fn form_count(&self) -> u64 {
         let object = self.object().map_or(0, |object| u64::from(object.0));
@@ -872,11 +1018,7 @@ impl Studio {
         /// How far the triangles are above those of the part, in mm, so that they hide them.
         const ABOVE: f64 = 0.02;
         self.highlight = self.session.selection_shape().map(|shape| {
-            let raised = shape.triangles.iter().map(|&[a, b, c]| {
-                let normal = (b - a).cross(c - a).normalized().unwrap_or(Vec3::ZERO);
-                [a, b, c].map(|corner| corner + normal * ABOVE)
-            });
-            let triangles = Arc::new(raised.collect());
+            let triangles = Arc::new(raised(&shape.triangles, ABOVE));
             let mut lines = shape.lines;
             if lines.is_empty() {
                 // Nobody sees a cavity from outside.
@@ -1054,16 +1196,83 @@ impl Studio {
             models: self.models_on_bed(),
             progress: 0.0,
             is_slicing: task == Task::Slice,
+            is_export: false,
             next,
         });
         self.say(news);
-        Job {
+        let job = Job {
             run: self.runs,
             file,
             models,
             surfaces,
             task,
+        };
+        if job.task == Task::Slice {
+            // Its files are shared, not copied.
+            self.slicing = Some((job.clone(), None));
         }
+        job
+    }
+
+    /// Whether the latest news say that the parts could not be sliced, so that this can be exported.
+    pub fn has_failure(&self) -> bool {
+        let failed = self.slicing.as_ref().and_then(|(_, text)| text.as_ref());
+        self.status.is_error && failed == Some(&self.status.text) && self.is_free()
+    }
+
+    /// Starts to look for the smallest piece of the parts that still fails, for a file with it. The document may have
+    /// changed meanwhile: it is about the parts and the settings that failed.
+    pub fn export_failure(&mut self) {
+        let Some((failed, _)) = self.slicing.clone().filter(|_| self.has_failure()) else {
+            return;
+        };
+        let task = Task::Ask(Question {
+            name: ExportFailure::NAME.to_owned(),
+            request: serde_json::json!({}),
+        });
+        let news = "Looking for the smallest piece that fails…";
+        let job = self.begin(
+            failed.file,
+            failed.models,
+            failed.surfaces,
+            task,
+            None,
+            news,
+        );
+        if let Some(run) = &mut self.run {
+            run.is_export = true;
+        }
+        self.job = Some(job);
+    }
+
+    /// Whether a failure is being exported.
+    pub fn is_exporting(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| run.is_export)
+    }
+
+    /// The file that was exported, once.
+    pub fn take_exported(&mut self) -> Option<(String, Vec<u8>)> {
+        self.exported.take()
+    }
+
+    fn fail(&mut self, text: String) {
+        if let Some((_, failed)) = &mut self.slicing {
+            *failed = Some(text.clone());
+        }
+        self.complain(text);
+    }
+
+    fn use_failure(&mut self, answer: Value) {
+        let case = match serde_json::from_value::<FailureCase>(answer) {
+            Ok(case) => case,
+            Err(error) => return self.complain(error.to_string()),
+        };
+        self.exported = Some((format!("{}-failure.zip", self.base_name()), case.content.0));
+        self.say(if case.is_repeated {
+            "The case is saved: the smallest piece that fails, with the settings."
+        } else {
+            "The case is saved with all parts, but from the file alone they do not fail in the same way."
+        });
     }
 
     /// Whether nothing is being calculated for the document.
@@ -1077,6 +1286,7 @@ impl Studio {
         self.waiting.clear();
         if let Some(run) = self.run.take() {
             self.say(match run.next {
+                None if run.is_export => "The export was cancelled.",
                 Some(_) => "The calculation was cancelled. Nothing has changed.",
                 None => "Slicing was cancelled.",
             });
@@ -1096,7 +1306,13 @@ impl Studio {
         match event {
             JobEvent::Progress(share) => run.progress = share,
             JobEvent::Failed(error) => {
+                let is_slicing = run.is_slicing;
                 let next = self.run.take().and_then(|run| run.next);
+                if is_slicing {
+                    self.fail(error);
+                    self.go_on();
+                    return false;
+                }
                 self.complain(match &next {
                     // Several files may have been opened at once.
                     Some(Action::Open(files)) => match &files[..] {
@@ -1109,6 +1325,10 @@ impl Studio {
             }
             // The app gives it to `resume`.
             JobEvent::Scanned(_) => {}
+            JobEvent::Answered(answer) if run.is_export => {
+                self.run = None;
+                self.use_failure(answer);
+            }
             JobEvent::Answered(_) => {
                 self.run = None;
                 self.say("The assistant has its answer.");
@@ -1118,7 +1338,7 @@ impl Studio {
                 self.run = None;
                 let sliced = Arc::<Sliced>::from(sliced);
                 match &sliced.summary.problem {
-                    Some(problem) => self.complain(problem.clone()),
+                    Some(problem) => self.fail(problem.clone()),
                     None => self.say("The G-code is ready."),
                 }
                 self.result = Some(SlicedJob {

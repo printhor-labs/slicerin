@@ -50,6 +50,10 @@ pub struct JobObject {
     /// Where it stands. By default in the middle of the bed, as in its file.
     #[serde(default, skip_serializing_if = "is_default")]
     pub placement: Placement,
+    /// A point on each overhang that gets supports, in the coordinates of its recipe or file, in mm. Without it, the setting
+    /// `supports` decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports: Option<Vec<[f64; 3]>>,
 }
 
 impl JobFile {
@@ -118,6 +122,7 @@ impl JobObject {
             checksum: model.file.checksum,
             recipe,
             placement: placed.placement,
+            supports: placed.supports.clone(),
         }
     }
 }

@@ -13,8 +13,8 @@ use std::time::Duration;
 use eframe::egui::{self, CursorIcon, PointerButton, Rect, Response, Sense, Ui, pos2, vec2};
 use eframe::egui_wgpu::RenderState;
 use slicerin_engine::{
-    Affine3, Bounds3, InfiniteLine, Intersection, Point3, Rotation3, SelectionKind, Severity, Vec3,
-    WorkSpace,
+    Affine3, Bounds3, InfiniteLine, Intersection, ObjectId, Point3, Profile, Rotation3,
+    SelectionKind, Severity, Vec3, WorkSpace,
 };
 
 use crate::job::Sliced;
@@ -22,7 +22,7 @@ use crate::language::tr;
 use crate::studio::{Part, Studio, on_bed};
 use crate::theme;
 use camera::Camera;
-pub use cutting::{Cutting, middle, moved};
+pub use cutting::{Cutting, LayerSteps, middle, moved};
 use milling::Milling;
 pub use render::Shape;
 pub use render::{BeadOptions, MUCH};
@@ -51,6 +51,14 @@ pub struct View {
     pub picking: Option<Picking>,
     /// The cut that the user prepares for the selected part.
     pub cutting: Option<Cutting>,
+    /// The next clicks give supports to overhangs, or take them away.
+    pub is_supporting: bool,
+    /// Whether overhangs have their colours without that tool too.
+    pub has_overhangs: bool,
+    /// The overhang of the selected part that the user points at in the list.
+    pub listed_overhang: Option<usize>,
+    /// The one below the pointer.
+    pointed_overhang: Option<(ObjectId, usize)>,
 }
 
 /// What a click selects.
@@ -149,6 +157,10 @@ impl View {
             is_choosing_face: false,
             picking: None,
             cutting: None,
+            is_supporting: false,
+            has_overhangs: true,
+            listed_overhang: None,
+            pointed_overhang: None,
         }
     }
 
@@ -173,6 +185,7 @@ impl View {
     pub fn pick(&mut self, what: Option<SelectionKind>) {
         self.is_choosing_face = false;
         self.cutting = None;
+        self.is_supporting = false;
         self.picking = what.map(|what| Picking { what, angle: None });
     }
 
@@ -206,6 +219,9 @@ impl View {
         }
         self.use_keys(ui, &response);
         self.interact(ui, &response, studio, !is_drawn);
+        if !is_drawn && (self.has_overhangs || self.is_supporting) {
+            studio.find_overhangs(self.is_supporting);
+        }
         let machine = studio.settings().work_space();
         let (content, has_tool, place) = match layers {
             Some(layers) => self.layers(ui, layers, || models(studio)),
@@ -283,6 +299,9 @@ impl View {
     /// Says over the scene what a click does now, if it does not take a part as usual.
     fn show_hint(&self, ui: &Ui, rect: Rect) {
         let text = match (&self.cutting, self.picking) {
+            (None, None) if self.is_supporting => {
+                "Click an overhang to give it supports or to take them away."
+            }
             (Some(_), _) => "Drag an arrow to move the cut",
             (None, Some(picking)) => match picking.what {
                 SelectionKind::Hole => "Click a hole",
@@ -553,6 +572,39 @@ impl View {
             }
         });
         let mut shapes: Vec<Shape> = shapes.collect();
+        if (self.has_overhangs || self.is_supporting) && self.turning.is_none() {
+            for part in studio.parts() {
+                let object = part.summary.object;
+                let place = self.place(part, Some(object) == selected, machine);
+                let mut add = |triangles: &Arc<Vec<[Point3; 3]>>, color| {
+                    if !triangles.is_empty() {
+                        shapes.push(Shape {
+                            triangles: Arc::clone(triangles),
+                            place,
+                            rotation: Rotation3::IDENTITY,
+                            color,
+                        });
+                    }
+                };
+                if let Some([with, without, bridges]) = studio.drawn_overhangs(object) {
+                    add(with, theme::SUPPORTED);
+                    add(without, theme::OVERHANG);
+                    add(bridges, theme::BRIDGE);
+                }
+                // Last, so that its colour wins.
+                let listed = self.listed_overhang.filter(|_| Some(object) == selected);
+                let listed = listed.map(|index| (object, index));
+                let pointed = self
+                    .pointed_overhang
+                    .or(listed)
+                    .filter(|_| self.is_supporting);
+                let all = studio.overhangs(object);
+                let pointed = pointed.filter(|(owner, _)| *owner == object);
+                if let Some(overhang) = pointed.and_then(|(_, index)| all.get(index)) {
+                    add(&overhang.triangles, theme::SELECTED);
+                }
+            }
+        }
         let highlight = studio.highlight().filter(|_| self.turning.is_none());
         if let Some(highlight) = highlight.filter(|shape| !shape.triangles.is_empty()) {
             let mut parts = studio.parts().iter();
@@ -577,7 +629,10 @@ impl View {
 
     /// The rings of the selected part, if it can be turned now.
     fn rings(&self, studio: &Studio, can_edit: bool, rect: Rect) -> Option<Rings> {
-        let is_choosing = self.is_choosing_face || self.picking.is_some() || self.cutting.is_some();
+        let is_choosing = self.is_choosing_face
+            || self.is_supporting
+            || self.picking.is_some()
+            || self.cutting.is_some();
         let can_turn = self.has_rings && can_edit && !is_choosing && self.drag.is_none();
         let part = studio.part().filter(|_| can_turn)?;
         let [width, depth, height] = part.measurements.size_mm;
@@ -606,7 +661,10 @@ impl View {
         if !self.has_rings || studio.part().is_none() {
             self.picking = None;
             self.cutting = None;
+            self.is_supporting = false;
         }
+        self.is_supporting &= studio.settings().profile == Profile::Printer;
+        self.pointed_overhang = None;
         let machine = studio.settings().work_space();
         let rings = self.rings(studio, can_edit, rect);
         let ring_at = |at| {
@@ -638,6 +696,22 @@ impl View {
                 if response.clicked() {
                     studio.lay(normal);
                     self.is_choosing_face = false;
+                }
+            }
+        } else if self.is_supporting {
+            // A drag turns the scene, because overhangs are best seen from below.
+            let found = hovered.and_then(|at| hit(studio, at));
+            let found = found.and_then(|(object, Hit { triangle, .. })| {
+                let mut all = studio.overhangs(object).iter();
+                let index = all.position(|one| one.numbers.binary_search(&triangle).is_ok())?;
+                Some((object, index))
+            });
+            self.pointed_overhang = found;
+            if let Some((object, index)) = found {
+                ui.set_cursor_icon(CursorIcon::PointingHand);
+                if response.clicked() {
+                    studio.select(object);
+                    studio.toggle_supports(object, index);
                 }
             }
         } else if let Some(picking) = self.picking {
@@ -919,6 +993,8 @@ struct Hit {
     position: f64,
     point: Point3,
     normal: Vec3,
+    /// Its position in the part.
+    triangle: usize,
 }
 
 /// The first triangle of the part that a line meets.
@@ -927,16 +1003,18 @@ struct Hit {
 fn pick(part: &Part, place: Point3, ray: InfiniteLine<Point3>) -> Option<Hit> {
     let shift = place - Point3::ORIGIN;
     let line = InfiniteLine::new(ray.origin() - shift, ray.direction())?;
-    let hits = part.triangles.iter().filter_map(|corners| {
+    let hits = part.triangles.iter().enumerate();
+    let hits = hits.filter_map(|(triangle, corners)| {
         let position = line.triangle_crossing(*corners)?;
-        (position > 0.0).then_some((position, corners))
+        (position > 0.0).then_some((position, corners, triangle))
     });
-    let (position, [a, b, c]) = hits.min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let (position, [a, b, c], triangle) = hits.min_by(|a, b| a.0.total_cmp(&b.0))?;
     let normal = (*b - *a).cross(*c - *a).normalized()?;
     Some(Hit {
         position,
         point: ray.point_at(position),
         normal,
+        triangle,
     })
 }
 

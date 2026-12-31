@@ -1,18 +1,18 @@
 //! The tools that select a part of an object, what can be done with it, and cutting.
 
-use eframe::egui::{self, Button, DragValue, RichText, Ui, vec2};
+use eframe::egui::{self, Button, RichText, Ui, vec2};
 use slicerin_engine::{
-    CutObject, CutSide, CutTool, HoleName, HoleSummary, Point3, Rotation3, SelectionAction,
-    SelectionEdit, SelectionKind, SelectionSummary, Vec3,
+    CutObject, CutSide, CutTool, HoleName, HoleSummary, Point3, Profile, Rotation3,
+    SelectionAction, SelectionEdit, SelectionKind, SelectionSummary, Vec3,
 };
 
+use super::form::{self, Number};
 use super::help::muted;
-use super::settings::tidy;
 use super::{card, fact, warning};
 use crate::language::tr;
 use crate::studio::{Part, Studio};
 use crate::theme;
-use crate::view::{Cutting, View, middle, moved};
+use crate::view::{Cutting, LayerSteps, View, middle, moved};
 
 /// The tools that need a place, with what the user should click.
 const TOOLS: [(SelectionKind, &str, &str); 4] = [
@@ -102,32 +102,25 @@ impl Default for SelectionCard {
     }
 }
 
-/// A number with its name.
-fn field(ui: &mut Ui, name: &str, value: &mut f64, unit: &str, speed: f64) -> bool {
-    let label = ui.label(RichText::new(tr(name)).color(theme::MUTED));
-    let widget = DragValue::new(value)
-        .max_decimals(3)
-        .custom_formatter(|value, _| tidy(value).to_string())
-        .suffix(unit.to_owned());
-    theme::number(ui, 72.0, speed, widget)
-        .labelled_by(label.id)
-        .changed()
-}
-
-/// What a click in the scene selects. The page is about that. It is over the scene, or on the page if the scene
+/// What a click in the scene selects, and the tool that cuts. The page is about that. It is over the scene, or on the page if the scene
 /// is small.
 pub fn scope(ui: &mut Ui, studio: &mut Studio, view: &mut View) {
     let Some(part) = studio.part() else {
         return;
     };
     let has_defects = !part.measurements.defects.is_empty();
+    let mut middle = half(part.measurements.size_mm);
+    if let Some(layers) = layer_steps(studio) {
+        middle[2] = layers.snap(middle[2]);
+    }
+    let is_printer = studio.settings().profile == Profile::Printer;
     let current = view.picking.map(|picking| picking.what);
     // The assistant may also select something.
     let current = current.or(studio.selection().map(|selection| selection.what));
     ui.horizontal_wrapped(|ui| {
         crate::ui::landmark(ui, egui::Role::Group, &tr("What a click selects"));
         let mut chosen = None;
-        let is_whole = current.is_none() && view.cutting.is_none();
+        let is_whole = current.is_none() && view.cutting.is_none() && !view.is_supporting;
         let whole = ui.add(theme::choice(&tr("Whole part"), is_whole));
         if whole.on_hover_text(tr("What a click selects")).clicked() {
             chosen = Some(None);
@@ -146,6 +139,26 @@ pub fn scope(ui: &mut Ui, studio: &mut Studio, view: &mut View) {
         if has_defects && ui.add(theme::choice(&tr("Defects"), is_active)).clicked() {
             view.pick(None);
             studio.select_there(SelectionKind::Defects, None, None);
+        }
+        if is_printer {
+            let supports = ui.add(theme::choice(&tr("Supports"), view.is_supporting));
+            let help = tr("Chooses which overhangs get supports");
+            if supports.on_hover_text(help).clicked() {
+                view.pick(None);
+                studio.clear_selection();
+                view.is_supporting = true;
+            }
+        }
+        let cut = ui.add(theme::choice(&tr("Cut"), view.cutting.is_some()));
+        let cut = cut.on_hover_text(tr("Divides the part with a plane or a box"));
+        if cut.clicked() && view.cutting.is_none() {
+            view.pick(None);
+            studio.clear_selection();
+            // The card of the cut gives it its direction.
+            view.cutting = Some(Cutting::new(CutTool::Plane {
+                at_mm: middle,
+                normal: [1.0, 0.0, 0.0],
+            }));
         }
     });
 }
@@ -198,21 +211,20 @@ impl SelectionCard {
             self.holes(ui, studio);
             return;
         }
-        ui.horizontal(|ui| {
-            self.angle = self.angle.clamp(0.0, 180.0);
-            field(ui, "Angle of edges", &mut self.angle, "°", 0.5);
-        });
+        self.angle = self.angle.clamp(0.0, 180.0);
+        let angle = Number::new(&mut self.angle, "°", 0.5);
+        form::number(ui, "Angle of edges", angle);
         picking.angle = Some(self.angle.clamp(0.0, 180.0));
         ui.collapsing(tr("Without the pointer"), |ui| {
             muted(
                 ui,
                 "The nearest place of the part to a point, from the bed below its middle.",
             );
-            ui.horizontal_wrapped(|ui| {
-                for (name, value) in ["X", "Y", "Z"].into_iter().zip(&mut self.place) {
-                    field(ui, name, value, " mm", 0.2);
-                }
-            });
+            let [x, y, z] = self
+                .place
+                .each_mut()
+                .map(|value| Number::new(value, " mm", 0.2));
+            form::numbers(ui, [("X", true, x), ("Y", true, y), ("Z", true, z)]);
             if ui.button(tr("Select there")).clicked() {
                 let [x, y, z] = self.place;
                 studio.select_there(picking.what, Some(Point3::new(x, y, z)), picking.angle);
@@ -292,76 +304,74 @@ impl SelectionCard {
     ) -> Option<SelectionEdit> {
         let values = &mut self.values;
         let is_hollow = selection.hole.is_some();
-        let edit = ui.horizontal_wrapped(|ui| {
-            let button = |ui: &mut Ui, text: &str| ui.button(tr(text)).clicked();
-            match action {
-                SelectionAction::Fill => {
-                    let is_filled = button(ui, "Fill the hole");
-                    let name = tr("Remove vertices that are not needed");
-                    ui.checkbox(&mut values.simplify, name).on_hover_text(tr(
-                        "The filling leaves no vertices within flat areas and on straight edges. The form stays the same, and the surface stays closed.",
-                    ));
-                    is_filled.then_some(SelectionEdit::Fill {
-                        simplify: values.simplify,
-                    })
-                }
-                SelectionAction::Plug => {
-                    let is_wanted = button(ui, "Make a part that fits");
-                    field(ui, "Gap to the walls", &mut values.clearance, " mm", 0.01);
-                    values.clearance = values.clearance.max(0.0);
-                    is_wanted.then_some(SelectionEdit::Plug {
-                        clearance_mm: values.clearance,
-                        name: None,
-                    })
-                }
-                SelectionAction::Repair => {
-                    button(ui, "Repair the part").then_some(SelectionEdit::Repair {})
-                }
-                SelectionAction::Move if is_hollow => {
-                    let is_wanted = button(ui, "Widen the hole");
-                    field(ui, "By", &mut values.distance, " mm", 0.05);
-                    is_wanted.then_some(SelectionEdit::Move {
-                        distance_mm: -values.distance,
-                    })
-                }
-                SelectionAction::Move => {
-                    let is_wanted = button(ui, "Push or pull");
-                    field(ui, "By", &mut values.distance, " mm", 0.05);
-                    is_wanted.then_some(SelectionEdit::Move {
-                        distance_mm: values.distance,
-                    })
-                }
-                SelectionAction::Flatten => {
-                    let is_wanted = button(ui, "Make it flat");
-                    field(ui, "Reach", &mut values.reach, " mm", 0.05);
-                    is_wanted.then_some(SelectionEdit::Flatten {
-                        reach_mm: values.reach,
-                    })
-                }
-                SelectionAction::Smooth => {
-                    let is_wanted = button(ui, "Make it smooth");
-                    field(ui, "Smallest detail", &mut values.size, " mm", 0.05);
-                    is_wanted.then_some(SelectionEdit::Smooth {
-                        size_mm: values.size,
-                    })
-                }
-                SelectionAction::Round => {
-                    let is_wanted = button(ui, "Round the edges");
-                    values.is_chosen |= field(ui, "Radius", &mut values.radius, " mm", 0.05);
-                    is_wanted.then_some(SelectionEdit::Round {
-                        radius_mm: values.radius,
-                    })
-                }
-                SelectionAction::Chamfer => {
-                    let is_wanted = button(ui, "Chamfer the edges");
-                    values.is_chosen |= field(ui, "Width", &mut values.chamfer, " mm", 0.05);
-                    is_wanted.then_some(SelectionEdit::Chamfer {
-                        distance_mm: values.chamfer,
-                    })
-                }
+        let mm = |value| Number::new(value, " mm", 0.05);
+        match action {
+            SelectionAction::Fill => {
+                let (is_filled, _) = form::action(ui, "Fill the hole", None);
+                let name = tr("Remove vertices that are not needed");
+                ui.checkbox(&mut values.simplify, name).on_hover_text(tr(
+                    "The filling leaves no vertices within flat areas and on straight edges. The form stays the same, and the surface stays closed.",
+                ));
+                is_filled.then_some(SelectionEdit::Fill {
+                    simplify: values.simplify,
+                })
             }
-        });
-        edit.inner
+            SelectionAction::Plug => {
+                let gap = Number::new(&mut values.clearance, " mm", 0.01);
+                let wanted = Some(("Gap to the walls", gap));
+                let (is_wanted, _) = form::action(ui, "Make a part that fits", wanted);
+                values.clearance = values.clearance.max(0.0);
+                is_wanted.then_some(SelectionEdit::Plug {
+                    clearance_mm: values.clearance,
+                    name: None,
+                })
+            }
+            SelectionAction::Repair => {
+                let (is_wanted, _) = form::action(ui, "Repair the part", None);
+                is_wanted.then_some(SelectionEdit::Repair {})
+            }
+            SelectionAction::Move => {
+                let (name, sign) = if is_hollow {
+                    ("Widen the hole", -1.0)
+                } else {
+                    ("Push or pull", 1.0)
+                };
+                let (is_wanted, _) = form::action(ui, name, Some(("By", mm(&mut values.distance))));
+                is_wanted.then_some(SelectionEdit::Move {
+                    distance_mm: sign * values.distance,
+                })
+            }
+            SelectionAction::Flatten => {
+                let wanted = Some(("Reach", mm(&mut values.reach)));
+                let (is_wanted, _) = form::action(ui, "Make it flat", wanted);
+                is_wanted.then_some(SelectionEdit::Flatten {
+                    reach_mm: values.reach,
+                })
+            }
+            SelectionAction::Smooth => {
+                let wanted = Some(("Smallest detail", mm(&mut values.size)));
+                let (is_wanted, _) = form::action(ui, "Make it smooth", wanted);
+                is_wanted.then_some(SelectionEdit::Smooth {
+                    size_mm: values.size,
+                })
+            }
+            SelectionAction::Round => {
+                let wanted = Some(("Radius", mm(&mut values.radius)));
+                let (is_wanted, is_changed) = form::action(ui, "Round the edges", wanted);
+                values.is_chosen |= is_changed;
+                is_wanted.then_some(SelectionEdit::Round {
+                    radius_mm: values.radius,
+                })
+            }
+            SelectionAction::Chamfer => {
+                let wanted = Some(("Width", mm(&mut values.chamfer)));
+                let (is_wanted, is_changed) = form::action(ui, "Chamfer the edges", wanted);
+                values.is_chosen |= is_changed;
+                is_wanted.then_some(SelectionEdit::Chamfer {
+                    distance_mm: values.chamfer,
+                })
+            }
+        }
     }
 }
 
@@ -398,12 +408,6 @@ pub struct CutCard {
 const NAMES: [&str; 3] = ["X", "Y", "Z"];
 
 impl CutCard {
-    /// Starts a cut through the middle of the part.
-    pub fn start(&self, part: &Part, view: &mut View) {
-        view.pick(None);
-        view.cutting = Some(Cutting::new(self.plane(half(part.measurements.size_mm))));
-    }
-
     fn plane(&self, at_mm: [f64; 3]) -> CutTool {
         let axes = [Vec3::X, Vec3::Y, Vec3::Z];
         let mut normal = axes[self.axis];
@@ -423,10 +427,11 @@ impl CutCard {
         let Some(cutting) = &mut view.cutting else {
             return;
         };
+        cutting.layers = layer_steps(studio);
         let size = part.measurements.size_mm;
         let title = format!("Cut {}", part.summary.name);
         let is_over = card(ui, &title, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            form::row(ui, "Cut", |ui| {
                 let is_box = matches!(cutting.tool, CutTool::Box { .. });
                 if ui
                     .add(theme::choice(&tr("With a plane"), !is_box))
@@ -476,8 +481,7 @@ impl CutCard {
 
     /// The direction of the plane.
     fn direct(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(tr("Across the axis")).color(theme::MUTED));
+        form::row(ui, "Across the axis", |ui| {
             for (axis, name) in NAMES.into_iter().enumerate() {
                 let is_chosen = self.axis == axis;
                 let button = ui.add(theme::choice(name, is_chosen));
@@ -491,18 +495,14 @@ impl CutCard {
                 }
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            for (index, tilt) in self.tilt.iter_mut().enumerate() {
-                let axis = NAMES[(self.axis + index + 1) % 3];
-                field(ui, &format!("Tilt about {axis}"), tilt, "°", 0.5);
-            }
-        });
+        let names = [1, 2].map(|index| format!("Tilt about {}", NAMES[(self.axis + index) % 3]));
+        let [first, second] = self.tilt.each_mut().map(|tilt| Number::new(tilt, "°", 0.5));
+        form::numbers(ui, [(&names[0], true, first), (&names[1], true, second)]);
     }
 
     /// What remains.
     fn sides(&mut self, ui: &mut Ui, is_box: bool) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(tr("Keep")).color(theme::MUTED));
+        form::row(ui, "Keep", |ui| {
             let names = if is_box {
                 ["Both parts", "The inside", "The outside"]
             } else {
@@ -526,6 +526,16 @@ const ACROSS: [&str; 3] = [
     "Divides the part into bottom and top",
 ];
 
+/// The layers of a printer. Other machines have none that a cut should follow.
+fn layer_steps(studio: &Studio) -> Option<LayerSteps> {
+    let settings = studio.settings();
+    let process = &settings.process;
+    (settings.profile == Profile::Printer).then_some(LayerSteps {
+        first: process.first_layer_height_mm,
+        other: process.layer_height_mm,
+    })
+}
+
 fn half(size: [f64; 3]) -> [f64; 3] {
     size.map(|side| side / 2.0)
 }
@@ -537,8 +547,7 @@ fn corner([width, depth, _]: [f64; 3]) -> Point3 {
 
 /// Where the tool of a cut is, how large a box is, and along which axis the pointer moves it.
 fn place(ui: &mut Ui, cutting: &mut Cutting) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(tr("Move along")).color(theme::MUTED));
+    form::row(ui, "Move along", |ui| {
         let axes = [None, Some(0), Some(1), Some(2)];
         for axis in axes {
             // The other buttons with these names choose the direction of the plane.
@@ -552,30 +561,47 @@ fn place(ui: &mut Ui, cutting: &mut Cutting) {
         ui,
         "The middle of the cut, from the left, front and lower corner of the part.",
     );
-    let mut at = middle(&cutting.tool);
-    ui.horizontal_wrapped(|ui| {
-        for (axis, name) in NAMES.into_iter().enumerate() {
-            let before = at[axis];
-            let is_free = cutting.only.is_none_or(|only| only == axis);
-            let is_changed =
-                ui.add_enabled_ui(is_free, |ui| field(ui, name, &mut at[axis], " mm", 0.1));
-            if is_changed.inner {
-                let mut by = [0.0; 3];
-                by[axis] = at[axis] - before;
-                cutting.tool = moved(&cutting.tool, by);
+    if cutting.layers.is_some() {
+        muted(
+            ui,
+            "Moving it up or down goes from the middle of one layer to that of the next. Write a number for any other height.",
+        );
+    }
+    let before = middle(&cutting.tool);
+    let mut at = before;
+    let is_free = |axis: usize| cutting.only.is_none_or(|only| only == axis);
+    let [x, y, z] = at.each_mut().map(|value| Number::new(value, " mm", 0.1));
+    // The middle of a thin layer has three decimals.
+    let z = Number { decimals: 3, ..z };
+    let fields = [
+        (NAMES[0], is_free(0), x),
+        (NAMES[1], is_free(1), y),
+        (NAMES[2], is_free(2), z),
+    ];
+    let answers = form::numbers(ui, fields);
+    if answers.iter().any(egui::Response::changed) {
+        let by = [0, 1, 2].map(|axis| at[axis] - before[axis]);
+        cutting.tool = moved(&cutting.tool, by);
+        // Whoever writes a number wants just that one.
+        if let Some(layers) = cutting.layers.filter(|_| answers[2].dragged()) {
+            cutting.tool = layers.align(&cutting.tool);
+        }
+    }
+    if let CutTool::Box { from_mm, to_mm } = &mut cutting.tool {
+        let middles = [0, 1, 2].map(|axis| f64::midpoint(from_mm[axis], to_mm[axis]));
+        let mut size = [0, 1, 2].map(|axis| to_mm[axis] - from_mm[axis]);
+        let [width, depth, height] = size.each_mut().map(|value| Number::new(value, " mm", 0.1));
+        let fields = [
+            ("Width", true, width),
+            ("Depth", true, depth),
+            ("Height", true, height),
+        ];
+        let answers = form::numbers(ui, fields);
+        for (axis, answer) in answers.iter().enumerate() {
+            if answer.changed() {
+                let half = size[axis].max(0.1) / 2.0;
+                (from_mm[axis], to_mm[axis]) = (middles[axis] - half, middles[axis] + half);
             }
         }
-    });
-    if let CutTool::Box { from_mm, to_mm } = &mut cutting.tool {
-        ui.horizontal_wrapped(|ui| {
-            for (axis, name) in ["Width", "Depth", "Height"].into_iter().enumerate() {
-                let middle = f64::midpoint(from_mm[axis], to_mm[axis]);
-                let mut size = to_mm[axis] - from_mm[axis];
-                if field(ui, name, &mut size, " mm", 0.1) {
-                    let half = size.max(0.1) / 2.0;
-                    (from_mm[axis], to_mm[axis]) = (middle - half, middle + half);
-                }
-            }
-        });
     }
 }

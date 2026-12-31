@@ -5,7 +5,7 @@ struct Scene {
     // A direction towards the light.
     light: vec4<f32>,
     // The colours of the kinds of movement; the last one is for travels.
-    kinds: array<vec4<f32>, 17>,
+    kinds: array<vec4<f32>, 18>,
     // From the slowest to the fastest.
     speeds: array<vec4<f32>, 3>,
     // The slowest and the fastest speed, whether colours show the speed, and whether travels

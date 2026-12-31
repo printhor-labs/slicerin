@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use slicerin_engine::{
-    Bytes, ExportModel, ImportModel, JobFile, JobKind, ModelFormat, NamedFile, ObjectId, OpenJob,
-    OperationError, PlanObjects, RenameObject, SaveJob, Session, UndoChange, WriteGcode,
-    scan_surface,
+    Bytes, ExportFailure, ExportModel, ImportModel, JobFile, JobKind, ListObjects, ModelFormat,
+    NamedFile, ObjectId, OpenJob, OperationError, PlaceObject, Placement, PlanObjects,
+    RemoveObject, RenameObject, SaveJob, Session, Settings, UndoChange, WriteGcode, scan_surface,
 };
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -356,4 +356,92 @@ fn a_scan_that_cannot_be_used_is_explained() {
         ..request("stone.xyz", &ellipsoid(1.0, |_| true))
     });
     assert!(object.contains("no object 3"), "{object}");
+}
+
+/// Two parts, of which only the skirt around one leaves the bed.
+#[test]
+fn a_failure_becomes_a_small_case() {
+    let mut session = Session::default();
+    let bed = session.settings().work_space();
+    for (name, content, x) in [
+        (
+            "plate.stl",
+            &include_bytes!("../../../fixtures/plate.stl")[..],
+            0.0,
+        ),
+        (
+            "step.stl",
+            &include_bytes!("../../../fixtures/step.stl")[..],
+            bed.width / 2.0 - 7.0,
+        ),
+    ] {
+        let content = Bytes(content.to_vec());
+        let name = name.to_owned();
+        let import = ImportModel {
+            name,
+            content,
+            ..ImportModel::default()
+        };
+        let object = session
+            .run(&import, &())
+            .unwrap()
+            .objects
+            .last()
+            .unwrap()
+            .object;
+        let placement = Placement {
+            offset_mm: [x, 0.0],
+            ..Placement::default()
+        };
+        let place = PlaceObject { object, placement };
+        session.run(&place, &()).unwrap();
+    }
+    let case = session.run(&ExportFailure {}, &()).unwrap();
+    assert!(
+        case.is_repeated && case.problem.contains("not safe"),
+        "{}",
+        case.problem
+    );
+    // The other part has nothing to do with it, and not all of this one is needed.
+    let [width, depth, height] = case.size_mm;
+    assert!(
+        width < 6.0 && depth < 4.0 && height < 2.4,
+        "{:?}",
+        case.size_mm
+    );
+
+    // Who gets the file finds the same.
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&case.content.0)).unwrap();
+    let mut read = |name: &str| {
+        let mut content = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name(name).unwrap(), &mut content).unwrap();
+        content
+    };
+    let job: JobFile = serde_json::from_slice(&read("job.json")).unwrap();
+    let settings: Settings = serde_json::from_slice(&read("settings.json")).unwrap();
+    assert_eq!((settings, job.settings), (*session.settings(), settings));
+    assert!(
+        String::from_utf8(read("readme.txt"))
+            .unwrap()
+            .contains(&case.problem)
+    );
+    let files = job
+        .files()
+        .iter()
+        .map(|file| Bytes(read(&file.name)))
+        .collect();
+    let mut other = Session::default();
+    other.run(&OpenJob { job, files }, &()).unwrap();
+    let plan = other.run(&PlanObjects::default(), &()).unwrap().plan;
+    let error = other
+        .run(&WriteGcode { plan }, &())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not safe"), "{error}");
+
+    // Without a failure there is nothing to export.
+    let object = session.run(&ListObjects {}, &()).unwrap().objects[1].object;
+    session.run(&RemoveObject { object }, &()).unwrap();
+    let nothing = session.run(&ExportFailure {}, &());
+    assert!(matches!(nothing, Err(OperationError::NoFailure)));
 }

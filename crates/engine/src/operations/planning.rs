@@ -15,6 +15,7 @@ use slicerin_kernel::{
 use slicerin_mill::{MillInput, MillPart};
 use slicerin_motion::{Machine, Program};
 
+use super::supports::chosen_triangles;
 use super::{Effect, Operation};
 use crate::document::{ObjectId, Placed};
 use crate::error::OperationError;
@@ -471,9 +472,15 @@ fn prepare(
     }
     let process = match settings.profile {
         Profile::Printer => {
-            let parts = solids.iter().map(|(_, solid, origin)| FdmPart {
+            let chosen = solids
+                .iter()
+                .map(|(placed, ..)| chosen_triangles(placed, &settings, tolerance));
+            let chosen = chosen.collect::<Result<Vec<_>, _>>()?;
+            let parts = solids.iter().zip(&chosen);
+            let parts = parts.map(|((_, solid, origin), chosen)| FdmPart {
                 solid,
                 origin: *origin,
+                supported: chosen.as_deref(),
             });
             let parts: Vec<_> = parts.collect();
             let input = FdmInput {

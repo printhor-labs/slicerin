@@ -101,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [small, medium, large, curved, scan, photos]
+        model: [small, medium, large, curved, antialiased, scan, photos]
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install

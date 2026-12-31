@@ -4,14 +4,15 @@
 
 use std::collections::BTreeSet;
 
+use serde_json::{Value, json};
 use slicerin_engine::{
-    AdjustSettings, Alternative, ArrangeBy, ArrangeObjects, Bytes, ChangeSettings,
+    AdjustSettings, Alternative, ArrangeBy, ArrangeObjects, Bytes, ChangeSettings, ChooseSupports,
     CompareAlternatives, CreateDocument, DrawLayer, DrawObjects, Effect, ForgetTool, ImportModel,
-    InspectObject, KeepTool, KeptTool, LayObject, ListObjects, ListTools, Measurements, Monitor,
-    NewPlacement, ObjectId, OpenJob, OperationError, PlaceObject, Placement, PlanId, PlanObjects,
-    Point2, Preview, Profile, RedoChange, RemoveObject, SaveJob, SectionObject, Session, Settings,
-    SuggestOrientations, ToolLibrary, ToolPlace, TurnObject, UndoChange, UseTool, VerifyPlan,
-    WriteGcode, catalogue,
+    InspectObject, KeepTool, KeptTool, LayObject, ListObjects, ListOverhangs, ListTools,
+    Measurements, Monitor, NewPlacement, ObjectId, OpenJob, OperationError, PlaceObject, Placement,
+    PlanId, PlanObjects, Point2, Preview, Profile, RedoChange, RemoveObject, SaveJob,
+    SectionObject, Session, Settings, SuggestOrientations, SupportChoice, ToolLibrary, ToolPlace,
+    TurnObject, UndoChange, UseTool, VerifyPlan, WriteGcode, catalogue,
 };
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -920,7 +921,9 @@ fn alternatives_are_compared_with_real_plans() {
     let object = import_gate(&mut session);
     let suggest = SuggestOrientations { object, count: 1 };
     let placement = session.run(&suggest, &()).unwrap().suggestions[0].placement;
-    let supports = serde_json::json!({ "process": { "supports": true } });
+    let supports = serde_json::json!({
+        "process": { "supports": true, "support_skip_bridges": false }
+    });
     let supports = supports.as_object().unwrap().clone();
     let wrong = serde_json::json!({ "process": { "walls": 100_000 } });
     let request = CompareAlternatives {
@@ -1078,4 +1081,165 @@ fn tools_are_kept_between_projects() {
     let error = other.run(&used("Drill"), &()).unwrap_err().to_string();
     assert!(error.contains("“4 mm, pine”"), "{error}");
     assert_eq!(other.run(&ListTools {}, &()).unwrap(), left);
+}
+
+/// A leg with a top on both sides of it, so that two surfaces hang in the air.
+fn table() -> Session {
+    let mut session = Session::default();
+    let recipe = json!({ "steps": [
+        { "name": "leg", "do": { "add": { "shape": { "box": { "size_mm": [6, 20, 10] } } } } },
+        { "name": "left", "do": { "add": { "shape": { "box": { "size_mm": [10, 20, 2] } }, "at_mm": [-8, 0, 8] } } },
+        { "name": "right", "do": { "add": { "shape": { "box": { "size_mm": [14, 20, 2] } }, "at_mm": [10, 0, 8] } } },
+    ] });
+    let made = session.call(
+        "create_object",
+        json!({ "name": "table", "recipe": recipe }),
+        &(),
+    );
+    made.unwrap();
+    session
+}
+
+#[test]
+fn supports_are_chosen_one_by_one() {
+    let mut session = table();
+    let call = |session: &mut Session, name: &str, request: Value| session.call(name, request, &());
+    let found = call(&mut session, "list_overhangs", json!({ "object": 1 })).unwrap();
+    assert_eq!(
+        (&found["count"], &found["supported"]),
+        (&json!(2), &json!(0))
+    );
+    assert_eq!(found["is_automatic"], json!(true));
+    let areas: Vec<f64> = found["overhangs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one["area_mm2"].as_f64().unwrap())
+        .collect();
+    assert!(
+        (areas[0] - 280.0).abs() < 1e-6 && (areas[1] - 200.0).abs() < 1e-6,
+        "{areas:?}"
+    );
+    let [large, small] = [0, 1].map(|index| found["overhangs"][index]["at_mm"].clone());
+
+    let choose = |session: &mut Session, choice: Value| {
+        let request = json!({ "object": 1, "choice": choice });
+        let found = session.call("choose_supports", request, &()).unwrap();
+        found["supported"].as_u64().unwrap()
+    };
+    assert_eq!(choose(&mut session, json!({ "all": {} })), 2);
+    assert_eq!(
+        choose(&mut session, json!({ "remove": { "at_mm": [small] } })),
+        1
+    );
+    // Only below the larger one.
+    let widest = |session: &mut Session| {
+        let plan = session.call("plan_objects", json!({}), &()).unwrap()["plan"].clone();
+        let report = session
+            .call("write_gcode", json!({ "plan": plan }), &())
+            .unwrap();
+        let deposits = report["report"]["deposits"].as_array().unwrap().clone();
+        let support = deposits.iter().find(|one| one["role"] == "support");
+        support.map_or(0.0, |one| one["volume_mm3"].as_f64().unwrap())
+    };
+    let one = widest(&mut session);
+    assert_eq!(
+        choose(&mut session, json!({ "add": { "at_mm": [small] } })),
+        2
+    );
+    let both = widest(&mut session);
+    assert!(one > 0.0 && both > 1.5 * one, "{one} {both}");
+    assert_eq!(choose(&mut session, json!({ "none": {} })), 0);
+    assert!(widest(&mut session).abs() < 1e-9);
+
+    // It can be undone, is saved, and is found again when the object is turned around the vertical.
+    call(&mut session, "undo_change", json!({})).unwrap();
+    let job = call(&mut session, "save_job", json!({})).unwrap();
+    assert_eq!(job["objects"][0]["supports"].as_array().unwrap().len(), 2);
+    let mut opened = Session::default();
+    call(&mut opened, "open_job", json!({ "job": job, "files": [] })).unwrap();
+    let turn = json!({ "object": 1, "axis": [0, 0, 1], "angle_rad": 0.5 });
+    call(&mut opened, "turn_object", turn).unwrap();
+    let again = call(&mut opened, "list_overhangs", json!({ "object": 1 })).unwrap();
+    assert_eq!(
+        (&again["count"], &again["supported"]),
+        (&json!(2), &json!(2))
+    );
+    assert_eq!(
+        choose(&mut opened, json!({ "remove": { "at_mm": [large] } })),
+        1
+    );
+
+    // The leg stands on the bed.
+    let wrong = json!({ "object": 1, "choice": { "add": { "at_mm": [[0, 0, 0]] } } });
+    let error = call(&mut opened, "choose_supports", wrong).unwrap_err();
+    assert!(error.to_string().contains("list_overhangs"), "{error}");
+}
+
+#[test]
+fn organic_supports_make_a_safe_program() {
+    let mut volumes = Vec::new();
+    for style in ["lines", "organic"] {
+        let mut session = table();
+        let changes =
+            json!({ "changes": { "process": { "supports": true, "support_style": style } } });
+        session.call("adjust_settings", changes, &()).unwrap();
+        let plan = session.call("plan_objects", json!({}), &()).unwrap()["plan"].clone();
+        let report = session
+            .call("write_gcode", json!({ "plan": plan }), &())
+            .unwrap();
+        let deposits = report["report"]["deposits"].as_array().unwrap().clone();
+        let support = deposits
+            .iter()
+            .find(|one| one["role"] == "support")
+            .unwrap();
+        volumes.push(support["volume_mm3"].as_f64().unwrap());
+    }
+    assert!(volumes[1] > 0.0, "{volumes:?}");
+}
+
+#[test]
+fn bridges_are_left_out_unless_somebody_wants_them() {
+    let mut session = Session::default();
+    let object = import_gate(&mut session);
+    let list = |session: &mut Session| session.run(&ListOverhangs { object }, &()).unwrap();
+    let mut settings = *session.settings();
+    settings.process.supports = true;
+    session.run(&ChangeSettings { settings }, &()).unwrap();
+    let found = list(&mut session);
+    assert!(found.overhangs[0].is_bridge && found.is_automatic);
+    assert_eq!(found.supported, 0);
+    let choose = |session: &mut Session, choice| {
+        let request = ChooseSupports { object, choice };
+        session.run(&request, &()).unwrap().supported
+    };
+    assert_eq!(choose(&mut session, SupportChoice::All {}), 0);
+    let at_mm = vec![found.overhangs[0].at_mm];
+    assert_eq!(choose(&mut session, SupportChoice::Add { at_mm }), 1);
+    choose(&mut session, SupportChoice::Automatic {});
+    settings.process.support_skip_bridges = false;
+    session.run(&ChangeSettings { settings }, &()).unwrap();
+    assert_eq!(list(&mut session).supported, 1);
+}
+
+/// Lists the overhangs of the model `MODEL`.
+#[test]
+#[ignore = "needs a model"]
+#[allow(clippy::print_stdout)]
+fn list_the_overhangs_of_a_model() {
+    let path = std::env::var("MODEL").unwrap();
+    let mut session = Session::default();
+    let request = ImportModel {
+        name: path.rsplit('/').next().unwrap().to_owned(),
+        content: Bytes(std::fs::read(&path).unwrap()),
+        ..ImportModel::default()
+    };
+    let object = session.run(&request, &()).unwrap().objects[0].object;
+    for shape in session.overhangs(object).unwrap().iter().take(40) {
+        let row = &shape.summary;
+        println!(
+            "{:.1} mm² at {:.1} mm, {:.1?}, bridge {}",
+            row.area_mm2, row.height_mm, row.size_mm, row.is_bridge
+        );
+    }
 }

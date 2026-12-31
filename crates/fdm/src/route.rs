@@ -357,10 +357,11 @@ impl<'a> Route<'a> {
         }
         let speed = self.speed(task);
         for (Stretch { path, is_inside }, engagement) in self.held(task) {
-            let speed = if is_inside {
-                speed
+            let (role, speed) = if is_inside {
+                (task.role, speed)
             } else {
-                speed.min(self.settings.process.overhang_speed_mm_s)
+                let most = self.settings.process.overhang_speed_mm_s;
+                (Role::Overhang, speed.min(most))
             };
             for curve in path.curves() {
                 let curve = curve.lifted(&frame);
@@ -369,7 +370,7 @@ impl<'a> Route<'a> {
                     curve,
                     speed,
                     engagement,
-                    role: task.role,
+                    role,
                 }));
             }
         }
@@ -424,6 +425,7 @@ impl<'a> Route<'a> {
             Role::SolidInfill => process.solid_infill_speed_mm_s,
             Role::Infill => process.infill_speed_mm_s,
             Role::Bridge => process.bridge_speed_mm_s,
+            Role::Overhang => process.overhang_speed_mm_s,
             Role::Support => process.support_speed_mm_s,
             Role::PrimeLine => process.prime_line_speed_mm_s,
             Role::Brim | Role::Skirt => process.first_layer_speed_mm_s,

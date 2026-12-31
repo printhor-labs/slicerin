@@ -75,7 +75,7 @@ const HELP: [(&str, &str); 14] = [
          is Y and blue is Z. A ring that is seen from its edge is hidden, so move the camera to reach \
          it. The buttons turn the part by the angle that you write.\n\
          “Lay on a face” waits for a click on the part, and puts that face on the bed. Choose a large \
-         and flat one.",
+         and flat one. Enter or Escape leave this tool.",
     ),
     (
         "Dimensions",

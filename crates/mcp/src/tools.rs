@@ -5,9 +5,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use slicerin_engine::{
-    Bytes, CheckPhotos, Description, DrawLayer, DrawObjects, Effect, ExportModel, ImportModel,
-    JobFile, MakePhotoSheet, ModelFormat, Monitor, NamedFile, ObjectId, OpenJob, Operation,
-    PhotoCheck, PlanId, Report, SaveJob, Session, WriteGcode, catalogue,
+    Bytes, CheckPhotos, Description, DrawLayer, DrawObjects, Effect, ExportFailure, ExportModel,
+    ImportModel, JobFile, MakePhotoSheet, ModelFormat, Monitor, NamedFile, ObjectId, OpenJob,
+    Operation, PhotoCheck, PlanId, Report, SaveJob, Session, WriteGcode, catalogue,
 };
 
 use crate::files::{FileError, Files};
@@ -15,7 +15,8 @@ use crate::viewer::{READ_VIEW, ReadView, SHOW_MODEL, ShowModel, Shown, URI, View
 
 /// Operations with the content of files, which is too long for a conversation. There are tools
 /// that take the name of a file instead.
-const WITH_CONTENT: [&str; 6] = [
+const WITH_CONTENT: [&str; 7] = [
+    ExportFailure::NAME,
     CheckPhotos::NAME,
     MakePhotoSheet::NAME,
     ImportModel::NAME,
@@ -32,6 +33,7 @@ const IMPORT_FILE: &str = "import_file";
 const OPEN_JOB_FILE: &str = "open_job_file";
 const SAVE_JOB_FILE: &str = "save_job_file";
 const SAVE_MODEL: &str = "save_model";
+const SAVE_FAILURE: &str = "save_failure";
 const SAVE_GCODE: &str = "save_gcode";
 const SAVE_PHOTO_SHEET: &str = "save_photo_sheet";
 const CHECK_PHOTO_FILES: &str = "check_photo_files";
@@ -95,6 +97,14 @@ struct SaveModel {
     /// The objects. By default all of them.
     #[serde(default)]
     objects: Vec<ObjectId>,
+}
+
+/// Saves a failure.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SaveFailure {
+    /// Name of the new file, which ends in `.zip`. An existing file is not replaced.
+    file: String,
 }
 
 /// Saves the sheet for photos.
@@ -230,7 +240,7 @@ pub fn view(
     }
 }
 
-fn file_tools() -> [Description; 8] {
+fn file_tools() -> [Description; 9] {
     let object_list = catalogue().into_iter();
     let mut object_list = object_list.filter(|entry| entry.name == ImportModel::NAME);
     let object_list = object_list.next().map(|entry| entry.response);
@@ -269,6 +279,13 @@ fn file_tools() -> [Description; 8] {
             SAVE_MODEL,
             "Saves objects, imported or made here, with all their changes as a 3MF or STL file for \
              other programs.",
+            Effect::Undoable,
+        ),
+        describe::<SaveFailure, Saved>(
+            SAVE_FAILURE,
+            "Saves a ZIP file with the smallest piece of the objects that still cannot be planned and with the \
+             settings, to report a failure of planning or of the check of its program. Offer it to the user when that \
+             happens although the objects and the settings are right.",
             Effect::Undoable,
         ),
         describe::<SavePhotoSheet, SavedSheet>(
@@ -400,6 +417,15 @@ pub fn call(
             let request = ExportModel { objects, format };
             let model = session.run(&request, monitor).map_err(text)?;
             answer(&save(files, file, &model.content.0, None)?)?
+        }
+        SAVE_FAILURE => {
+            let SaveFailure { file } = request(arguments)?;
+            let files = files.ok_or_else(missing)?;
+            if !file.to_ascii_lowercase().ends_with(".zip") {
+                return Err("the name of the file must end in `.zip`".into());
+            }
+            let case = session.run(&ExportFailure {}, monitor).map_err(text)?;
+            answer(&save(files, file, &case.content.0, None)?)?
         }
         SAVE_PHOTO_SHEET => {
             let SavePhotoSheet { file } = request(arguments)?;

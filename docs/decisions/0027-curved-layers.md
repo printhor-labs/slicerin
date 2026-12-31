@@ -28,6 +28,8 @@ Status: accepted and implemented; not yet validated by printing.
    layers stay flat, and a diagnostic says so. Another one tells when only a part of the top is followed.
 8. **A program knows its layers** (`Program::layers`), because curved ones overlap in height.
 
+The beads that nothing covers can follow the surface where the layers do not: see decision 0028.
+
 ## Alternatives
 
 | Alternative | Why not |

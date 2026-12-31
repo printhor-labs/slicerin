@@ -186,7 +186,7 @@ impl Lifter<'_> {
             let closing = Line::new(path.end(), path.start());
             let lifted_area = path.area_integral(self.chord * perimeter)
                 + crate::geometry::PlanarCurve::area_integral(&closing, self.chord);
-            gap <= self.max_gap() && (lifted_area - area).abs() <= 4.0 * self.chord * perimeter
+            gap <= self.chord && (lifted_area - area).abs() <= 4.0 * self.chord * perimeter
         });
         if lifted.is_none() {
             note(NoteKind::LostCurves, edges[0].start, None);
@@ -485,7 +485,28 @@ impl Lifter<'_> {
             let part = curve.trim(run.from.min(run.to), run.from.max(run.to));
             curves.extend(part.map(|part| if run.forward { part } else { part.reversed() }));
         }
-        Path2::new(curves, self.max_gap()).ok()
+        Path2::new(self.closed(curves)?, self.chord).ok()
+    }
+
+    /// The curves of a loop with short sides where two of them do not meet, or `None` if one would have to be longer than
+    /// the largest gap. What follows the boundary, such as a nozzle, cannot jump. Gaps of less than the tolerance stay.
+    fn closed(&self, curves: Vec<Curve2>) -> Option<Vec<Curve2>> {
+        let mut closed: Vec<Curve2> = Vec::with_capacity(curves.len());
+        let starts: Vec<_> = curves.iter().map(Curve::start).collect();
+        for (index, curve) in curves.into_iter().enumerate() {
+            let side = Line::new(curve.end(), starts[(index + 1) % starts.len()]);
+            closed.push(curve);
+            let gap = side.start.distance(side.end);
+            // Written so that a distance of NaN is rejected too.
+            let is_small = gap <= self.max_gap();
+            if !is_small {
+                return None;
+            }
+            if gap > self.chord {
+                closed.push(side.into());
+            }
+        }
+        Some(closed)
     }
 }
 
@@ -520,4 +541,59 @@ fn polygon(edges: &[Edge]) -> Path2 {
     let mut curves: Vec<Curve2> = sides.map(Curve2::from).collect();
     curves.shrink_to_fit();
     Path2::new(curves, 0.0).expect("the edges of a loop are connected")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::TAU;
+
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_test::wasm_bindgen_test as test;
+
+    use crate::boolean::FillRule;
+    use crate::geometry::{Arc2, Curve, Line, Path2, Region2};
+    use crate::primitives::{Point2, Tolerance};
+
+    fn disc(x: f64, radius: f64) -> Region2 {
+        let circle = Arc2::new(Point2::new(x, 0.0), radius, 0.3, TAU).unwrap();
+        let path = Path2::new(vec![circle.into()], 0.0).unwrap();
+        Region2::from_loops(&[path], FillRule::NonZero, &Tolerance::default())
+            .unwrap()
+            .region
+    }
+
+    /// The largest distance between consecutive curves of the boundary.
+    fn widest_gap(region: &Region2) -> f64 {
+        let loops = region.loops().map(|path| {
+            let curves = path.curves();
+            let pairs = curves.iter().zip(curves.iter().cycle().skip(1));
+            pairs
+                .map(|(a, b)| a.end().distance(b.start()))
+                .fold(0.0, f64::max)
+        });
+        loops.fold(0.0, f64::max)
+    }
+
+    /// The outline goes from one circle to another in the form of an S, where they almost touch. Their crossing is not well
+    /// defined there, and a program with a gap would be refused.
+    #[test]
+    fn curves_that_almost_touch_leave_no_gap() {
+        let tolerance = Tolerance::default();
+        for step in -100..100 {
+            let depth = 2e-5 * f64::from(step);
+            for (first, second) in [(0.354, 0.661), (0.7, 5.0), (9.0, 2.0)] {
+                let far = first + second - depth;
+                let corners = [(0.0, -first), (far, -first), (far, 0.0), (0.0, 0.0)];
+                let corners = corners.map(|(x, y)| Point2::new(x, y));
+                let side = |i: usize| Line::new(corners[i], corners[(i + 1) % 4]).into();
+                let base = Path2::new((0..4).map(side).collect(), 0.0).unwrap();
+                let base = Region2::from_loops(&[base], FillRule::NonZero, &tolerance);
+                let round = base.unwrap().region.union(&disc(0.0, first), &tolerance);
+                let cut = round.unwrap().region;
+                let cut = cut.difference(&disc(far, second), &tolerance);
+                let gap = widest_gap(&cut.unwrap().region);
+                assert!(gap <= tolerance.chord, "{first} {second} {depth}: {gap} mm");
+            }
+        }
+    }
 }

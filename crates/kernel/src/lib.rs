@@ -70,7 +70,7 @@ mod solid_tests;
 mod testing;
 
 pub use boolean::{HatchLine, Measured, Note, NoteKind, RegionError, Resolved};
-pub use distance::{Locator, MiddleLine, NearSurface, Outline, Stretch, SurfacePoint};
+pub use distance::{Locator, MiddleLine, NearSurface, Outline, Stretch, SurfacePoint, Tops};
 pub use geometry::{
     Arc2, Arc3, Assembled, Bezier, Curve, Curve2, Curve3, Defect, FittedPath, InvalidNurbs,
     InvalidPath, Line, Mesh, Model, Nurbs, NurbsSurface, PackedSolid, Part, Path2, PlanarCurve,
@@ -85,8 +85,8 @@ pub use morphology::{
     Approximated, Bite, Ceiling, Contact, CurveOffset, Cutter, CutterSurface, Deformation,
     DistanceGrid, EdgeKind, FaceSpot, Finish, Flattened, Footprint, HeightField, Hole, HoleKind,
     Join, Lattice, LatticeKind, LayerField, LayerLimits, Lifted, MaterialField, Mended,
-    NozzleShape, Obstacles, Printed, SeenFrom, SharpLine, Sheet, SolidFace, SurfacePatch, Sweep,
-    Thread, ToolBody, ToolMotion, ToolPose, Touch,
+    NozzleShape, Obstacles, Overhang, Printed, SeenFrom, SharpLine, Sheet, SolidFace, SurfacePatch,
+    Sweep, Thread, ToolBody, ToolMotion, ToolPose, Touch,
 };
 pub use numeric::{Exact, Interval, Orientation};
 pub use primitives::{

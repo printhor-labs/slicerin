@@ -69,6 +69,11 @@ const TOOLS_KEY: &str = "slicerin.tools";
 /// Where the chosen language is kept. `index.html` reads it too.
 const LANGUAGE_KEY: &str = "slicerin.language";
 
+/// Whether the warnings and the notes of a result are visible.
+const SHOWN_KEY: &str = "slicerin.result.shown";
+/// Where the browser keeps whether overhangs have their colours.
+const OVERHANGS_KEY: &str = "slicerin.overhangs.shown";
+
 /// How far this version is for one kind of machine. `README.md` says the same.
 struct Stage {
     name: &'static str,
@@ -155,6 +160,8 @@ pub struct SlicerinApp {
     is_busy: bool,
     /// The height of the page in the last frame.
     page_height: f32,
+    /// The field that the keyboard writes into.
+    typing: Option<egui::output::IMEOutput>,
     /// How high the news in the footer were.
     news_height: f32,
     /// The settings with a name, and the window for them.
@@ -179,6 +186,10 @@ struct Stored {
     tools: ToolLibrary,
     choice: Choice,
     language: Option<Language>,
+    /// Whether the warnings and the notes of a result are visible.
+    shown: Option<[bool; 2]>,
+    /// Whether overhangs have their colours.
+    has_overhangs: Option<bool>,
 }
 
 /// Who wants to use a tool.
@@ -232,6 +243,7 @@ impl SlicerinApp {
             is_touched: false,
             is_busy: false,
             page_height: 0.0,
+            typing: None,
             news_height: 0.0,
             saved: SavedSettings::default(),
             saved_page: SavedPage::default(),
@@ -271,6 +283,12 @@ impl SlicerinApp {
         }
         if let Some(rate) = read(BAUD_RATE_KEY).and_then(|text| text.parse().ok()) {
             app.result_page.printer.use_baud_rate(rate);
+        }
+        if let Some(shown) = read(SHOWN_KEY).and_then(|text| serde_json::from_str(&text).ok()) {
+            app.result_page.recall_shown(shown);
+        }
+        if let Some(has) = read(OVERHANGS_KEY).and_then(|text| text.parse().ok()) {
+            app.view.has_overhangs = has;
         }
         let key = read(KEY_KEY).filter(|key| !key.is_empty());
         let server = read(SERVER_KEY).and_then(|text| serde_json::from_str(&text).ok());
@@ -320,7 +338,7 @@ impl SlicerinApp {
         self.call_claude();
         self.use_shortcuts(ui);
         self.guard(self.has_work());
-        let room = Room::of(ui.available_size());
+        let room = Room::choose(ui.ctx(), ui.available_size(), self.typing.is_some());
         self.adapt(ui, room);
         egui::Panel::top("header")
             .frame(theme::bar_in(room))
@@ -385,6 +403,7 @@ impl SlicerinApp {
             });
         }
         self.show_saved(ui);
+        self.keep_keyboard(ui);
         self.look_at_photos(ui);
         if let Some(job) = self.studio.take_job() {
             // It takes the place of what the assistant wanted to know about the old document.
@@ -394,6 +413,18 @@ impl SlicerinApp {
             self.host.start(job);
         }
         self.announce();
+    }
+
+    /// Asks for the keyboard of a phone as long as a field has the focus. `egui` only does so while the field is on the
+    /// screen, but the page becomes smaller when the keyboard opens and the field may leave it for a moment. The browser
+    /// would then close the keyboard at once.
+    fn keep_keyboard(&mut self, ui: &Ui) {
+        let is_typing = ui.ctx().text_edit_focused();
+        let typing = self.typing.filter(|_| is_typing);
+        self.typing = ui.ctx().output_mut(|output| {
+            output.ime = output.ime.or(typing);
+            output.ime
+        });
     }
 
     /// Tells the user what the printer does, once.
@@ -561,7 +592,8 @@ impl SlicerinApp {
                     self.show_new_parts(before);
                 }
                 Message::Job(run, event) => {
-                    if self.studio.is_running(run) {
+                    // An export has nothing to do with an assistant.
+                    if self.studio.is_running(run) && !self.studio.is_exporting() {
                         match &event {
                             JobEvent::Progress(_) | JobEvent::Scanned(_) => {}
                             JobEvent::Answered(value) => self.answer_waiting(Ok(value.clone())),
@@ -606,6 +638,9 @@ impl SlicerinApp {
         }
         if let Some(answer) = self.studio.take_answer() {
             self.answer_waiting(answer);
+        }
+        if let Some((name, content)) = self.studio.take_exported() {
+            self.host.save_file(&name, &content);
         }
         let dropped = ui.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
         if !dropped.is_empty() {
@@ -814,6 +849,16 @@ impl SlicerinApp {
         let is_running = self.studio.progress().is_some();
         if is_running && pressed(KeyboardShortcut::new(Modifiers::NONE, Key::Escape)) {
             self.perform(Request::Cancel);
+        }
+        // Enter also says that the tool is not wanted any more, unless it presses a control.
+        let is_left = (self.view.is_choosing_face || self.view.is_supporting) && {
+            let has_focus = ui.memory(|memory| memory.focused().is_some());
+            pressed(KeyboardShortcut::new(Modifiers::NONE, Key::Escape))
+                || !has_focus && pressed(KeyboardShortcut::new(Modifiers::NONE, Key::Enter))
+        };
+        if is_left {
+            self.view.is_choosing_face = false;
+            self.view.is_supporting = false;
         }
         let is_detail = self.view.cutting.is_some()
             || self.view.picking.is_some()
@@ -1027,7 +1072,7 @@ impl SlicerinApp {
             for (index, page) in Page::ALL.into_iter().enumerate() {
                 let title = page.title(self.studio.settings().profile);
                 if ui::step(ui, index + 1, title, self.page == page, self.is_done(page)) {
-                    self.go_to(page, Room::of(ui.ctx().content_rect().size()) != Room::Wide);
+                    self.go_to(page, Room::current(ui.ctx()) != Room::Wide);
                 }
             }
         });
@@ -1084,22 +1129,18 @@ impl SlicerinApp {
         let height = ui.spacing().interact_size.y;
         let color = if is_error { theme::ERROR } else { theme::TEXT };
         let text = tr(&text);
-        // To look it up or to ask someone about it.
-        let label = egui::Label::new(RichText::new(&text).color(color)).selectable(true);
         let Some(progress) = progress else {
+            if is_error {
+                return self.explain(ui, &text);
+            }
+            let label = egui::Label::new(RichText::new(&text).color(color)).selectable(true);
             ui.horizontal_wrapped(|ui| {
                 ui.set_min_height(height);
                 ui.add(label.wrap());
             });
-            if is_error {
-                let copy = ui.button(tr("Copy"));
-                let help = tr("Copies the message, to paste it somewhere else");
-                if copy.on_hover_text(help).clicked() {
-                    ui.ctx().copy_text(text);
-                }
-            }
             return;
         };
+        let label = egui::Label::new(RichText::new(&text).color(color)).selectable(true);
         ui.horizontal(|ui| {
             ui.set_min_height(height);
             if ui.button(tr("Cancel")).clicked() {
@@ -1110,6 +1151,53 @@ impl SlicerinApp {
             ui.add(bar.desired_width(width));
             ui.add(label.truncate());
         });
+    }
+
+    /// An error, to look it up or to ask someone about it. What can be done with it is in the same box.
+    fn explain(&mut self, ui: &mut Ui, text: &str) {
+        /// With less space than this, the buttons are below the text.
+        const BESIDE: f32 = 560.0;
+        let has_failure = self.studio.has_failure();
+        let is_beside = !has_failure || ui.available_width() >= BESIDE;
+        let label = RichText::new(text).color(theme::ERROR);
+        let label = egui::Label::new(label).selectable(true).wrap();
+        let mut is_exported = false;
+        let mut buttons = |ui: &mut Ui| {
+            let help = tr("Copies the message, to paste it somewhere else");
+            if ui::copy_button(ui).on_hover_text(help).clicked() {
+                ui.ctx().copy_text(text.to_owned());
+            }
+            if has_failure {
+                let help = "Saves a ZIP file with the settings and the smallest piece of the parts that still fails, \
+                            to report the problem";
+                let export = ui.button(tr("Export for diagnostics"));
+                is_exported = export.on_hover_text(tr(help)).clicked();
+            }
+        };
+        let frame = egui::Frame::new()
+            .fill(theme::INPUT)
+            .stroke(egui::Stroke::new(1.0, theme::ERROR))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(10, 6));
+        frame.show(ui, |ui| {
+            let to_left = egui::Layout::right_to_left(egui::Align::Center);
+            if is_beside {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    buttons(ui);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.add(label));
+                });
+            } else {
+                ui.add(label);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+                    to_left,
+                    buttons,
+                );
+            }
+        });
+        if is_exported {
+            self.studio.export_failure();
+        }
     }
 
     fn page(&mut self, ui: &mut Ui) {
@@ -1138,7 +1226,7 @@ impl SlicerinApp {
                 return;
             }
             Page::Result => {
-                let room = Room::of(ui.ctx().content_rect().size());
+                let room = Room::current(ui.ctx());
                 if let Some(request) = self.result_page.show(ui, &mut self.studio, room) {
                     self.perform(request);
                 }
@@ -1292,7 +1380,9 @@ impl eframe::App for SlicerinApp {
             || self.stored.saved != self.saved
             || self.stored.tools != *self.studio.tools()
             || self.stored.choice != choice
-            || self.stored.language != self.language;
+            || self.stored.language != self.language
+            || self.stored.shown != Some(self.result_page.shown())
+            || self.stored.has_overhangs != Some(self.view.has_overhangs);
         if is_new && let Some(storage) = frame.storage_mut() {
             self.stored = Stored {
                 settings: *self.studio.settings(),
@@ -1300,6 +1390,8 @@ impl eframe::App for SlicerinApp {
                 tools: self.studio.tools().clone(),
                 choice,
                 language: self.language,
+                shown: Some(self.result_page.shown()),
+                has_overhangs: Some(self.view.has_overhangs),
             };
             eframe::App::save(self, storage);
             storage.flush();
@@ -1319,6 +1411,10 @@ impl eframe::App for SlicerinApp {
         if let Some(language) = self.language {
             storage.set_string(LANGUAGE_KEY, language.code().to_owned());
         }
+        if let Ok(shown) = serde_json::to_string(&self.result_page.shown()) {
+            storage.set_string(SHOWN_KEY, shown);
+        }
+        storage.set_string(OVERHANGS_KEY, self.view.has_overhangs.to_string());
         // An empty text takes the place of what the user does not want to keep any more.
         let rate = self.result_page.printer.baud_rate();
         storage.set_string(BAUD_RATE_KEY, rate.to_string());

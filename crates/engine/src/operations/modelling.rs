@@ -492,10 +492,12 @@ pub(super) fn add_standing(
     session: &mut Session,
     object: Object,
     like: Placement,
+    supports: Option<Vec<[f64; 3]>>,
 ) -> Result<ObjectId, OperationError> {
     let placed = Placed {
         object: Arc::new(object),
         placement: like,
+        supports,
     };
     let solid = placed.solid(&session.tolerance)?.clone();
     let mut trial = session.clone();
@@ -705,7 +707,11 @@ impl Operation for SplitObject {
             let name = format!("{} {}", placed.object.title, index + 1);
             let (object, _) = make(session, &name, &recipe, &all, monitor)?;
             let object = Arc::new(object);
-            pieces.push(Placed { object, placement });
+            pieces.push(Placed {
+                object,
+                placement,
+                supports: None,
+            });
         }
 
         // One after another in a row, also those that were above each other.
@@ -876,7 +882,7 @@ pub enum CutSide {
 impl CutObject {
     /// The steps that keep the inside, and those that keep the outside.
     fn steps(&self, placed: &Placed, session: &Session) -> Result<[Action; 2], OperationError> {
-        let stand = Stand::new(placed, session)?;
+        let stand = Stand::new(placed, &session.tolerance)?;
         let bounds = placed.solid(&session.tolerance)?.bounds();
         let half = bounds.size() * 0.5;
         // From the corner of the box to below the middle of the object.
@@ -1011,6 +1017,7 @@ impl Operation for CutObject {
                     pieces.push(Placed {
                         object: piece(session, action, &format!("{title} {}", index + 1))?,
                         placement: placed.placement,
+                        supports: None,
                     });
                 }
                 let bounds = placed.solid(&session.tolerance)?.bounds();
@@ -1170,7 +1177,7 @@ impl Operation for CopyObject {
             let recipe = recipe(&object);
             object.origin = Origin::Recipe { recipe, materials };
         }
-        let id = add_standing(session, object, original.placement)?;
+        let id = add_standing(session, object, original.placement, original.supports)?;
         MadeObject::new(session, id, Vec::new())
     }
 }
@@ -1243,7 +1250,11 @@ impl Operation for CombineObjects {
         let object = Arc::new(object);
         session.history.apply(Command::Combine {
             objects: self.objects.clone(),
-            result: Placed { object, placement },
+            result: Placed {
+                object,
+                placement,
+                supports: None,
+            },
         })?;
         MadeObject::new(session, id, steps)
     }

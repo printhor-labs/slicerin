@@ -98,6 +98,53 @@ impl Locator {
         let chords = members.iter().map(|index| self.chords[*index]);
         locate_among(chords, point, self.outline.tolerance)
     }
+
+    /// How far a point is from the region, in mm: zero inside, and `None` if it is `reach` or more. It is the distance
+    /// to the chords.
+    pub fn distance(&self, point: Point2, reach: f64) -> Option<f64> {
+        if self.chords.is_empty() {
+            return None;
+        }
+        if self.locate(point) != Location::Outside {
+            return Some(0.0);
+        }
+        let nearest = self.nearest(point, reach)?;
+        Some(point.distance(nearest))
+    }
+
+    /// The point of the boundary that is nearest to another one, inside or outside, or `None` if it is `reach` mm away or
+    /// more.
+    ///
+    /// # References
+    ///
+    /// - [Distance from a point to a line segment](https://en.wikipedia.org/wiki/Distance_from_a_point_to_a_line)
+    pub fn nearest(&self, point: Point2, reach: f64) -> Option<Point2> {
+        let count = self.starts.len() - 1;
+        let first = self.row(point.y - reach, count);
+        let last = self.row(point.y + reach, count);
+        // A chord in several rows is only looked at again.
+        let members = &self.members[self.starts[first]..self.starts[last + 1]];
+        let near = members.iter().filter_map(|index| {
+            let Line { start, end } = self.chords[*index];
+            let is_far =
+                point.x + reach < start.x.min(end.x) || point.x - reach > start.x.max(end.x);
+            if is_far {
+                return None;
+            }
+            let along = end - start;
+            let share = (point - start).dot(along) / along.norm_squared();
+            let share = if share.is_nan() {
+                0.0
+            } else {
+                share.clamp(0.0, 1.0)
+            };
+            let place = start.lerp(end, share);
+            Some((point.distance(place), place))
+        });
+        let near = near.filter(|(distance, _)| *distance < reach);
+        let nearest = near.min_by(|a, b| a.0.total_cmp(&b.0));
+        nearest.map(|(_, place)| place)
+    }
 }
 
 /// A stretch of a path that does not cross the boundary of a region.
@@ -478,6 +525,29 @@ mod tests {
 
     fn at(x: f64, y: f64) -> Point2 {
         Point2::new(x, y)
+    }
+
+    #[test]
+    fn the_distance_to_a_ring_ends_at_its_boundary() {
+        let circles = [10.0, 5.0]
+            .map(|radius| Path2::from(Curve2::from(Arc2::circle(Point2::ORIGIN, radius).unwrap())));
+        let ring = Region2::from_loops(&circles, FillRule::EvenOdd, &Tolerance::default());
+        let locator = Locator::new(Outline::new(&ring.unwrap().region, 1e-4));
+        for step in 0..200 {
+            let radius = f64::from(step) / 10.0;
+            let (sin, cos) = (0.6, 0.8);
+            let expected = (radius - 10.0).max(5.0 - radius).max(0.0);
+            let found = locator.distance(at(radius * cos, radius * sin), 3.0);
+            if (expected - 3.0).abs() > 0.01 {
+                assert_eq!(found.is_some(), expected < 3.0, "{radius}: {found:?}");
+            }
+            assert!(
+                (found.unwrap_or(expected) - expected).abs() < 2e-3,
+                "{radius}: {found:?}"
+            );
+        }
+        let nothing = Locator::new(Outline::new(&Region2::EMPTY, 1e-4));
+        assert_eq!(nothing.distance(at(0.0, 0.0), 3.0), None);
     }
 
     fn polygon(corners: &[(f64, f64)]) -> Path2 {

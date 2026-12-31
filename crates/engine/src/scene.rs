@@ -52,7 +52,7 @@ pub struct ScenePlan {
 }
 
 /// The first number of the data. Another one means another version of the program.
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 
 /// The data as it is written.
 #[derive(Serialize, Deserialize)]

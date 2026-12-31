@@ -6,7 +6,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use slicerin_cam::monitor::Monitor;
-use slicerin_kernel::{Bounds3, HoleKind, Point3, Solid, Surface, SurfacePatch, Vec3};
+use slicerin_kernel::{Bounds3, HoleKind, Point3, Solid, Surface, SurfacePatch, Tolerance, Vec3};
 
 use super::inspection::{DefectGroup, defects_of};
 use super::modelling::{MadeObject, StepChange, add_standing, make, materials, recipe};
@@ -634,7 +634,7 @@ impl Session {
     pub fn selection_shape(&self) -> Option<SelectionShape> {
         let selection = self.selection()?;
         let placed = self.document().objects.get(&selection.request.object)?;
-        let stand = Stand::new(placed, self).ok()?;
+        let stand = Stand::new(placed, &self.tolerance).ok()?;
         let line = |line: &Vec<Point3>| line.iter().map(|&point| stand.to_bed(point)).collect();
         Some(SelectionShape {
             object: selection.request.object,
@@ -653,7 +653,7 @@ impl Session {
         object: ObjectId,
         point: Point3,
     ) -> Result<[f64; 3], OperationError> {
-        let stand = Stand::new(self.document().object(object)?, self)?;
+        let stand = Stand::new(self.document().object(object)?, &self.tolerance)?;
         Ok(place(stand.to_recipe(point)))
     }
 }
@@ -663,12 +663,12 @@ impl Session {
 pub(super) struct Stand {
     turn: slicerin_kernel::Rotation3,
     scale: [f64; 3],
-    shift: Vec3,
+    pub shift: Vec3,
 }
 
 impl Stand {
-    pub fn new(placed: &Placed, session: &Session) -> Result<Self, OperationError> {
-        let bounds = placed.solid(&session.tolerance)?.bounds();
+    pub fn new(placed: &Placed, tolerance: &Tolerance) -> Result<Self, OperationError> {
+        let bounds = placed.solid(tolerance)?.bounds();
         let center = bounds.center();
         let turn = placed.placement.rotation();
         Ok(Self {
@@ -688,6 +688,16 @@ impl Stand {
         let [x, y, z] = self.scale;
         let turned = self.turn.inverse() * (point - self.shift - Point3::ORIGIN);
         Point3::new(turned.x / x, turned.y / y, turned.z / z)
+    }
+
+    /// The point of the solid as it stands for one of the recipe.
+    pub fn to_solid(&self, at: [f64; 3]) -> Point3 {
+        self.to_bed(point(at)) - self.shift
+    }
+
+    /// The other way.
+    pub fn of_solid(&self, at: Point3) -> [f64; 3] {
+        place(self.to_recipe(at + self.shift))
     }
 
     /// The normal of a plane, which does not turn like its points if the scales differ.
@@ -822,7 +832,7 @@ impl Operation for EditSelection {
         let placement = session.document().object(object)?.placement;
         recipe.steps.push(step);
         let (plug, steps) = make(session, &name, &recipe, &materials(session), monitor)?;
-        let id = add_standing(session, plug, placement)?;
+        let id = add_standing(session, plug, placement, None)?;
         MadeObject::new(session, id, steps)
     }
 }

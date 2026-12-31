@@ -121,6 +121,25 @@ pub fn sparse(
     Ok(paths.into_iter().map(|path| Chain { path, bead }).collect())
 }
 
+/// Lines along X with a distance between them. They are not joined, because the ends move from layer to layer, and what
+/// joins them would be in the air.
+///
+/// # References
+///
+/// - [Hatching](https://en.wikipedia.org/wiki/Hatching)
+pub fn straight(area: &Region2, spacing: f64, bead: Bead, tolerance: &Tolerance) -> Vec<Chain> {
+    let rows = area.hatch(Rotation2::IDENTITY, spacing, tolerance.chord);
+    let rows = rows.into_iter().filter(|row| {
+        // Shorter ones only make the nozzle stop and go.
+        row.line.start.distance(row.line.end) > bead.width / 2.0
+    });
+    rows.map(|row| Chain {
+        path: Curve2::from(row.line).into(),
+        bead,
+    })
+    .collect()
+}
+
 /// Joins lines of consecutive rows into chains that go back and forth.
 ///
 /// Each chain continues with the nearest end in the next row. It stops where the

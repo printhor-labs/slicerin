@@ -30,7 +30,7 @@ struct Case {
     /// Memory hardly depends on the machine. A browser gives at most 4096 MiB.
     mebibytes: usize,
     /// Whether the layers follow the top.
-    is_curved: bool,
+    shape: LayerShape,
 }
 
 /// A binary STL file with a ring of 84 mm. The waves change its section in every layer, as in
@@ -112,7 +112,7 @@ fn measure(case: Case) {
         others,
         seconds: most_seconds,
         mebibytes: most_mebibytes,
-        is_curved,
+        shape,
     } = case;
     let begin = now();
     let mut session = Session::default();
@@ -131,9 +131,9 @@ fn measure(case: Case) {
         ..ImportModel::default()
     };
     session.run(&request, &()).unwrap();
-    if is_curved {
+    if shape != LayerShape::Flat {
         let mut settings = *session.settings();
-        settings.process.layer_shape = LayerShape::Conformal;
+        settings.process.layer_shape = shape;
         settings.machine.nozzle_length_mm = 15.0;
         session.run(&ChangeSettings { settings }, &()).unwrap();
     }
@@ -164,7 +164,7 @@ fn small() {
         others: Vec::new(),
         seconds: 1.0,
         mebibytes: 32,
-        is_curved: false,
+        shape: LayerShape::Flat,
     });
 }
 
@@ -178,7 +178,7 @@ fn medium() {
         others: Vec::new(),
         seconds: 15.0,
         mebibytes: 256,
-        is_curved: false,
+        shape: LayerShape::Flat,
     });
 }
 
@@ -192,7 +192,7 @@ fn large() {
         others: Vec::new(),
         seconds: 90.0,
         mebibytes: 1536,
-        is_curved: false,
+        shape: LayerShape::Flat,
     });
 }
 
@@ -207,7 +207,22 @@ fn curved() {
         others: Vec::new(),
         seconds: 15.0,
         mebibytes: 512,
-        is_curved: true,
+        shape: LayerShape::Conformal,
+    });
+}
+
+/// The same lens with level layers, whose beads follow it.
+#[test]
+#[ignore = "measures the speed, which needs --release"]
+fn antialiased() {
+    measure(Case {
+        name: "antialiased, 80,000 triangles",
+        file: "model.stl",
+        model: lens(200, 100),
+        others: Vec::new(),
+        seconds: 15.0,
+        mebibytes: 512,
+        shape: LayerShape::Antialiased,
     });
 }
 
@@ -279,7 +294,7 @@ fn scan() {
         others: Vec::new(),
         seconds: 90.0,
         mebibytes: 768,
-        is_curved: false,
+        shape: LayerShape::Flat,
     });
 }
 
@@ -321,6 +336,6 @@ fn photos() {
         others: others.collect(),
         seconds: 120.0,
         mebibytes: 1024,
-        is_curved: false,
+        shape: LayerShape::Flat,
     });
 }

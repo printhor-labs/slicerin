@@ -115,6 +115,9 @@ impl PartialEq for Form {
 pub struct Placed {
     pub object: Arc<Object>,
     pub placement: Placement,
+    /// A point on each overhang that gets supports, in the coordinates of the recipe. `None` leaves it to the settings.
+    /// Points that are on no overhang, because the object was turned or changed, do nothing.
+    pub supports: Option<Vec<[f64; 3]>>,
 }
 
 impl Placed {
@@ -155,6 +158,7 @@ impl From<Object> for Placed {
         Self {
             object: Arc::new(object),
             placement: Placement::default(),
+            supports: None,
         }
     }
 }
@@ -196,6 +200,8 @@ pub enum Command {
     /// Gives an object another form or name, in the same place.
     Reshape(ObjectId, Arc<Object>),
     Place(Vec<(ObjectId, Placement)>),
+    /// Chooses the overhangs that get supports.
+    Support(ObjectId, Option<Vec<[f64; 3]>>),
     ChangeSettings(Box<Settings>),
 }
 
@@ -247,6 +253,11 @@ impl Document {
                     placed.placement = *placement;
                     document.objects.insert(*id, placed);
                 }
+            }
+            Command::Support(id, chosen) => {
+                let mut placed = self.object(*id)?.clone();
+                placed.supports.clone_from(chosen);
+                document.objects.insert(*id, placed);
             }
             Command::ChangeSettings(settings) => {
                 settings.validate().map_err(OperationError::Settings)?;

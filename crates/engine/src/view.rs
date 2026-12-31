@@ -130,7 +130,7 @@ impl Preview {
     pub const STRIDE: usize = 10;
 
     /// The kinds of movement that work: they lay down material, or cut. The number of a kind is its position.
-    pub const ROLES: [Role; 16] = [
+    pub const ROLES: [Role; 17] = [
         Role::OuterWall,
         Role::InnerWall,
         Role::SolidInfill,
@@ -140,6 +140,7 @@ impl Preview {
         Role::Support,
         Role::Brim,
         Role::PrimeLine,
+        Role::Overhang,
         Role::Cut,
         Role::Engrave,
         Role::Score,

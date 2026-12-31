@@ -27,11 +27,11 @@ Status: accepted and implemented.
 6. **A cut has a plane or a box** (`CutObject`) and keeps the inside, the outside or both, each as an object. `CutTool::outline` gives the lines
    where it meets the object. It is only for drawing and decides nothing.
 7. **The page has three contexts, and shows one at a time**:
-   - The **whole part**: name, position, orientation, dimensions, `Cut…`, export.
+   - The **whole part**: name, position, orientation, dimensions, export.
    - A **detail**: what is selected and only its actions.
    - A **cut**: the tool, how it moves, and what remains.
 
-   Buttons over the scene choose what a click selects. `Escape` leads back to the whole part. The parts are a list, and look different from the buttons that act on all of them.
+   Buttons over the scene choose what a click selects, and the cut is beside them. `Enter` and `Escape` leave “Lay on a face”. `Escape` leads back to the whole part. The parts are a list, and look different from the buttons that act on all of them.
 8. **A cut moves in the scene** by arrows along the axes, or freely by its middle. The user can allow a single axis. Fields do the same without a pointer.
 9. **Suggested sizes fit the part**: a radius or chamfer starts at a tenth of the shortest side of the selection, at most 1 mm.
 

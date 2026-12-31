@@ -1,15 +1,14 @@
 //! New parts from basic shapes, and the dimensions of the selected one.
 
-use eframe::egui::{DragValue, RichText, Ui};
+use eframe::egui::Ui;
 use serde_json::{Value, json};
 use slicerin_engine::{Dimension, Recipe};
 
 use super::card;
+use super::form::{self, Number};
 use super::help::muted;
-use super::settings::tidy;
 use crate::language::tr;
 use crate::studio::Studio;
-use crate::theme;
 
 /// The shapes that the user can start with. An assistant can make any other part.
 fn shapes() -> [(&'static str, Value); 5] {
@@ -99,20 +98,20 @@ pub fn dimensions(ui: &mut Ui, studio: &mut Studio) {
     card(ui, "Dimensions", |ui| {
         for (name, dimension) in &recipe.parameters {
             let label = tr(&name.replace('_', " "));
-            ui.horizontal(|ui| match dimension {
+            match dimension {
                 Dimension::Number(before) => {
-                    let label = ui.label(RichText::new(label).color(theme::MUTED));
                     let mut value = *before;
                     // Making the part again takes time, so it waits for the end of the change.
                     let id = ui.scope_id().with(name);
                     if let Some(draft) = ui.data(|data| data.get_temp::<f64>(id)) {
                         value = draft;
                     }
-                    let widget = DragValue::new(&mut value)
-                        .max_decimals(3)
-                        .custom_formatter(|value, _| tidy(value).to_string())
-                        .update_while_editing(false);
-                    let response = theme::number(ui, 82.0, 0.2, widget).labelled_by(label.id);
+                    let number = Number {
+                        decimals: 3,
+                        is_live: false,
+                        ..Number::new(&mut value, "", 0.2)
+                    };
+                    let response = form::number(ui, &label, number);
                     let is_done =
                         response.changed() && !response.dragged() || response.drag_stopped();
                     if is_done {
@@ -125,10 +124,9 @@ pub fn dimensions(ui: &mut Ui, studio: &mut Studio) {
                     }
                 }
                 Dimension::Calculation(text) => {
-                    ui.label(RichText::new(label).color(theme::MUTED));
-                    ui.label(format!("= {text}"));
+                    form::row(ui, &label, |ui| ui.label(format!("= {text}")));
                 }
-            });
+            }
         }
     });
 }

@@ -5,11 +5,13 @@
 mod medial;
 mod outline;
 mod surface;
+mod tops;
 
 pub use medial::MiddleLine;
 pub use outline::{Locator, Outline, Stretch};
 pub(crate) use surface::closest_of_triangle;
 pub use surface::{NearSurface, SurfacePoint};
+pub use tops::Tops;
 
 use crate::geometry::{Line, Region2};
 use crate::primitives::Point2;

@@ -6,5 +6,5 @@
 /crates/*/fuzz/corpus/
 /crates/*/fuzz/artifacts/
 *.stl
-*.md
+/*.md
 !/README.md

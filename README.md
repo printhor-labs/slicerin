@@ -60,7 +60,10 @@ The web app and the command line turn STL and 3MF files, and point clouds of sca
 | Selection and cuts | Selects holes, also windows and doors, surfaces, rings, loops and defects, by a click or from an assistant, and offers what can be done with them: fill, make a part that fits, move, smooth, round, chamfer or repair. Cuts with a plane or a box that moves in the scene | **Beta** |
 | Part creation | Parts from named dimensions and steps: primitives, extrusions, threads, lattices, round edges, textures, and faces that can be moved | **Beta** |
 | 3D printing | Walls of variable width, infill patterns, bridges, supports, brim, seams and cooling, for Marlin, Klipper and Printhor; parts have been printed with Printhor | **Beta** |
+| Overhangs and supports | Colours what hangs in the air, and lets you choose which overhangs get supports: all, none or one by one, without those that are only bridges. Supports are lines or branches like a tree. What would start in the air is cut off, with a warning. Only tried in simulation in this form | **Beta** |
+| Export for diagnostics | If the parts cannot be sliced, a ZIP file with the smallest piece that still fails and the settings, found by slicing pieces again and again; also in the command line and for assistants | **Beta** |
 | Curved layers (CLFDM) | Layers that follow a top that is almost level, so that it has no steps, with a check that nozzle and head do not touch the print. Only tried in simulation; no part has been printed with it yet | **Beta** |
+| Z anti-aliasing | Flat layers whose visible beads rise and sink to the surface, so that gentle slopes have lower steps. Only tried in simulation; no part has been printed with it yet | **Beta** |
 | Verified motion | Plans speeds within the limits of speed, acceleration and jerk (S-curves) of the machine, and checks each program before it writes G-code | **Beta** |
 | Browser app | Opens, places, slices and previews parts without a network, in English and Spanish, and on a phone | **Beta** |
 | Accessible version | The same functions for the keyboard and screen readers; people with screen readers have not tried it yet | **Beta** |
@@ -289,6 +292,38 @@ each one rises and falls with the surface, thinner at some places and thicker at
 - **What is safe**: the first layer stays flat, and no G-code is written if the nozzle or the head would touch the print. **No part has been printed with it
   yet**, so watch the first one.
 
+### Z anti-aliasing
+
+With `layer_shape` = `antialiased` the layers stay flat. Only the beads that nothing covers, the treads of the steps, rise and sink to the surface of the part,
+by at most half a layer, with as much more or less material as they are thicker or thinner:
+
+```json
+{ "process": { "layer_shape": "antialiased", "min_layer_height_mm": 0.05, "max_layer_height_mm": 0.3 }, "machine": { "nozzle_tip_mm": 1 } }
+```
+
+- **When to use it**: for gentle slopes on parts that are otherwise steep, tall or detailed, or if the head has too little room for curved layers. Those remove
+  the steps of a large smooth top better. A level top between two layers also gets its exact height.
+- **What limits it**: `min_layer_height_mm`, `max_layer_height_mm` and `max_layer_slope_deg`. A wide tip of the nozzle and thin layers allow less slope. Steep surfaces
+  do not change, nor do surfaces that look down, bridges and supports.
+- **The printer**: Z moves to and fro within a layer, so it must not have backlash. With Printhor, turn on `with-z-antialiasing` in Printhor Studio: it limits the jumps of
+  the speed of Z (`M205 Z`) and keeps Z in time with input shaping. **No part has been printed with it yet.**
+
+### Overhangs and supports
+
+The tool **Supports** over the scene colours what hangs in the air: with supports, without them, and bridges. A click on a surface adds or removes its
+supports, and **Mark all**, **Clear all** and **Automatic** change all of them at once. The choice belongs to the part, also when it is turned.
+
+- **Bridges** (`support_skip_bridges`, on at first): surfaces held at both ends, up to 30 mm long, are left out when all are marked at once. A click still
+  adds them.
+- **Form** (`support_style`): `lines` is firmer and best for large level areas; `organic` makes branches that need less material and touch the part less.
+- **Gap** (`support_air_mm`, 0 at first): the supports touch what they hold up. If they are hard to remove, try 0.1 or 0.2 mm. The older settings
+  `support_gap_layers` and `support_gap_mm` are read and ignored.
+- **Hold on to the supports** (`support_ties`, `support_tie_height_mm`): at regular heights, a line joins each support with the nearest place of the outline of
+  the part, up to 15 mm away. It leaves small marks.
+- **What has nothing below it** is not printed: a support that would start in the air is cut off from there up, and a warning shows the place.
+
+Below a steep slope a support only touches the edge of each step, because the wall of the part is beside it.
+
 ### Prime line
 
 The setting `prime_line` prints thick lines along a side of the bed (`front`, `back`, `left` or `right`) before everything else, to clean and
@@ -361,6 +396,7 @@ slicerin settings > settings.json          # the default settings; edit what you
 slicerin slice part.stl --settings settings.json -o part.gcode --save-job part.json
 slicerin slice --job part.json -o again.gcode      # the same G-code again
 slicerin slice a.stl b.stl plate.3mf -o all.gcode   # several files, next to each other
+slicerin slice part.stl -o part.gcode --save-failure case.zip     # if it fails, a small file to report it
 slicerin slice part.stl --dump stages --layer 42   # the intermediate results of a layer, as SVG and JSON
 ```
 

@@ -61,16 +61,17 @@ pub struct MachineSettings {
     pub bezier_curves: bool,
     /// The firmware of the controller, which decides the commands.
     pub firmware: Firmware,
-    /// Diameter of the flat end of the nozzle around its hole, in mm. Only curved layers need it. The larger it is, the
-    /// less slope they may have.
+    /// Diameter of the flat end of the nozzle around its hole, in mm. Only curved layers and
+    /// beads that follow the surface need it. The larger it is, the less slope they may have.
     pub nozzle_tip_mm: f64,
-    /// Angle of the cone of the nozzle, from side to side, in degrees. Only curved layers need it.
+    /// Angle of the cone of the nozzle, from side to side, in degrees. Only curved layers and beads that
+    /// follow the surface need it.
     pub nozzle_cone_deg: f64,
     /// How far the nozzle comes out below everything else that moves with it, such as the heater block or the fan duct,
     /// in mm. Curved layers rise less than this below the head, so measure it.
     pub nozzle_length_mm: f64,
     /// Diameter of a circle around the nozzle that contains everything that moves with it, in mm. Only curved layers
-    /// need it.
+    /// and beads that follow the surface need it.
     pub head_diameter_mm: f64,
 }
 
@@ -110,6 +111,25 @@ pub enum LayerShape {
     /// The layers follow the top of the part where it is almost level, so that it has no steps. The nozzle also moves
     /// up and down while it prints. Measure the nozzle and the head of the printer first.
     Conformal,
+    /// The layers are level, but the beads that nothing covers rise and sink to the surface of the part, by at most half a
+    /// layer (Z anti-aliasing). It hides the steps of slopes that are almost level, and needs less room for the head than
+    /// curved layers.
+    Antialiased,
+    /// Curved layers, whose beads that nothing covers also rise and sink to the surface. The layers follow what they can,
+    /// and the beads hide the steps that remain. It has the most movements of Z.
+    ConformalAntialiased,
+}
+
+impl LayerShape {
+    /// Whether the layers follow the top of the part.
+    pub fn is_curved(self) -> bool {
+        matches!(self, Self::Conformal | Self::ConformalAntialiased)
+    }
+
+    /// Whether the beads that nothing covers follow the surface.
+    pub fn is_antialiased(self) -> bool {
+        matches!(self, Self::Antialiased | Self::ConformalAntialiased)
+    }
 }
 
 /// The shape of the infill with gaps.
@@ -123,6 +143,18 @@ pub enum InfillPattern {
     Grid,
     /// A curved surface, about equally strong in all directions.
     Gyroid,
+}
+
+/// The form of the supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportStyle {
+    /// Sheets of lines, straight down. They hold up any shape firmly.
+    #[default]
+    Lines,
+    /// Branches that become thicker and join on their way down, around the part. They touch it less, need less
+    /// material and are easier to remove.
+    Organic,
 }
 
 /// Where thick lines are printed before everything else, to clean and fill the nozzle.
@@ -175,17 +207,20 @@ pub struct MaterialSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProcessSettings {
-    /// Whether the layers are flat or follow the top of the part.
+    /// Whether the layers are flat or follow the top of the part, or only the beads that can be seen from above do.
     pub layer_shape: LayerShape,
     /// Height of the layers, in mm.
     pub layer_height_mm: f64,
     /// Height of the first layer, in mm.
     pub first_layer_height_mm: f64,
-    /// Height of the thinnest place of a curved layer, in mm.
+    /// Height of the thinnest place of a curved layer, or of a bead that follows the surface, in mm.
     pub min_layer_height_mm: f64,
-    /// Height of the thickest place of a curved layer, in mm. It is at most the width of the narrowest bead.
+    /// Height of the thickest place of a curved layer, or of a bead that follows the surface, in mm. A curved layer is
+    /// at most as high as the narrowest bead is wide, and a bead as high as it is wide. Beads can only rise if this is more than
+    /// the height of the layers.
     pub max_layer_height_mm: f64,
-    /// Largest slope of a curved layer, in degrees. The shape of the nozzle and the head may allow less.
+    /// Largest slope of a curved layer, or of a bead that follows the surface, in degrees. The shape of the nozzle and the
+    /// head may allow less.
     pub max_layer_slope_deg: f64,
     /// Width of the beads, in mm.
     pub bead_width_mm: f64,
@@ -249,12 +284,34 @@ pub struct ProcessSettings {
     pub bridge_speed_mm_s: f64,
     /// Whether what hangs in the air gets supports, to be removed afterwards.
     pub supports: bool,
-    /// Surfaces that lean more than this from the vertical get supports, in degrees.
+    /// Whether overhangs that are held at both ends, such as the top of a window, are left out when all of them get
+    /// supports at once. The nozzle crosses them as bridges. Those longer than 30 mm still get supports.
+    pub support_skip_bridges: bool,
+    /// The form of the supports.
+    pub support_style: SupportStyle,
+    /// Surfaces that lean more than this from the vertical are overhangs, which need supports, in degrees.
     pub support_angle_deg: f64,
-    /// Part of the supports that is filled, from 0 to 1.
+    /// Largest angle of organic branches from the vertical, in degrees.
+    pub support_branch_angle_deg: f64,
+    /// Diameter that organic branches reach far below their tips, in mm. They stay thinner where there is no room.
+    pub support_branch_diameter_mm: f64,
+    /// Part of the supports that is filled, from 0 to 1. With organic ones, it decides how far the tips of the branches are apart.
     pub support_density: f64,
-    /// Number of empty layers between the supports and the part.
-    pub support_gap_layers: u32,
+    /// Height of the air between the supports and what they hold up, in mm. With zero they touch, which holds best. If they
+    /// are hard to remove, 0.1 or 0.2 helps, but the first beads sink a little. If it is not as high as some layers, the
+    /// highest bead of the supports is thinner.
+    pub support_air_mm: f64,
+    /// Whether lines hold on to the supports: at regular heights, one joins each support with the nearest place of the
+    /// outline of the part, so that high and thin supports do not fall over. The lines leave small marks.
+    pub support_ties: bool,
+    /// Height between two of these lines, in mm.
+    pub support_tie_height_mm: f64,
+    /// Older settings had a gap here that was too large to hold anything up, at first in whole layers and then as
+    /// `support_gap_mm`. Both are read and ignored.
+    #[doc(hidden)]
+    #[serde(skip_serializing, alias = "support_gap_mm")]
+    #[schemars(skip)]
+    pub support_gap_layers: serde::de::IgnoredAny,
     /// Distance between the supports and the sides of the part, in mm.
     pub support_distance_mm: f64,
     /// Speed of the supports, in mm/s.
@@ -346,9 +403,16 @@ impl Default for ProcessSettings {
             overhang_speed_mm_s: 15.0,
             bridge_speed_mm_s: 25.0,
             supports: false,
+            support_skip_bridges: true,
+            support_style: SupportStyle::Lines,
             support_angle_deg: 50.0,
+            support_branch_angle_deg: 40.0,
+            support_branch_diameter_mm: 4.0,
             support_density: 0.15,
-            support_gap_layers: 1,
+            support_air_mm: 0.0,
+            support_ties: false,
+            support_tie_height_mm: 5.0,
+            support_gap_layers: serde::de::IgnoredAny,
             support_distance_mm: 0.7,
             support_speed_mm_s: 50.0,
         }
@@ -673,16 +737,29 @@ impl FdmSettings {
                 89.0,
             ),
             (
+                "process.support_branch_angle_deg",
+                process.support_branch_angle_deg,
+                1.0,
+                70.0,
+            ),
+            (
+                "process.support_branch_diameter_mm",
+                process.support_branch_diameter_mm,
+                0.5,
+                50.0,
+            ),
+            (
                 "process.support_density",
                 process.support_density,
                 0.01,
                 1.0,
             ),
+            ("process.support_air_mm", process.support_air_mm, 0.0, 10.0),
             (
-                "process.support_gap_layers",
-                count(process.support_gap_layers),
-                0.0,
-                100.0,
+                "process.support_tie_height_mm",
+                process.support_tie_height_mm,
+                0.1,
+                LARGE,
             ),
             (
                 "process.support_distance_mm",

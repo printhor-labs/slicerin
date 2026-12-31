@@ -5,9 +5,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use slicerin_engine::{
-    ArrangeObjects, Bytes, ChangeSettings, Gcode, GetSettings, JobFile, Monitor, OpenJob,
-    Operation, PlanObjects, PlanSummary, Profile, Report, Role, SaveJob, Session, Settings, Stage,
-    StageFile, WriteGcode, catalogue, stage_files,
+    ArrangeObjects, Bytes, ChangeSettings, ExportFailure, Gcode, GetSettings, JobFile, Monitor,
+    OpenJob, Operation, PlanObjects, PlanSummary, Profile, Report, Role, SaveJob, Session,
+    Settings, Stage, StageFile, WriteGcode, catalogue, stage_files,
 };
 
 use crate::SliceArgs;
@@ -33,9 +33,33 @@ pub fn slice(args: &SliceArgs, output: &mut impl Write) -> Result<(), CommandErr
         save(path, to_json(path, &job)?)?;
     }
 
+    let result = write(&mut session, args, output);
+    if let (Err(CommandError::Operation(_)), Some(path)) = (&result, &args.save_failure) {
+        let case = session.run(&ExportFailure {}, &())?;
+        save(path, &case.content.0)?;
+        let [x, y, z] = case.size_mm;
+        tracing::info!(
+            "saved the failure: {} triangles, {x:.1} × {y:.1} × {z:.1} mm, {}",
+            case.triangles,
+            if case.is_repeated {
+                "which fail in the same way"
+            } else {
+                "which do not fail in the same way"
+            }
+        );
+    }
+    result
+}
+
+/// Plans the document and writes its G-code.
+fn write(
+    session: &mut Session,
+    args: &SliceArgs,
+    output: &mut impl Write,
+) -> Result<(), CommandError> {
     let planned = match &args.dump {
         None => session.run(&PlanObjects::default(), &())?,
-        Some(folder) => plan_and_dump(&mut session, folder, args.layer)?,
+        Some(folder) => plan_and_dump(session, folder, args.layer)?,
     };
     warn(&planned.diagnostics);
     let Gcode { text, report } = session.run(&WriteGcode { plan: planned.plan }, &())?;
@@ -203,6 +227,7 @@ fn describe(
             Role::Bridge => "bridges",
             Role::Support => "supports",
             Role::Brim => "brim",
+            Role::Overhang => "overhanging walls",
             Role::PrimeLine => "prime line",
             Role::Cut => "cuts",
             Role::Engrave => "engraving",

@@ -464,7 +464,9 @@ async function main(browser, server) {
     await showText(false);
     await picture("hole");
     await pressNamed("Whole part");
-    await pressNamed("Cut…");
+    await pressNamed("Supports");
+  await picture("supports");
+  await pressNamed("Cut");
     await pressNamed("With a box");
     await pressNamed("Only X");
     await showText(true);
@@ -488,7 +490,7 @@ async function main(browser, server) {
     await picture("cut-parts");
     await pressNamed("Undo");
     await showText(true);
-    await until(() => run(`Boolean(${named("Cut…")}) && !document.getElementById("text").innerText.includes("2 parts on the bed")`),
+    await until(() => run(`Boolean(${named("Cut")}) && !document.getElementById("text").innerText.includes("2 parts on the bed")`),
       "the part is whole again");
     await showText(false);
   };
@@ -624,12 +626,14 @@ async function main(browser, server) {
   // The field has a number already, so it is replaced.
   await writeLayer("12");
   await showText(false);
+  await pressNamed("Only this one");
   await pressNamed("Real model below");
   await pressNamed("Path");
   await picture("model-below");
   await pressNamed("Next warning");
   await picture("warning");
   await pressNamed("Real model below");
+  await pressNamed("Only this one");
   await pressNamed("Previous warning");
   await pressNamed("Discard result");
   await says("The result is discarded");
@@ -1035,6 +1039,27 @@ async function main(browser, server) {
   check(middle !== top, "the first swipe scrolls the page of a phone");
   await swipe(320);
   check(await shot() !== middle && await values() === before, "a swipe over a number scrolls and changes nothing");
+  // The keyboard of a phone is open as long as the hidden field has the focus. It makes the page smaller.
+  await run(`window.keyboard = []; for (const type of ["focus", "blur"])
+    document.getElementById("typed").addEventListener(type, () => window.keyboard.push(type))`);
+  const isTyping = () => run(`document.activeElement.id === "typed"`);
+  for (let y = 200; y <= 560 && !await isTyping(); y += 24) {
+    await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 330, y }] });
+    await sleep(60);
+    await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await sleep(300);
+  }
+  check(await isTyping(), "a finger on a number opens the keyboard of a phone");
+  await run(`window.keyboard.length = 0`);
+  for (const height of [560, 470, 400, 360]) {
+    await send("Emulation.setDeviceMetricsOverride", { width: 390, height, deviceScaleFactor: 1, mobile: true });
+    await sleep(120);
+  }
+  await settled();
+  check(await isTyping() && await run(`window.keyboard.length === 0`), "the keyboard stays open while the page gets smaller");
+  await picture("keyboard");
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 660, deviceScaleFactor: 1, mobile: true });
+  await settled();
   await drop("00.jpg", readFileSync(join(FIXTURES, "photos", "00.jpg")));
   await says("1 fotos listas");
   await showText(true);

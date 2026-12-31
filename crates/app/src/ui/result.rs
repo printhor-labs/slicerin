@@ -159,6 +159,16 @@ impl ResultPage {
         }
     }
 
+    /// Whether the warnings and the notes are visible. The user chooses this once for all results.
+    pub fn shown(&self) -> [bool; 2] {
+        [self.shows_warnings, self.shows_notes]
+    }
+
+    /// Uses what the user has chosen earlier.
+    pub fn recall_shown(&mut self, [warnings, notes]: [bool; 2]) {
+        (self.shows_warnings, self.shows_notes) = (warnings, notes);
+    }
+
     /// Goes to where the printer is now, if the user wants to see that.
     pub fn follow_printer(&mut self, ui: &Ui, sliced: Option<&Arc<Sliced>>) {
         let time = self.printer.time(ui);
@@ -532,9 +542,9 @@ impl ResultPage {
         }
         let choice = ui.checkbox(&mut self.options.shows_model, tr("Real model below"));
         choice.on_hover_text(tr(
-            "Shows the model, cut open where the layer below ends, instead of the filament of the \
-             layers below. So you can see its inside, and compare its shape with the filament of \
-             this layer.",
+            "Shows the model, cut open where the layer below ends. With \"Only this one\" it takes \
+             the place of the layers below, so you can see its inside and compare its shape with \
+             the filament of this layer.",
         ));
     }
 
@@ -550,9 +560,6 @@ impl ResultPage {
         }
         if sliced.preview.milled.is_some() || sliced.preview.is_turned() {
             options.shows_model = self.shows_remains;
-        } else if options.shows_model {
-            // The parts take the place of the layers below.
-            options.layers[0] = options.layers[1];
         }
         options
     }
@@ -1344,6 +1351,7 @@ fn name(role: Role) -> &'static str {
         Role::Bridge => "Bridges",
         Role::Support => "Supports",
         Role::Brim => "Brim",
+        Role::Overhang => "Overhanging walls",
         Role::PrimeLine => "Prime line",
         Role::Cut => "Cut",
         Role::Engrave => "Engraving",
