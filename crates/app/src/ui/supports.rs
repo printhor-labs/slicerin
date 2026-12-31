@@ -59,8 +59,7 @@ impl SupportCard {
                     let middle = egui::pos2(rect.left() + 6.0, rect.center().y);
                     let square = egui::Rect::from_center_size(middle, egui::Vec2::splat(12.0));
                     ui.painter().rect_filled(square, 3.0, color);
-                    let label =
-                        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, name.text());
+                    let label = egui::WidgetInfo::labeled(egui::Role::Label, true, name.text());
                     response.widget_info(|| label.clone());
                     let start = rect.left_top() + egui::vec2(18.0, 0.0);
                     ui.painter().galley(start, name, theme::TEXT);

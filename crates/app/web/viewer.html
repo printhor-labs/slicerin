@@ -109,6 +109,20 @@
       };
       program.catch(fail);
 
+      // What the client knows of the size. It is undefined until the client has said how it shows the page.
+      let told;
+      const tell = () => {
+        if (told === undefined || (context.displayMode ?? "inline") !== "inline") return;
+        const { width, height } = frame.getBoundingClientRect();
+        // A busy client gives the page its place only later. Without a height it would never be seen.
+        if (!(width > 0 && height > 0)) return;
+        const params = { width: Math.ceil(width), height: Math.ceil(height) };
+        if (told === JSON.stringify(params)) return;
+        told = JSON.stringify(params);
+        send({ method: "ui/notifications/size-changed", params });
+      };
+      new ResizeObserver(tell).observe(frame);
+
       const adapt = (news) => {
         context = { ...context, ...news };
         const { displayMode = "inline", availableDisplayModes = [], locale, containerDimensions: room } = context;
@@ -121,10 +135,8 @@
         if (state.textContent && shown === "Loading…") say(shown);
         if (/^es\b/i.test(locale ?? "")) document.documentElement.lang = "es";
         if (locale) program.then((viewer) => viewer.speak(locale), () => {});
-        if (displayMode === "inline") {
-          const { width, height } = frame.getBoundingClientRect();
-          send({ method: "ui/notifications/size-changed", params: { width: Math.ceil(width), height: Math.ceil(height) } });
-        }
+        told = "";
+        tell();
       };
 
       addEventListener("message", ({ source, data }) => {
