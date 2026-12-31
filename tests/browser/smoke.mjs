@@ -5,6 +5,7 @@
 // 2. stops the server and loads the page again, which must keep the settings;
 // 3. opens a model, slices it, downloads the G-code and compares it with that of the command line;
 //    It does the same with the points of a scan and with photos of an object;
+//    It chooses curved layers and continuous infill in the page, and compares their G-code too;
 //    It sends the first one to a printer as a dry run, through a stand-in for the USB port;
 // 4. cancels a larger job, starts it again, and checks that the page answers in the meantime;
 // 5. lets an assistant use the page, through a stand-in for the interface that a browser with an
@@ -693,6 +694,36 @@ async function main(browser, server) {
   // The shape of the layers, and then the lens.
   await useNamed("Undo");
   await until(() => run(`Boolean(${named("Layer shape: Flat")})`), "the layers are flat again");
+  await useNamed("Undo");
+  await showText(false);
+
+  // Infill without gaps in one stroke, chosen in the page. The name is new, because plate.gcode exists already.
+  await drop("stroke.stl", plate);
+  await says("stroke.stl is on the bed");
+  await showText(true);
+  await useNamed("Process");
+  await useNamed("Solid infill pattern: Lines");
+  await useNamed("Continuous");
+  await examine("the choice of continuous infill");
+  await showText(false);
+  await run("document.getElementById('app').focus()");
+  await press("Enter", "Enter", 13);
+  await says("The G-code is ready");
+  await picture("continuous-infill");
+  await press("s", "KeyS", 83);
+  const stroke = await downloaded("stroke.gcode");
+  const joined = JSON.parse(readFileSync(settings));
+  joined.process.solid_infill_pattern = "continuous";
+  const continuous = join(folder, "continuous.json");
+  writeFileSync(continuous, JSON.stringify(joined));
+  execFileSync(cli, ["slice", join(FIXTURES, "plate.stl"), "--settings", continuous, "-o", expected]);
+  check(stroke.equals(readFileSync(expected)), "continuous infill gives the G-code of the command line");
+  check(!stroke.equals(found), "continuous infill is not the same as lines");
+  await showText(true);
+  await useNamed("Process");
+  // The pattern, and then the plate.
+  await useNamed("Undo");
+  await until(() => run(`Boolean(${named("Solid infill pattern: Lines")})`), "the infill has lines again");
   await useNamed("Undo");
   await showText(false);
   await drop("trio.3mf", readFileSync(join(FIXTURES, "trio.3mf")));
