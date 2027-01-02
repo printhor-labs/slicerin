@@ -32,6 +32,11 @@ const POINT_ROUNDING: f64 = 0.9e-3;
 /// by up to `√2 / 2` units, the radius by twice as much, and the height by half a unit.
 const ARC_ROUNDING: f64 = 2.5e-3;
 
+/// The longest line that is left out while printing, in units. It is shorter than a step of most
+/// printers, but its direction and its flow are mostly rounding: the firmware brakes as if there was a
+/// corner, and with pressure advance the extruder jumps.
+const SLIVER: i64 = 5;
+
 /// Accuracy of lengths without a closed form, in mm.
 const LENGTH_ACCURACY: f64 = 1e-6;
 
@@ -289,6 +294,11 @@ pub fn write_with_lines(
             splines: settings.splines && settings.dialect == Dialect::Printhor,
         },
         tolerance: output - POINT_ROUNDING,
+        sliver: if is_cutting {
+            0
+        } else {
+            SLIVER.min((output * PER_MM / 2.0) as i64)
+        },
         width_step: 2.0 * output,
         area: if is_volumetric {
             1.0
@@ -491,6 +501,8 @@ struct Writer {
     text: String,
     shapes: Shapes,
     tolerance: f64,
+    /// The longest line that is left out, in units.
+    sliver: i64,
     /// Largest change of the width of a bead within a movement.
     width_step: f64,
     is_retracted_by_firmware: bool,
@@ -757,7 +769,19 @@ impl Writer {
                 splines: false,
             }
         };
-        for mut lowered in lower(curve, shapes, self.tolerance) {
+        // What was left out before this curve makes its first movement start elsewhere.
+        let begin = units(self.place * curve.start() - self.origin);
+        let missing = self.position.map_or(0.0, |from| distance(from, begin));
+        let tolerance = self.tolerance - missing.min(self.sliver as f64) / PER_MM;
+        let moves = lower(curve, shapes, tolerance);
+        if volume.is_some() && matches!(moves[..], [only] if self.is_sliver(&only)) {
+            // The next movement starts here, and takes its filament. The distance counts from what
+            // was written, so that many of them do not add up.
+            self.filament = start + filament;
+            self.tip = curve.end();
+            return;
+        }
+        for mut lowered in moves {
             if self.stands.tilt.is_some() {
                 lowered.shape = self.placed(lowered.shape);
                 lowered.to = self.place * lowered.to;
@@ -819,6 +843,15 @@ impl Writer {
         }
         self.text.push('\n');
         self.position = Some(to);
+    }
+
+    /// Whether a movement is a line that is too short to be worth it.
+    fn is_sliver(&self, lowered: &Lowered) -> bool {
+        let to = units(self.place * lowered.to - self.origin);
+        lowered.shape == Shape::Line
+            && self
+                .position
+                .is_some_and(|from| distance(from, to) <= self.sliver as f64)
     }
 
     /// Writes a point as its distance from a position.
@@ -949,6 +982,12 @@ impl Writer {
 
 fn units(point: Point3) -> [i64; 3] {
     [point.x, point.y, point.z].map(|x| (x * PER_MM).round() as i64)
+}
+
+/// The distance between two positions, in units.
+fn distance(a: [i64; 3], b: [i64; 3]) -> f64 {
+    let squares = a.iter().zip(b).map(|(a, b)| (b - a).pow(2));
+    (squares.sum::<i64>() as f64).sqrt()
 }
 
 /// A decimal number without trailing zeros. It is calculated with integers, so it is the

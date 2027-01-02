@@ -17,6 +17,9 @@ It replaces point 8 of [0007](0007-arcs-strokes-and-several-objects.md) (no nati
 5. **The distance has a proven bound**: a bound of the Fréchet distance between chords of both paths, plus the error of the chords. The limit
    is `arc_tolerance_mm`. It counts for each step, so a wall may be twice as far from the sides of the model: once for the arcs of the
    section, and once for the curves.
+6. **Lines of at most 5 µm between two movements are not written** while printing (`SLIVER` in `gcode/src/write.rs`). The next movement starts
+   where the last one ended and takes their filament, and a curve after one of them gets a tolerance that is smaller by its length. Their
+   direction and their flow were mostly rounding: a firmware braked as at a corner, and with pressure advance the extruder skipped steps.
 
 ## Reasons
 

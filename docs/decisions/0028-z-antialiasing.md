@@ -23,6 +23,9 @@ Status: accepted and implemented; not yet validated by printing.
 8. **A bead may be as high as it is wide**, but not more than `max_layer_height_mm`. If that is not more than the height of a layer, beads can only sink, and
    the diagnostic `OnlySinking` says so.
 9. **It is an option**, off by default, and a flat program keeps its G-code byte by byte. If no bead moves, a diagnostic says so.
+10. **The surface is looked for a little beyond half a layer** (`FLATNESS`, 4 µm), and the move is then cut to what is allowed. A level top is often exactly
+   in the middle of a layer, such as the deck of 3DBenchy at 8.5 mm. Without this margin, rounding found it at some places and not at others, and the
+   nozzle went up and down by half a layer every 0.3 mm.
 
 ## Alternatives
 

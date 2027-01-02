@@ -105,5 +105,5 @@ fn a_scan_on_a_table_is_printed() {
     let gcode = session.run(&WriteGcode { plan }, &()).unwrap();
     assert!(gcode.report.filament_mm > 1000.0);
     // The same in the browser. Change it only when an algorithm changes on purpose.
-    assert_eq!(hash(&gcode.text), 14_881_080_729_837_357_138);
+    assert_eq!(hash(&gcode.text), 16_437_000_834_140_609_053);
 }

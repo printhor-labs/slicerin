@@ -341,10 +341,10 @@ impl Treads<'_> {
         if limit <= 0.0 {
             return 0.0;
         }
-        let (low, high) = (
-            self.layer.middle(),
-            self.layer.middle() + self.layer.height(),
-        );
+        // The sections say that the surface is between the middles of this layer and the next one. A level one may lie
+        // exactly on either, and rounding would then lose it at some places and not at others.
+        let middle = self.layer.middle();
+        let (low, high) = (middle - FLATNESS, middle + self.layer.height() + FLATNESS);
         let place = Point2::new(point.x, point.y);
         let surface = self.print.tops.highest(place, low, high);
         let rise = surface.map_or(0.0, |surface| surface - self.layer.top);
@@ -726,6 +726,34 @@ mod tests {
             let top = beads(&moved).map(|(work, _)| work.curve.start().z);
             let top = top.fold(f64::MIN, f64::max);
             assert!((top - height).abs() < 1e-6, "{top} instead of {height}");
+        }
+    }
+
+    /// The section of a layer is where its middle is inside the part, so a level top may lie exactly there. Rounding must
+    /// not decide from place to place whether the beads sink to it.
+    #[test]
+    fn a_level_top_in_the_middle_of_a_layer_is_level() {
+        for layer in 15..25 {
+            let height = 0.2 * (f64::from(layer) + 0.5);
+            // A slope next to it gives the level triangles many different corners.
+            let solid = part(|x, y| height - 0.1 * (x + 0.37 * y - 22.3).max(0.0));
+            let program = checked(&solid, &settings(LayerShape::Antialiased));
+            let is_level = |point: Point3| {
+                let (x, y) = (point.x - 50.0, point.y - 50.0);
+                x + 0.37 * y < 21.0
+            };
+            let last = program.layers.last().copied().unwrap();
+            let mut count = 0;
+            for step in &program.steps[last..] {
+                let Some(work) = tread(step) else { continue };
+                for point in [work.curve.start(), work.curve.end()] {
+                    if is_level(point) {
+                        assert!((point.z - height).abs() < 1e-6, "{point:?} for {height}");
+                        count += 1;
+                    }
+                }
+            }
+            assert!((50..1000).contains(&count), "{count} places for {height}");
         }
     }
 

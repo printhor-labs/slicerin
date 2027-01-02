@@ -319,6 +319,45 @@ fn printhor_gets_splines() {
 }
 
 #[test]
+fn slivers_are_part_of_the_next_movement() {
+    // What a curve that was fitted leaves beside it: a line of 1 µm across the path.
+    let at = |x: f64, y: f64| Point3::new(x, y, 0.2);
+    let line = |a, b| wall(Line::new(a, b).into(), Profile::constant(0.45));
+    let wall_with_slivers = |count: u32| {
+        let mut steps = vec![hot(), line(at(50.0, 50.0), at(60.0, 50.0))];
+        let mut from = at(60.0, 50.0);
+        for i in 1..=count {
+            let to = at(60.0, 50.0 + 1e-3 * f64::from(i));
+            steps.push(line(from, to));
+            from = to;
+        }
+        steps.push(line(from, at(70.0, 50.0)));
+        Program {
+            steps,
+            ..Program::default()
+        }
+    };
+    let tolerance = Tolerance::default();
+    let written = |count| to_text(&wall_with_slivers(count), true, &tolerance);
+    let volume = |text: &str| moves(text).iter().map(|m| m.volume).sum::<f64>();
+    let length = |text: &str| text.lines().filter(|line| line.starts_with("G1")).count();
+
+    let plain = written(0);
+    let one = written(1);
+    assert_eq!(length(&plain), 2, "{plain}");
+    assert_eq!(length(&one), 2, "{one}");
+    // The filament of the line that is missing is in the next one.
+    assert!((volume(&one) - volume(&plain) - 1e-3 * 0.45 * 0.2).abs() < 1e-4);
+    // Many of them are a way, and it is not lost.
+    let many = written(40);
+    assert!(many.contains("Y50.03"), "{many}");
+    for pair in moves(&many).windows(2) {
+        let way = pair[1].curve.start().distance(pair[1].curve.end());
+        assert!(way > 2e-3, "{many}");
+    }
+}
+
+#[test]
 fn filament_and_origin_are_written() {
     let line = |a: f64, b: f64| {
         let point = |x| Point3::new(x, 100.0, 0.2);

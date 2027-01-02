@@ -77,5 +77,5 @@ fn an_object_in_photos_is_printed() {
     let plan = session.run(&PlanObjects::default(), &()).unwrap().plan;
     let gcode = session.run(&WriteGcode { plan }, &()).unwrap();
     // The same in the browser. Change it only when an algorithm changes on purpose.
-    assert_eq!(hash(&gcode.text), 3_972_698_316_597_196_543);
+    assert_eq!(hash(&gcode.text), 3_691_066_596_143_691_878);
 }

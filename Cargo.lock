@@ -4230,7 +4230,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "slicerin-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anthropic",
  "bytemuck",
@@ -4257,7 +4257,7 @@ dependencies = [
 
 [[package]]
 name = "slicerin-cam"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "schemars",
  "serde",
@@ -4268,7 +4268,7 @@ dependencies = [
 
 [[package]]
 name = "slicerin-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "serde",
@@ -4281,7 +4281,7 @@ dependencies = [
 
 [[package]]
 name = "slicerin-cut"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "schemars",
  "serde",
@@ -4294,7 +4294,7 @@ dependencies = [
 
 [[package]]
 name = "slicerin-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "epaint_default_fonts",
@@ -4321,7 +4321,7 @@ dependencies = [
 
 [[package]]
 name = "slicerin-fdm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libm",
  "schemars",
@@ -4335,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "slicerin-formats"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "image",
  "kamadak-exif",
@@ -4362,7 +4362,7 @@ dependencies = [
 
 [[package]]
 name = "slicerin-kernel"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dashu-ratio",
  "getrandom 0.4.4",
@@ -4378,7 +4378,7 @@ dependencies = [
 
 [[package]]
 name = "slicerin-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "clap",
@@ -4396,7 +4396,7 @@ dependencies = [
 
 [[package]]
 name = "slicerin-mill"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libm",
  "schemars",
@@ -4410,7 +4410,7 @@ dependencies = [
 
 [[package]]
 name = "slicerin-motion"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "schemars",
  "serde",
@@ -4421,7 +4421,7 @@ dependencies = [
 
 [[package]]
 name = "slicerin-reconstruct"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "getrandom 0.4.4",
  "image",
@@ -4434,7 +4434,7 @@ dependencies = [
 
 [[package]]
 name = "slicerin-tests"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "js-sys",
  "libm",
