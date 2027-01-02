@@ -9,12 +9,14 @@
 //! - [G-code](https://en.wikipedia.org/wiki/G-code)
 //! - [Marlin's commands](https://marlinfw.org/meta/gcode/)
 
+mod firmware;
 mod lower;
 mod parse;
 mod rehearse;
 mod stream;
 mod write;
 
+pub use firmware::FirmwareReport;
 pub use parse::{Command, Move, ParseError, ParseErrorKind, parse};
 pub use rehearse::{RehearsalError, rehearse};
 pub use stream::{Outcome, Protocol, Stream, StreamState};

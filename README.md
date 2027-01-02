@@ -64,6 +64,8 @@ The web app and the command line turn STL and 3MF files, and point clouds of sca
 | Export for diagnostics | If the parts cannot be sliced, a ZIP file with the smallest piece that still fails and the settings, found by slicing pieces again and again; also in the command line and for assistants | **Beta** |
 | Curved layers (CLFDM) | Layers that follow a top that is almost level, so that it has no steps, with a check that nozzle and head do not touch the print. Only tried in simulation; no part has been printed with it yet | **Beta** |
 | Z anti-aliasing | Flat layers whose visible beads rise and sink to the surface, so that gentle slopes have lower steps. Only tried in simulation; no part has been printed with it yet | **Beta** |
+| Own G-code and filament control | Your commands before and after a print, with names that become values, firmware retraction (`G10`), pressure advance (`M900`), and filament as a volume for Printhor (`M200`). Only tried in simulation | **Alpha** |
+| Settings of the machine | Reads the settings and abilities of Marlin or Printhor by USB (`M503`, `M115`), shows what differs and takes it over. Only tried with simulated machines | **Alpha** |
 | Verified motion | Plans speeds within the limits of speed, acceleration and jerk (S-curves) of the machine, and checks each program before it writes G-code | **Beta** |
 | Browser app | Opens, places, slices and previews parts without a network, in English and Spanish, and on a phone | **Beta** |
 | Accessible version | The same functions for the keyboard and screen readers; people with screen readers have not tried it yet | **Beta** |
@@ -342,6 +344,33 @@ The setting `prime_line` prints thick lines along a side of the bed (`front`, `b
 fill the nozzle. It is `off` at first. Its length, width, passes, margin and speed can be changed too. If a part, its skirt or its supports
 are in the way, the line is left out and a warning says so.
 
+Three options change who takes care of the filament:
+
+- **Firmware retraction** (`machine.firmware_retraction`) writes `G10` and `G11`, and the firmware pulls the filament back with its own length and speed (`M207`). Marlin needs
+  `FWRETRACT`, Klipper `[firmware_retraction]`, and Printhor its feature `with-firmware-retraction`, without which it ignores both.
+- **Pressure advance** (`material.pressure_advance`) is `machine` at first, which leaves it alone. `on` sets the factor `material.pressure_advance_factor` with `M900 K` (in Klipper
+  `SET_PRESSURE_ADVANCE`), and `off` sets zero. The value stays in the machine until it starts again.
+- **Volumetric extrusion** is only for Printhor; see [below](#printhor).
+
+### Your own G-code at the start and the end
+
+`machine.start_gcode` and `machine.end_gcode` are your own commands before and after a print, as in other slicers. They are empty at first.
+What the start does not do itself comes before it: heating the bed (`M140`, `M190`) and the nozzle (`M104`, `M109`), and homing (`G28`). If it only turns
+a heater on, the G-code waits for that temperature after it. The fan and the heaters are always turned off after your end.
+
+Names in braces become values: any setting of the printer, such as `{bed_width_mm}`, and `{print_height_mm}` and `{layer_count}`. Usual names of PrusaSlicer and OrcaSlicer
+work too, such as `{first_layer_temperature[0]}`, `[bed_temperature]` or `{max_layer_z}`. Calculations and conditions do not; an unknown name is an error.
+
+```gcode
+M190 S{bed_temperature}
+G28
+G29 ; mesh of the bed
+M109 S{first_layer_temperature}
+```
+
+Filament is always a length in mm there. Slicerin does not check these commands, nor shows them in the preview, so try them with care. A dry run accepts only the
+usual commands. Lasers and mills do not have this.
+
 ### Print by USB
 
 In Chrome or Edge on a computer, the card **Print by USB** sends the G-code to a printer with Marlin or Printhor. Connect it with a USB cable, press
@@ -349,6 +378,11 @@ In Chrome or Edge on a computer, the card **Print by USB** sends the G-code to a
 
 - **Dry run** makes the same movements without extruding and without heating.
 - **Step by step** shows and explains each command, and waits for you before it is sent. You can turn it on and off during the print.
+
+**Read the settings of the machine** asks the firmware for its settings (`M503`) and abilities (`M115`), also before slicing. It shows which ones
+differ here (speeds, accelerations, jerk, corners, retraction, pressure advance, volumetric extrusion, arcs and others) and **Use the settings of the machine** takes them all over. They are
+the settings in use: those of the EEPROM, unless a command changed them since. Firmwares do not tell the size of the bed nor of the nozzle. With Printhor it works for lasers and
+mills too; GRBL has other settings (`$$`), which are not read. Until now this was only tested with simulated machines.
 
 **Home the axes** and **Disconnect** work while the printer is free. During a print, **Pause print**, **Cancel print** and **Emergency stop**
 stay visible on every page. A pause raises the nozzle a little and keeps the heaters on; cancelling turns them off.
@@ -390,6 +424,10 @@ tried it yet. Please report what does not work.
 Choose the firmware **Printhor** for [Printhor](https://github.com/printhor-labs/printhor) 0.2.0 or later. It gets the commands of Marlin.
 With **Bezier curves** (`machine.bezier_curves`), next to **Arcs** in the settings of the printer, chains of short movements become cubic
 curves, `G5`. The firmware needs its feature `with-beziers`. Curved toolpaths have been validated on a printer with Printhor.
+
+With **Volumetric extrusion** (`machine.volumetric_extrusion`), also for Printhor only, the G-code gives the filament as a volume in mm³. It
+turns that on with `M200 S1 D…` before the first filament and off with `M200 S0` at the end, also if a print by USB is cancelled. The firmware needs its feature
+`with-volumetric-extrusion`. If its EEPROM has volumes turned on, they stay off after the print until it starts again. This has not been tried on a printer yet.
 
 Printhor moves with S-curves, which take longer than the accelerations alone. For a true time and preview, set the same limits as in the
 firmware: `machine.max_jerk_xy_mm_s3` and `max_jerk_z_mm_s3` are its `M800 J`, 40000 and 20000 unless it was changed (`M503` shows it), and not

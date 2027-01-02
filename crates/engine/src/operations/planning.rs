@@ -22,6 +22,7 @@ use crate::error::OperationError;
 use crate::session::{Plan, Session};
 use crate::settings::{Profile, Settings, WorkSpace};
 use crate::sheet::{flat, uneven};
+use crate::template;
 
 /// Identifies a plan. Only the latest one is kept, because plans are large.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -461,7 +462,9 @@ fn prepare(
     if objects.is_empty() {
         return Err(OperationError::NoObjects);
     }
-    let settings = *session.settings();
+    let settings = session.settings().clone();
+    // Before the long part, and not only when the G-code is written.
+    template::check(&settings)?;
     let (room, tolerance) = (settings.work_space(), &session.tolerance);
     let mut solids = Vec::new();
     for object in objects {
@@ -591,7 +594,7 @@ fn keep(
         id,
         summary: summary.clone(),
         program,
-        settings: prepared.settings,
+        settings: prepared.settings.clone(),
         machine,
         tops,
         lift,

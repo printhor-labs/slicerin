@@ -54,7 +54,7 @@ pub enum Dialect {
 }
 
 /// How to write a program.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     /// The commands to use.
     pub dialect: Dialect,
@@ -65,6 +65,24 @@ pub struct Settings {
     /// Whether cubic Bézier curves are written as splines, `G5`, and not as lines. Only
     /// [`Dialect::Printhor`] has them; the others ignore this.
     pub splines: bool,
+    /// Whether amounts of filament are volumes in mm³ and not lengths in mm. The text tells the controller so with
+    /// `M200`, and goes back to lengths at its end. Only for [`Dialect::Printhor`]; the others ignore this.
+    pub volumetric: bool,
+    /// The factor of the pressure advance (linear advance) in seconds: how many millimetres of filament go ahead for each mm/s of its
+    /// speed. It is set before the first movement of a print, with `M900 K` or `SET_PRESSURE_ADVANCE`, and zero turns it off.
+    /// `None` leaves it as it is in the machine.
+    pub pressure_advance: Option<f64>,
+    /// Whether the controller pulls the filament back by itself, `G10` and `G11`, with its own length and speed.
+    /// `retraction` is not written then.
+    pub firmware_retraction: bool,
+    /// Commands of the user before the first movement of a print, one per line. What they do not do themselves comes
+    /// before them: heating the bed (`M140`, `M190`) and the nozzle (`M104`, `M109`), and homing (`G28`). A heater
+    /// that they only turn on is waited for after them. Filament is always a length in them, and relative unless they change that.
+    /// They are not part of the verified program, so nobody checks them.
+    pub start: String,
+    /// Commands of the user after the last movement of a print, before the fan and the heaters are turned off. Like
+    /// those in `start`, nobody checks them.
+    pub end: String,
     /// How to hold back the filament while travelling.
     pub retraction: Retraction,
     /// The number that means the full power of a beam, for [`Dialect::Grbl`]. It is the setting `$30`
@@ -98,6 +116,12 @@ pub enum WriteError {
         diameter: f64,
     },
     /// The length is negative or not finite, or the speed is not positive and finite.
+    #[error("a pressure advance of {factor} s is not possible")]
+    PressureAdvance {
+        /// The factor in the settings.
+        factor: f64,
+    },
+    /// The retraction is negative or not a number.
     #[error("a retraction of {length} mm at {speed} mm/s is not possible")]
     Retraction {
         /// The length, in mm.
@@ -162,6 +186,9 @@ pub enum WriteError {
 /// If the work turns while the tool cuts, each movement has its time instead of a speed (`G93`), because
 /// controllers do not agree about what a speed means for millimetres and degrees together.
 ///
+/// With [`Settings::volumetric`], the amount of filament is its volume, so it does not depend on the diameter. The
+/// diameter is part of `M200`, and the controller calculates the length from it.
+///
 /// Filament is given for each movement (`M83`). The rounding error of the total is carried
 /// to the next movement, so it never adds up.
 ///
@@ -170,6 +197,10 @@ pub enum WriteError {
 /// - [G-code](https://en.wikipedia.org/wiki/G-code)
 /// - [Error diffusion](https://en.wikipedia.org/wiki/Error_diffusion)
 /// - [Marlin's commands](https://marlinfw.org/meta/gcode/)
+/// - [Marlin: firmware retraction, G10](https://marlinfw.org/docs/gcode/G010.html)
+/// - [Marlin: linear advance, M900](https://marlinfw.org/docs/gcode/M900.html)
+/// - [Klipper: pressure advance](https://www.klipper3d.org/Pressure_Advance.html)
+/// - [Marlin: volumetric extrusion, M200](https://marlinfw.org/docs/gcode/M200.html)
 /// - [Feeds and speeds: inverse time, G93](https://linuxcnc.org/docs/html/gcode/g-code.html#gcode:g93-g94-g95)
 /// - [Printhor's commands](https://github.com/printhor-labs/printhor)
 /// - [Grbl: laser mode](https://github.com/gnea/grbl/wiki/Grbl-v1.1-Laser-Mode)
@@ -237,6 +268,20 @@ pub fn write_with_lines(
         Dialect::Grbl => ("GRBL", ""),
     };
 
+    let advance = settings.pressure_advance.filter(|_| !is_cutting);
+    if let Some(factor) = advance.filter(|factor| !(*factor >= 0.0 && factor.is_finite())) {
+        return Err(WriteError::PressureAdvance { factor });
+    }
+    let advance = advance.map(|factor| match settings.dialect {
+        Dialect::Klipper => format!("SET_PRESSURE_ADVANCE ADVANCE={factor}\n"),
+        _ => format!("M900 K{factor} ; pressure advance\n"),
+    });
+    let is_volumetric = settings.volumetric && settings.dialect == Dialect::Printhor && !is_cutting;
+    let [start, end] = [&settings.start, &settings.end].map(|own| {
+        let own = if is_cutting { "" } else { own.trim() };
+        own.lines().map(str::trim_end).collect::<Vec<_>>()
+    });
+
     let mut writer = Writer {
         text: String::new(),
         shapes: Shapes {
@@ -245,8 +290,20 @@ pub fn write_with_lines(
         },
         tolerance: output - POINT_ROUNDING,
         width_step: 2.0 * output,
-        area: filament_area(diameter),
-        retraction: settings.retraction,
+        area: if is_volumetric {
+            1.0
+        } else {
+            filament_area(diameter)
+        },
+        is_retracted_by_firmware: settings.firmware_retraction,
+        retraction: Retraction {
+            length: if is_volumetric {
+                length * filament_area(diameter)
+            } else {
+                length
+            },
+            speed,
+        },
         wait,
         position: None,
         speed: None,
@@ -303,16 +360,40 @@ pub fn write_with_lines(
             .push_str("; Home the machine before running it.\n");
     }
     if !is_cutting {
-        writer.text.push_str(
-            "G21 ; millimetres\n\
-             G90 ; absolute coordinates\n\
-             M83 ; relative filament\n",
-        );
+        writer.text.push_str(MODES);
     }
     let count = |text: &str| text.bytes().filter(|byte| *byte == b'\n').count() as u32;
     let mut lines = count(&writer.text);
     let mut ends = Vec::with_capacity(steps.len());
-    for step in steps {
+    // What the user wants goes between the preparation and the first movement, and after the last one.
+    // The filament moves too, and its amounts depend on `M200`.
+    let is_movement = |step: &Step| {
+        !matches!(step, Step::Event(_))
+            || matches!(step, Step::Event(Event::Retract | Event::Prime))
+    };
+    let first = steps.iter().position(is_movement).unwrap_or(steps.len());
+    let last = steps
+        .iter()
+        .rposition(is_movement)
+        .map_or(steps.len(), |last| last + 1);
+    let preparation = Preparation::new(&start);
+    for (index, step) in steps.iter().enumerate() {
+        if index == first {
+            lines += writer.begin(
+                &start,
+                &preparation,
+                &steps[..first],
+                advance.as_deref(),
+                is_volumetric.then_some(diameter),
+            );
+        }
+        if index == last {
+            lines += writer.end(&end, is_volumetric);
+        }
+        if index < first && preparation.replaces(step) {
+            ends.push(lines);
+            continue;
+        }
         let is_event = matches!(step, Step::Event(_));
         if let Some(end) = ends
             .last_mut()
@@ -331,6 +412,9 @@ pub fn write_with_lines(
         lines += count(&writer.text[before..]);
         ends.push(lines);
     }
+    if first < steps.len() && last == steps.len() {
+        writer.end(&end, is_volumetric);
+    }
     if writer.has_times {
         // Whatever runs next expects speeds.
         writer.text.push_str("G94 ; speeds per minute\n");
@@ -341,6 +425,67 @@ pub fn write_with_lines(
     Ok((writer.text, ends))
 }
 
+/// How a print gives its coordinates and its filament.
+const MODES: &str = "\
+    G21 ; millimetres\n\
+    G90 ; absolute coordinates\n\
+    M83 ; relative filament\n";
+
+/// Which of the preparations of a print the commands of the user do themselves.
+#[derive(Default)]
+struct Preparation {
+    homes: bool,
+    /// Whether the bed and the nozzle get a temperature, and whether the machine waits for it.
+    heats: [bool; 2],
+    waits: [bool; 2],
+}
+
+impl Preparation {
+    fn new(commands: &[&str]) -> Self {
+        let mut found = Self::default();
+        for line in commands {
+            match line.split([' ', '\t', ';']).find(|word| !word.is_empty()) {
+                Some("G28") => found.homes = true,
+                Some("M140") => found.heats[0] = true,
+                Some("M190") => (found.heats[0], found.waits[0]) = (true, true),
+                Some("M104") => found.heats[1] = true,
+                Some("M109") => (found.heats[1], found.waits[1]) = (true, true),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    fn index(heater: Heater) -> usize {
+        match heater {
+            Heater::Bed => 0,
+            Heater::Nozzle => 1,
+        }
+    }
+
+    /// Whether the commands of the user take the place of this step.
+    fn replaces(&self, step: &Step) -> bool {
+        match step {
+            Step::Event(Event::Home) => self.homes,
+            Step::Event(Event::Temperature { heater, .. }) => self.heats[Self::index(*heater)],
+            _ => false,
+        }
+    }
+
+    /// Whether the machine still has to wait for the heater of this step after those commands.
+    fn still_waits(&self, step: &Step) -> bool {
+        match step {
+            Step::Event(Event::Temperature {
+                heater, wait: true, ..
+            }) => {
+                let index = Self::index(*heater);
+                self.heats[index] && !self.waits[index]
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Writes commands and remembers what the machine knows.
 struct Writer {
     text: String,
@@ -348,7 +493,8 @@ struct Writer {
     tolerance: f64,
     /// Largest change of the width of a bead within a movement.
     width_step: f64,
-    /// Section of the filament, in mm².
+    is_retracted_by_firmware: bool,
+    /// Material for each unit of filament: the section of the filament in mm², or 1 if its amounts are volumes.
     area: f64,
     /// The parameter for a temperature that must be reached.
     wait: &'static str,
@@ -357,7 +503,7 @@ struct Writer {
     position: Option<[i64; 3]>,
     /// Current speed, in units.
     speed: Option<i64>,
-    /// Filament needed so far, in mm.
+    /// Filament needed so far, in mm or mm³.
     filament: f64,
     /// Filament written so far, in units.
     written_filament: i64,
@@ -386,6 +532,60 @@ struct Writer {
 }
 
 impl Writer {
+    /// Writes what comes before the first movement: the commands of the user, the pressure advance, and `M200` with the diameter of the
+    /// filament if its amounts are volumes. Returns the number of lines.
+    fn begin(
+        &mut self,
+        own: &[&str],
+        preparation: &Preparation,
+        before: &[Step],
+        advance: Option<&str>,
+        diameter: Option<f64>,
+    ) -> u32 {
+        let start = self.text.len();
+        if !own.is_empty() {
+            self.lines(own);
+            for step in before.iter().filter(|step| preparation.still_waits(step)) {
+                if let Step::Event(event) = step {
+                    self.event(event);
+                }
+            }
+            // They may have changed the modes, and nobody knows where the nozzle is.
+            self.text.push_str(MODES);
+            (self.position, self.speed) = (None, None);
+        }
+        self.text.push_str(advance.unwrap_or_default());
+        if let Some(diameter) = diameter {
+            self.text
+                .push_str(&format!("M200 S1 D{diameter} ; filament in mm3\n"));
+        }
+        self.count_from(start)
+    }
+
+    /// Writes what comes after the last movement, with filament as a length again. Returns the number of lines.
+    fn end(&mut self, own: &[&str], is_volumetric: bool) -> u32 {
+        let start = self.text.len();
+        if is_volumetric {
+            self.text.push_str("M200 S0 ; filament in mm\n");
+        }
+        self.lines(own);
+        self.count_from(start)
+    }
+
+    fn lines(&mut self, lines: &[&str]) {
+        for line in lines {
+            self.text.push_str(line);
+            self.text.push('\n');
+        }
+    }
+
+    fn count_from(&self, start: usize) -> u32 {
+        self.text[start..]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count() as u32
+    }
+
     /// A movement has a constant flow. If the width or the height changes, the curve is divided.
     fn work(&mut self, work: &Work) {
         let change = match work.engagement {
@@ -645,6 +845,10 @@ impl Writer {
     /// Moves only the filament. The rounded length is the same in both directions, so
     /// it does not change the total.
     fn move_filament(&mut self, direction: i64) {
+        if self.is_retracted_by_firmware {
+            let command = if direction < 0 { "G10\n" } else { "G11\n" };
+            return self.text.push_str(command);
+        }
         let length = (self.retraction.length * PER_FILAMENT_MM).round() as i64;
         if length > 0 {
             self.text.push_str("G1");

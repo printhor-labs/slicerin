@@ -10,7 +10,7 @@ use slicerin_motion::{Head, Machine, PrintHead};
 /// Everything that a print depends on, apart from the part.
 ///
 /// Values that are missing when it is read get their default. Unknown names are an error.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct FdmSettings {
     /// The printer.
@@ -22,7 +22,7 @@ pub struct FdmSettings {
 }
 
 /// A printer that moves along X, Y and Z. The origin is at the front left of the bed.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct MachineSettings {
     /// Size of the bed along X, in mm.
@@ -54,13 +54,29 @@ pub struct MachineSettings {
     pub retraction_length_mm: f64,
     /// Speed of the filament when it is pulled back, in mm/s.
     pub retraction_speed_mm_s: f64,
+    /// Whether the firmware pulls the filament back by itself, `G10` and `G11`. It then uses its own length and speed (`M207`), and
+    /// those here only count for the estimated time. The firmware needs this function: without it, some do nothing and others
+    /// end the print.
+    pub firmware_retraction: bool,
     /// Whether the controller understands arcs, `G2` and `G3`.
     pub arcs: bool,
     /// Whether chains of short movements become cubic Bézier curves, `G5`, in addition to arcs. Only the
     /// firmware Printhor understands them; the others ignore this.
     pub bezier_curves: bool,
+    /// Whether the G-code gives the filament as a volume in mm³, and not as a length in mm. It tells the firmware so with
+    /// `M200` at the start, and goes back to lengths at the end. Only for the firmware Printhor, which needs its feature
+    /// `with-volumetric-extrusion`; the others ignore this.
+    pub volumetric_extrusion: bool,
     /// The firmware of the controller, which decides the commands.
     pub firmware: Firmware,
+    /// Your own G-code before the print, such as a mesh of the bed. Heating and homing come before it, unless it does
+    /// them itself (`M140` or `M190`, `M104` or `M109`, `G28`). Names in braces become values, such as `{bed_temperature}`,
+    /// `{first_layer_temperature}`, `{print_height_mm}` or any setting, such as `{bed_width_mm}`. Filament is a length in mm.
+    /// Nobody checks it, so try it with care.
+    pub start_gcode: String,
+    /// Your own G-code after the print, when the nozzle has left the part and before the fan and the heaters turn off. It has the
+    /// same names in braces as the one before the print. Nobody checks it, so try it with care.
+    pub end_gcode: String,
     /// Diameter of the flat end of the nozzle around its hole, in mm. Only curved layers and
     /// beads that follow the surface need it. The larger it is, the less slope they may have.
     pub nozzle_tip_mm: f64,
@@ -99,6 +115,30 @@ pub enum Seam {
     Aligned,
     /// As near as possible to where the nozzle comes from. It is the fastest.
     Nearest,
+}
+
+/// Who decides the pressure advance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PressureAdvance {
+    /// It stays as it is in the machine.
+    #[default]
+    Machine,
+    /// It is turned off for the print. The firmware needs this function, or it refuses the command.
+    Off,
+    /// It gets the factor of the filament. The firmware needs this function, or it refuses the command.
+    On,
+}
+
+impl MaterialSettings {
+    /// The factor that the G-code sets, if it does.
+    pub fn advance(&self) -> Option<f64> {
+        match self.pressure_advance {
+            PressureAdvance::Machine => None,
+            PressureAdvance::Off => Some(0.0),
+            PressureAdvance::On => Some(self.pressure_advance_factor),
+        }
+    }
 }
 
 /// The shape of the layers.
@@ -206,6 +246,12 @@ pub struct MaterialSettings {
     pub layers_without_fan: u32,
     /// Most material that the nozzle can melt, in mm³/s. It limits the speed.
     pub max_flow_mm3_s: f64,
+    /// Whether the G-code sets the pressure advance, which pushes the filament ahead of the speed so that corners and seams
+    /// stay clean. Marlin calls it linear advance.
+    pub pressure_advance: PressureAdvance,
+    /// The factor of the pressure advance when it is on, in seconds: how many millimetres of filament go ahead for each
+    /// mm/s of its speed. It is `M900 K`. Direct extruders need about 0.02 to 0.1, and long tubes up to 1.
+    pub pressure_advance_factor: f64,
     /// Speed of the fan over the air, from 0 to 1.
     pub bridge_fan_speed: f64,
     /// Each layer takes at least this time to cool down, in seconds. The fastest beads become
@@ -350,8 +396,12 @@ impl Default for MachineSettings {
             retraction_length_mm: 1.0,
             retraction_speed_mm_s: 30.0,
             arcs: false,
+            firmware_retraction: false,
             bezier_curves: false,
+            volumetric_extrusion: false,
             firmware: Firmware::Marlin,
+            start_gcode: String::new(),
+            end_gcode: String::new(),
             nozzle_tip_mm: 1.0,
             nozzle_cone_deg: 90.0,
             nozzle_length_mm: 4.0,
@@ -372,6 +422,8 @@ impl Default for MaterialSettings {
             fan_speed: 1.0,
             layers_without_fan: 1,
             max_flow_mm3_s: 8.0,
+            pressure_advance: PressureAdvance::Machine,
+            pressure_advance_factor: 0.05,
             bridge_fan_speed: 1.0,
             min_layer_time_s: 8.0,
             min_print_speed_mm_s: 10.0,
@@ -559,6 +611,12 @@ impl FdmSettings {
                 material.max_flow_mm3_s,
                 0.01,
                 1000.0,
+            ),
+            (
+                "material.pressure_advance_factor",
+                material.pressure_advance_factor,
+                0.0,
+                10.0,
             ),
             (
                 "process.layer_height_mm",

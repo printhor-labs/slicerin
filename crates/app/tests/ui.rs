@@ -3227,3 +3227,52 @@ fn the_tools_fit_on_a_phone_with_few_decimals() {
         }
     }
 }
+
+#[test]
+fn the_settings_of_the_machine_are_compared_and_used() {
+    let mut user = ready_to_print();
+    user.connect();
+    user.click("Read the settings of the machine");
+    assert!(user.sees("The machine is telling its settings."));
+    assert!(!user.is_enabled("Print now"));
+    for answer in [
+        "Cap:ARCS:1\nok\n",
+        "echo:  M203 X123.0 Y150.0 Z7.0\necho:  M220 S80\nok\n",
+    ] {
+        user.printer().with(|stream| {
+            stream.take_output();
+            stream.receive(answer.as_bytes());
+        });
+    }
+    user.harness.run_steps(2);
+    assert!(user.sees("123 mm/s in the machine (M203)"));
+    assert!(user.sees("the machine changes all speeds to 80 % (M220)"));
+    assert!(user.sees("Some settings are not those of the machine."));
+    user.click("Use the settings of the machine");
+    assert!(user.sees("The settings agree with those of the machine."));
+    // The result has other speeds.
+    assert!(!user.sees("Print now") && user.sees("Slice the parts first."));
+}
+
+/// The commands go by faster than anybody can read, so the rest of the page must not move with them.
+#[test]
+fn nothing_jumps_while_the_commands_go_by() {
+    let mut user = ready_to_print();
+    user.connect();
+    user.click("Print now");
+    let place = |user: &User| user.harness.get_by_label("Disconnect").rect();
+    user.harness.run_steps(2);
+    let first = place(&user);
+    for count in 0..40_u32 {
+        user.printer().with(|stream| {
+            stream.take_output();
+            if count % 3 == 0 {
+                let long = "echo:busy: processing ".repeat(20);
+                stream.receive(format!("{long}\n").as_bytes());
+            }
+            stream.receive(b"ok\n");
+        });
+        user.harness.run_steps(1);
+        assert_eq!(place(&user), first, "after {count} commands");
+    }
+}

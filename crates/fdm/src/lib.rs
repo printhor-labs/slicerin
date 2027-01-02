@@ -38,7 +38,7 @@ pub use layer::LayerPlan;
 pub use parallel::run as plan_prepared;
 pub use plan::{FdmInput, FdmPart, PlanError, Preparation, plan};
 pub use settings::{
-    FdmSettings, Firmware, InfillPattern, LayerShape, MachineSettings, MaterialSettings, PrimeLine,
-    ProcessSettings, Seam, SolidPattern, SupportStyle,
+    FdmSettings, Firmware, InfillPattern, LayerShape, MachineSettings, MaterialSettings,
+    PressureAdvance, PrimeLine, ProcessSettings, Seam, SolidPattern, SupportStyle,
 };
 pub use slicerin_cam::settings::InvalidSetting;

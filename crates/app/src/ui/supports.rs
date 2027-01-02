@@ -142,7 +142,7 @@ impl SupportCard {
 
     /// The settings that matter most here. The page of the settings has all of them.
     fn settings(&mut self, ui: &mut Ui, studio: &mut Studio) {
-        let mut settings = *studio.settings();
+        let mut settings = studio.settings().clone();
         let process = &mut settings.process;
         form::row(ui, "Form", |ui| {
             for (name, help, style) in [

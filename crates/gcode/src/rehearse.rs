@@ -65,8 +65,31 @@ pub(crate) fn commands(text: &str) -> Result<Vec<(u32, String)>, RehearsalError>
                 words.insert(0, command);
                 rehearsal.push((index as u32 + 1, words.join(" ")));
             }
-            "M104" | "M109" | "M140" | "M190" => {}
-            "G4" | "G21" | "G28" | "G90" | "M83" | "M106" | "M107" => {
+            // Without filament, how it is measured does not matter.
+            "M104"
+            | "M109"
+            | "M140"
+            | "M190"
+            | "M200"
+            | "G10"
+            | "G11"
+            | "M572"
+            | "M900"
+            | "SET_PRESSURE_ADVANCE" => {}
+            "G92" => {
+                let count = words.clone().count();
+                let places: Vec<_> = words.filter(|word| !word.starts_with('E')).collect();
+                // Alone, it sets everything to zero.
+                if count == 0 || !places.is_empty() {
+                    let words: Vec<_> = std::iter::once(command).chain(places).collect();
+                    rehearsal.push((index as u32 + 1, words.join(" ")));
+                }
+            }
+            // The last ones only come from the commands of the user at the start and the end. They neither heat nor
+            // move filament.
+            "G4" | "G21" | "G28" | "G90" | "M83" | "M106" | "M107" | "G29" | "G91" | "M17"
+            | "M18" | "M82" | "M84" | "M117" | "M201" | "M203" | "M204" | "M205" | "M220"
+            | "M221" | "M300" | "M400" | "M420" | "M593" => {
                 rehearsal.push((index as u32 + 1, code.to_owned()));
             }
             _ => {
@@ -138,8 +161,15 @@ mod tests {
     }
 
     #[test]
+    fn commands_of_the_user_stay_without_filament() {
+        let text = "G28\nG29\nG92 E0\nG92 X0 E0\nG92\nM420 S1\nM200 S1 D1.75\nG1 X5 E2 F600\nM200 S0\nG10\nG11\nM900 K0.05\nM84\n";
+        let expected = "M104 S0\nM140 S0\nG28\nG29\nG92 X0\nG92\nM420 S1\nG1 X5 F600\nM84\n";
+        assert_eq!(rehearse(text).unwrap(), expected);
+    }
+
+    #[test]
     fn unknown_commands_are_refused() {
-        for command in ["M303", "G10", "M141", "T1", "g1", "G1X5E1"] {
+        for command in ["M303", "G12", "M141", "T1", "g1", "G1X5E1"] {
             let error = rehearse(&format!("G28\n{command} S200\n")).unwrap_err();
             assert_eq!((error.line, error.command.as_str()), (2, command));
         }

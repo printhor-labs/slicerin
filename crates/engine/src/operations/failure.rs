@@ -140,7 +140,7 @@ impl Case {
             files.push(Bytes(content));
         }
         let version = JobFile::VERSION;
-        let settings = *settings;
+        let settings = settings.clone();
         let job = JobFile {
             version,
             objects,
@@ -362,7 +362,7 @@ impl Operation for ExportFailure {
             Portion::new(monitor, [KNOWN, 1.0]),
         );
         let failure = failure_of(session, &first)?.ok_or(OperationError::NoFailure)?;
-        let (settings, tolerance) = (*session.settings(), session.tolerance);
+        let (settings, tolerance) = (session.settings().clone(), session.tolerance);
         let room = settings.work_space();
         let mut whole = Vec::new();
         let objects = &session.document().objects;

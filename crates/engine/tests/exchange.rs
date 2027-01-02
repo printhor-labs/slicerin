@@ -419,7 +419,8 @@ fn a_failure_becomes_a_small_case() {
     };
     let job: JobFile = serde_json::from_slice(&read("job.json")).unwrap();
     let settings: Settings = serde_json::from_slice(&read("settings.json")).unwrap();
-    assert_eq!((settings, job.settings), (*session.settings(), settings));
+    assert_eq!(settings, *session.settings());
+    assert_eq!(job.settings, settings);
     assert!(
         String::from_utf8(read("readme.txt"))
             .unwrap()

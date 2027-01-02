@@ -116,7 +116,7 @@ impl Operation for CheckObject {
         use PrintabilityName as Name;
         let object = self.object;
         let measured = session.run(&InspectObject { object }, &())?;
-        let settings = *session.settings();
+        let settings = session.settings().clone();
         let placed = session.document().object(object)?;
         let solid = &*placed.solid(&session.tolerance)?;
         let mut issues = Vec::new();

@@ -9,7 +9,7 @@
 //! use slicerin_engine::{ChangeSettings, Session, UndoChange};
 //!
 //! let mut session = Session::default();
-//! let mut settings = *session.settings();
+//! let mut settings = session.settings().clone();
 //! settings.process.walls = 3;
 //! session.run(&ChangeSettings { settings }, &())?;
 //! assert_eq!(session.settings().process.walls, 3);
@@ -25,6 +25,7 @@
 mod document;
 mod drawing;
 mod error;
+mod firmware;
 mod job;
 mod milled;
 mod operations;
@@ -36,11 +37,13 @@ mod session;
 mod settings;
 mod sheet;
 mod stages;
+mod template;
 mod view;
 mod wanted;
 
 pub use document::{Form, ObjectId};
 pub use error::{CallError, OperationError, RecipeError};
+pub use firmware::{FirmwareCheck, FirmwareNote, Mismatch, check_firmware};
 pub use job::{JobFile, JobObject};
 pub use operations::{
     AdjustSettings, Alternative, ArrangeBy, ArrangeObjects, Axis, Bytes, ChangeSettings,
@@ -80,11 +83,11 @@ pub use slicerin_cam::monitor::{
 pub use slicerin_cam::settings::{Controller, InvalidSetting};
 pub use slicerin_cut::{CutProcess, CutSettings, Filled, LaserMachine, SheetSettings};
 pub use slicerin_fdm::{
-    Firmware, InfillPattern, LayerShape, MachineSettings, MaterialSettings, PrimeLine,
-    ProcessSettings, Seam, SolidPattern, SupportStyle,
+    Firmware, InfillPattern, LayerShape, MachineSettings, MaterialSettings, PressureAdvance,
+    PrimeLine, ProcessSettings, Seam, SolidPattern, SupportStyle,
 };
 // A host carries the bytes between it and the printer.
-pub use slicerin_gcode::{Outcome, Protocol, RehearsalError, Stream, StreamState};
+pub use slicerin_gcode::{FirmwareReport, Outcome, Protocol, RehearsalError, Stream, StreamState};
 // Hosts that draw or let the user point at something need some geometry.
 pub use milled::{Difference, Milled};
 pub use removal::{Remains, Removal, Turned};

@@ -193,7 +193,7 @@ impl Preparation {
         let supports = supports.plan(|| !monitor.is_cancelled());
         let supports = supports.map_err(|source| PlanError::Region { layer: 0, source })?;
         Ok(Self {
-            settings: *settings,
+            settings: settings.clone(),
             tolerance: *input.tolerance,
             layers,
             sections,

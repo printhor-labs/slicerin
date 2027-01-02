@@ -374,7 +374,7 @@ pub(crate) mod tests {
         };
         session.run(&request, &()).unwrap();
         // Enough layers to share.
-        let mut settings = *session.settings();
+        let mut settings = session.settings().clone();
         settings.process.layer_height_mm = 0.08;
         session.run(&ChangeSettings { settings }, &()).unwrap();
         Job {

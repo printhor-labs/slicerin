@@ -25,7 +25,7 @@ less comfort. Nothing is guessed from a version.
 | `Cap:HOST_WINDOW:<n>` | Up to `n` numbered lines may be on their way, and answers have the number of their line | One line at a time |
 | `Cap:REALTIME_COMMANDS:1` | `?`, `!` and `~` work at any time, also in the middle of a line, and have no `ok` | They are never sent |
 | `Cap:ROTARY_AXES:<letters>` | The firmware has these axes in degrees, for example `BC` | A program with `A`, `B` or `C` is refused, because the firmware would ignore them |
-| `Cap:ARCS:0`, `Cap:BEZIERS:0` | The firmware was built without `G2`/`G3` or `G5` | They are sent, and an unknown command ends the work |
+| `Cap:ARCS:0`, `Cap:BEZIERS:0`, `Cap:VOLUMETRIC:0` | The firmware was built without `G2`/`G3`, `G5` or `M200` | They are sent, and an unknown command ends the work |
 
 A program with commands that the firmware lacks is refused before anything heats or moves.
 
@@ -41,6 +41,7 @@ With `HOST_WINDOW`:
   same answer. No `ok` follows. Slicerin sends all of them again, once.
 - A line that arrives twice, because its answer was lost, is not done again. The answer is `Resend:` with the next number that is missing.
 - A refused command first gets a line that begins with `Error:` or `echo:Unknown command`, and then its `ok N<number>`.
+- `Error:ParserError` before `Resend:` is a damaged line too. Slicerin does not take it for a refused command.
 - Commands without a number have the answer `ok` without a number.
 
 The window counts lines that wait for their answer. The firmware needs room for `n` lines of 96 bytes, in its queue or in the buffer of the
@@ -72,7 +73,15 @@ estimated. It is left out if the movement has no number.
 | Emergency stop | `M112` | `M112` |
 | Leave the alarm | `M999 S1`, then a new greeting | The same |
 
+After a program that turned on volumes with `M200 S1`, cancelling and leaving the alarm also send `M200 S0`.
+
 A nozzle never waits in a hold, because it would melt the part.
+
+## Settings
+
+If the user wants it, Slicerin sends `M115` and `M503` while the machine has nothing to do, and compares the answers with its own settings. It
+understands `M203`, `M201`, `M204 P`, `M205 X` or `J`, `M800`, `M207`, `M900`, `M200`, `M302`, `M220` and `M221`, in lines such as `echo:  M203 X200.0 Y200.0`, and
+`Cap:ARCS`, `Cap:BEZIERS`, `Cap:VOLUMETRIC`, `Cap:AUTOLEVEL`, `Cap:THERMAL_PROTECTION` and `Cap:ROTARY_AXES`. It never changes the settings of the machine.
 
 ## Lasers and mills
 

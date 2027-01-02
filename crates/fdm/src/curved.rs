@@ -361,7 +361,7 @@ pub(crate) mod tests {
                 layer_shape: LayerShape::Flat,
                 ..settings.process
             },
-            ..settings
+            ..settings.clone()
         };
         let volume = |settings: &FdmSettings| {
             let program = planned(&solid, settings);

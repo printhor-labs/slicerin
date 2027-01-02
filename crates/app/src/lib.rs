@@ -1284,6 +1284,12 @@ impl SlicerinApp {
                 self.host.connect_printer(printer, baud_rate);
             }
             Request::Print => self.print(),
+            Request::UseFirmware => {
+                let corrected = self.result_page.printer.corrected(self.studio.settings());
+                if let Some(settings) = corrected {
+                    self.studio.use_settings(settings);
+                }
+            }
             Request::WakePrinter => self.host.wake_printer(),
             Request::SaveJob => {
                 let job = self.studio.job_file();
@@ -1385,7 +1391,7 @@ impl eframe::App for SlicerinApp {
             || self.stored.has_overhangs != Some(self.view.has_overhangs);
         if is_new && let Some(storage) = frame.storage_mut() {
             self.stored = Stored {
-                settings: *self.studio.settings(),
+                settings: self.studio.settings().clone(),
                 saved: self.saved.clone(),
                 tools: self.studio.tools().clone(),
                 choice,

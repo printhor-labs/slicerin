@@ -815,7 +815,7 @@ fn some_settings_can_change_alone() {
             "process.infill_density",
         ),
     ] {
-        let before = *session.settings();
+        let before = session.settings().clone();
         let error = session.run(&adjust(wrong), &()).unwrap_err().to_string();
         assert!(error.contains(part), "{error}");
         assert_eq!(*session.settings(), before);
@@ -1203,9 +1203,16 @@ fn bridges_are_left_out_unless_somebody_wants_them() {
     let mut session = Session::default();
     let object = import_gate(&mut session);
     let list = |session: &mut Session| session.run(&ListOverhangs { object }, &()).unwrap();
-    let mut settings = *session.settings();
+    let mut settings = session.settings().clone();
     settings.process.supports = true;
-    session.run(&ChangeSettings { settings }, &()).unwrap();
+    session
+        .run(
+            &ChangeSettings {
+                settings: settings.clone(),
+            },
+            &(),
+        )
+        .unwrap();
     let found = list(&mut session);
     assert!(found.overhangs[0].is_bridge && found.is_automatic);
     assert_eq!(found.supported, 0);

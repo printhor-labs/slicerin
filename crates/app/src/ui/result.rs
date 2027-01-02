@@ -34,6 +34,8 @@ pub enum Request {
     ConnectPrinter,
     /// Send the G-code to the printer.
     Print,
+    /// Use the settings that the machine has told.
+    UseFirmware,
     /// Send what the printer has to get after the user pressed something.
     WakePrinter,
 }
@@ -202,10 +204,11 @@ impl ResultPage {
             .result()
             .is_none_or(|sliced| sliced.summary.problem.is_none());
         let can_print = is_current && is_safe && self.printer.fits(studio.settings());
-        let is_near = self.printer.is_connected() || is_current && self.printer.is_possible;
+        // Its settings can be read before there is something to print.
+        let is_near = self.printer.is_connected() || self.printer.is_possible;
         if is_printing {
             card(ui, self.printer.title(), |ui| {
-                request = self.printer.show(ui, can_print);
+                request = self.printer.show(ui, can_print, studio.settings());
             });
         }
         card(ui, "G-code", |ui| {
@@ -213,7 +216,7 @@ impl ResultPage {
         });
         if !is_printing && is_near {
             card(ui, self.printer.title(), |ui| {
-                request = request.or(self.printer.show(ui, can_print));
+                request = request.or(self.printer.show(ui, can_print, studio.settings()));
             });
         }
         let Some(sliced) = studio.result().map(Arc::clone) else {
@@ -234,7 +237,7 @@ impl ResultPage {
         if is_current && !is_near {
             // It only says why this is not possible here.
             card(ui, self.printer.title(), |ui| {
-                self.printer.show(ui, can_print);
+                self.printer.show(ui, can_print, studio.settings());
             });
         }
         request

@@ -36,6 +36,8 @@ Status: draft. The way from a model or a drawing to G-code for 3D printers, lase
 - [0028](decisions/0028-z-antialiasing.md): Z anti-aliasing moves the visible beads of a finished flat program to the surface.
 - [0029](decisions/0029-supports.md): supports touch what they hold up, stand on something, and are chosen by points on the overhangs.
 - [0030](decisions/0030-continuous-solid-infill.md): infill without gaps as one bead for each connected area.
+- [0031](decisions/0031-own-gcode-volumes-and-settings-of-the-machine.md): G-code of the user around a print, volumetric extrusion, and the settings that the
+  machine tells.
 
 Slicerin turns geometry into machine motion. It targets FDM printing first, then cutting (laser, plasma, drag knife) and
 milling with three to five axes. It is written in Rust and runs entirely in the browser as WebAssembly:

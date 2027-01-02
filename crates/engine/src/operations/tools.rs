@@ -204,7 +204,7 @@ impl Operation for UseTool {
     const IS_IDEMPOTENT: bool = true;
 
     fn run(&self, session: &mut Session, monitor: &dyn Monitor) -> Result<Done, OperationError> {
-        let mut settings = *session.settings();
+        let mut settings = session.settings().clone();
         session.tools.find(&self.name)?.put(&mut settings.mill);
         ChangeSettings { settings }.run(session, monitor)
     }

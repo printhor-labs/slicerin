@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use eframe::egui::{self, Button, ProgressBar, RichText, Ui};
 use slicerin_engine::{
-    Outcome, Profile, Protocol, RehearsalError, RotaryAxes, RotaryPlace, Settings, Stream,
-    StreamState,
+    FirmwareCheck, FirmwareReport, Outcome, Profile, Protocol, RehearsalError, RotaryAxes,
+    RotaryPlace, Settings, Stream, StreamState, check_firmware,
 };
 
 use super::help::muted;
 use super::result::Request;
+use super::settings::Editor;
 use super::{fact, warning};
 use crate::job::Sliced;
 use crate::language::tr;
@@ -27,6 +28,11 @@ const BUFFER: usize = 32;
 const STEPS: [f64; 4] = [0.1, 1.0, 10.0, 50.0];
 /// The speed of movements by hand, in mm/s. Never faster than the machine.
 const JOG_SPEED: f64 = 15.0;
+
+/// How long the texts of a working machine stay, in seconds. Nobody can read them faster.
+const READING_TIME: f64 = 0.5;
+/// How many lines of the machine are visible. There is always room for them, so that nothing jumps.
+const ANSWERS: usize = 4;
 
 /// How to print, and the printer.
 #[derive(Debug, Clone)]
@@ -57,6 +63,32 @@ pub struct PrinterPage {
     reached: Option<[f64; 2]>,
     /// What the user already knows.
     told: Option<(StreamState, Option<Outcome>)>,
+    /// How the settings differ from those of the machine.
+    checked: Option<Checked>,
+    /// The texts of the machine that are visible, and since when, in seconds.
+    shown: Option<(f64, Talk)>,
+}
+
+/// What goes to the machine and comes from it. While it works, this changes many times in a second.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Talk {
+    last: Option<String>,
+    next: Option<String>,
+    /// The unit of the filament.
+    unit: &'static str,
+    heard: Vec<String>,
+}
+
+/// The settings next to those of the machine. It is only done again when one of both changes.
+#[derive(Debug, Clone)]
+struct Checked {
+    settings: Settings,
+    report: FirmwareReport,
+    check: FirmwareCheck,
+    /// Name, value here, value in the machine and the command that tells it.
+    rows: Vec<[String; 4]>,
+    /// The language of the rows may change.
+    language: String,
 }
 
 impl Default for PrinterPage {
@@ -76,6 +108,8 @@ impl Default for PrinterPage {
             printed: None,
             reached: None,
             told: None,
+            checked: None,
+            shown: None,
         }
     }
 }
@@ -287,7 +321,7 @@ impl PrinterPage {
     }
 
     /// Draws the card.
-    pub fn show(&mut self, ui: &mut Ui, is_current: bool) -> Option<Request> {
+    pub fn show(&mut self, ui: &mut Ui, is_current: bool, settings: &Settings) -> Option<Request> {
         let is_connected = self.is_connected();
         if !is_connected && !self.is_possible {
             muted(
@@ -330,8 +364,10 @@ impl PrinterPage {
                 ui.add(egui::Label::new(tr(text)).wrap());
             }
             StreamState::Idle => {
+                self.check(settings);
                 request = self.adjust(ui);
                 request = request.or(self.begin(ui, is_current));
+                request = request.or(self.firmware(ui));
             }
             StreamState::Alarm(reason) if self.profile != Profile::Printer => {
                 warning(ui, &reason);
@@ -447,6 +483,16 @@ impl PrinterPage {
             self.either("Print now", "Start the work")
         };
         let is_free = self.ask(Stream::is_free) == Some(true);
+        if self
+            .checked
+            .as_ref()
+            .is_some_and(|checked| !checked.rows.is_empty())
+        {
+            warning(
+                ui,
+                "Some settings are not those of the machine. See below before you start.",
+            );
+        }
         let start = ui.add_enabled(is_free, theme::primary(&tr(name)));
         if self.profile != Profile::Printer {
             warning(
@@ -477,6 +523,102 @@ impl PrinterPage {
             );
         }
         start.clicked().then_some(Request::Print)
+    }
+
+    /// Compares the settings with those that the machine has told.
+    fn check(&mut self, settings: &Settings) {
+        let report = self.ask(|stream| stream.firmware().cloned()).flatten();
+        let report = report.filter(|_| self.fits(settings));
+        let Some(report) = report else {
+            self.checked = None;
+            return;
+        };
+        let language = tr("Use the settings of the machine");
+        let is_done = self.checked.as_ref().is_some_and(|checked| {
+            checked.settings == *settings
+                && checked.report == report
+                && checked.language == language
+        });
+        if is_done {
+            return;
+        }
+        let check = check_firmware(settings, &report);
+        let editor = Editor::new();
+        let rows = check.mismatches.iter().filter_map(|mismatch| {
+            let values = [&mismatch.current, &mismatch.machine];
+            let (name, [here, there]) = editor.describe(mismatch.setting, values)?;
+            Some([name, here, there, mismatch.source.to_owned()])
+        });
+        self.checked = Some(Checked {
+            rows: rows.collect(),
+            settings: settings.clone(),
+            report,
+            check,
+            language,
+        });
+    }
+
+    /// The settings with the values of the machine, if they are still those that were compared.
+    pub fn corrected(&self, settings: &Settings) -> Option<Settings> {
+        let checked = self.checked.as_ref();
+        let checked = checked.filter(|checked| checked.settings == *settings)?;
+        Some(checked.check.corrected(settings))
+    }
+
+    /// Reads the settings of the machine, and shows what is different here.
+    fn firmware(&self, ui: &mut Ui) -> Option<Request> {
+        if self.protocol == Some(Protocol::Grbl) {
+            return None;
+        }
+        ui.separator();
+        let mut request = None;
+        let (is_free, is_asking) = self.ask(|stream| (stream.is_free(), stream.is_asking()))?;
+        let read = Button::new(tr("Read the settings of the machine"));
+        let read = ui.add_enabled(is_free, read);
+        let help = "Asks for its settings (M503) and its abilities (M115), and compares them with those here. Nothing moves \
+                    and nothing changes in the machine.";
+        if read.on_hover_text(tr(help)).clicked()
+            && let Some(printer) = &self.printer
+        {
+            printer.with(Stream::ask_settings);
+            request = Some(Request::WakePrinter);
+        }
+        if is_asking {
+            muted(ui, "The machine is telling its settings.");
+        }
+        let Some(checked) = &self.checked else {
+            return request;
+        };
+        if checked.report.is_empty() {
+            warning(ui, "The machine did not tell its settings (M503).");
+        }
+        if checked.rows.is_empty() {
+            if !checked.report.is_empty() {
+                ui.label(tr("The settings agree with those of the machine."));
+            }
+        } else {
+            warning(ui, "These settings are not those of the machine:");
+            for [name, here, there, source] in &checked.rows {
+                let text = tr(&format!(
+                    "{name}: {here} here, {there} in the machine ({source})"
+                ));
+                ui.add(egui::Label::new(text).wrap());
+            }
+            let apply = ui.add(theme::primary(&checked.language));
+            let help = "Changes the settings here to those of the machine. You can undo it. Slice again afterwards.";
+            if apply.on_hover_text(tr(help)).clicked() {
+                request = Some(Request::UseFirmware);
+            }
+        }
+        for note in &checked.check.notes {
+            warning(ui, &note.to_string());
+        }
+        muted(
+            ui,
+            "These are the settings in use: those of the EEPROM, unless a command has changed them since. The machine does not \
+             tell the size of its bed and its nozzle, so check those yourself.",
+        );
+        request
     }
 
     /// Moves a laser or a mill by hand and sets the origin of the work.
@@ -629,6 +771,7 @@ impl PrinterPage {
             muted(ui, help);
             request = self.adjust(ui);
         }
+        let talk = self.talk(ui);
         let printer = self.printer.as_ref()?;
         let is_stepping = self.is_stepping;
         let is_print = self.profile == Profile::Printer;
@@ -662,28 +805,56 @@ impl PrinterPage {
                     is_changed = true;
                 }
             }
-            if let Some(last) = stream.last() {
-                command(ui, "Last command", last, protocol, is_print);
-            }
-            if let Some(next) = stream.next().filter(|_| is_stepping) {
-                command(ui, "Next one", next, protocol, is_print);
+            let last = talk.last.as_deref().unwrap_or_default();
+            command(ui, "Last command", last, protocol, is_print, &talk);
+            if let Some(next) = talk.next.as_ref().filter(|_| is_stepping) {
+                command(ui, "Next one", next, protocol, is_print, &talk);
             }
             is_changed.then_some(Request::WakePrinter)
         });
         request.or(followed)
     }
 
+    /// What goes to the machine and comes from it. While it works without waiting for the user, the texts stay for a moment.
+    fn talk(&mut self, ui: &Ui) -> Talk {
+        let now = ui.input(|input| input.time);
+        let is_fast = self.ask(|stream| stream.is_working() && !stream.is_stepping());
+        if let Some((since, talk)) = &self.shown
+            && is_fast == Some(true)
+            && talk.last.is_some()
+            && (0.0..READING_TIME).contains(&(now - since))
+        {
+            return talk.clone();
+        }
+        let talk = self.ask(|stream| Talk {
+            last: stream.last().map(str::to_owned),
+            next: stream.next().map(str::to_owned),
+            unit: if stream.is_volumetric() { "mm³" } else { "mm" },
+            heard: stream.heard().map(str::to_owned).collect(),
+        });
+        let talk = talk.unwrap_or_default();
+        if is_fast == Some(true) {
+            // The last ones must become visible too if nothing else happens.
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(READING_TIME));
+        }
+        self.shown = Some((now, talk.clone()));
+        talk
+    }
+
     /// The last lines of the printer.
-    fn answers(&self, ui: &mut Ui) {
-        let lines = self.ask(|stream| stream.heard().map(str::to_owned).collect::<Vec<_>>());
-        let lines = lines.unwrap_or_default();
+    fn answers(&mut self, ui: &mut Ui) {
+        let mut lines = self.talk(ui).heard;
+        let is_working = self.is_working();
+        if is_working {
+            lines.resize(ANSWERS, String::new());
+        }
         if !lines.is_empty() {
             let title = self.either("The printer says", "The machine says");
             ui.label(RichText::new(tr(title)).color(theme::MUTED));
         }
         for line in lines {
-            let line = RichText::new(line).monospace().small();
-            ui.add(egui::Label::new(line).truncate());
+            row(ui, &line, |text| text.monospace().small());
         }
     }
 
@@ -758,17 +929,24 @@ impl PrinterPage {
     }
 }
 
-/// A command as it is, and what it does.
-fn command(ui: &mut Ui, name: &str, code: &str, protocol: Protocol, is_print: bool) {
-    ui.label(RichText::new(tr(name)).color(theme::MUTED));
-    ui.add(egui::Label::new(RichText::new(code).monospace()).wrap());
-    if let Some(meaning) = meaning(code, protocol, is_print) {
-        ui.add(egui::Label::new(tr(&meaning)).wrap());
-    }
+/// A text that always takes one line, also if it is empty or too long.
+fn row(ui: &mut Ui, text: &str, style: fn(RichText) -> RichText) {
+    // Nothing would have no height.
+    let text = if text.is_empty() { " " } else { text };
+    ui.add(egui::Label::new(style(RichText::new(text))).truncate());
 }
 
-/// What a command does, for someone who does not know G-code.
-fn meaning(code: &str, protocol: Protocol, is_print: bool) -> Option<String> {
+/// A command as it is, and what it does. It always takes the same place, so that nothing jumps while they go by.
+fn command(ui: &mut Ui, name: &str, code: &str, protocol: Protocol, is_print: bool, talk: &Talk) {
+    ui.label(RichText::new(tr(name)).color(theme::MUTED));
+    row(ui, code, RichText::monospace);
+    let meaning = meaning(code, protocol, is_print, talk.unit);
+    let meaning = meaning.map(|meaning| tr(&meaning)).unwrap_or_default();
+    row(ui, &meaning, |text| text);
+}
+
+/// What a command does, for someone who does not know G-code. The unit is that of the filament.
+fn meaning(code: &str, protocol: Protocol, is_print: bool, unit: &str) -> Option<String> {
     let mut words = code.split_whitespace();
     let command = words.next()?;
     let words: Vec<_> = words.collect();
@@ -791,8 +969,8 @@ fn meaning(code: &str, protocol: Protocol, is_print: bool) -> Option<String> {
     Some(match command {
         "G0" | "G1" | "G2" | "G3" | "G5" => match (place.is_empty(), value('E')) {
             (true, Some(length)) => match length.strip_prefix('-') {
-                Some(length) => format!("Pulls the filament back by {length} mm"),
-                None => format!("Pushes the filament by {length} mm"),
+                Some(length) => format!("Pulls the filament back by {length} {unit}"),
+                None => format!("Pushes the filament by {length} {unit}"),
             },
             (true, None) if angles.is_empty() => return None,
             (true, None) => format!("Turns the work to {}", angles.join(" ")),
@@ -817,6 +995,12 @@ fn meaning(code: &str, protocol: Protocol, is_print: bool) -> Option<String> {
         "G28" => "Looks for the end of each axis: the machine moves in all directions".to_owned(),
         "G90" => "Coordinates count from the corner of the bed".to_owned(),
         "M83" => "Each movement says how much filament it needs".to_owned(),
+        "M200" if value('S') == Some("0") => "Filament is measured by its length".to_owned(),
+        "M200" => "Filament is measured by its volume".to_owned(),
+        "G10" => "Pulls the filament back".to_owned(),
+        "G11" => "Pushes the filament again".to_owned(),
+        "M900" if value('K') == Some("0") => "Turns the pressure advance off".to_owned(),
+        "M900" => format!("Sets the pressure advance to {}", value('K')?),
         "M104" => heat("nozzle", false),
         "M109" => heat("nozzle", true),
         "M140" => heat("bed", false),
@@ -851,16 +1035,26 @@ mod tests {
             ("M190 S60", "Heats the bed to 60 °C and waits"),
             ("M104 S0", "Turns off the heat of the nozzle"),
             ("M106 S255", "Turns the fan to 100 %"),
+            ("M200 S1 D1.75", "Filament is measured by its volume"),
+            ("M200 S0", "Filament is measured by its length"),
+            ("G10", "Pulls the filament back"),
+            ("M900 K0", "Turns the pressure advance off"),
+            ("M900 K0.05", "Sets the pressure advance to 0.05"),
         ] {
             assert_eq!(
-                meaning(code, Protocol::Marlin, true).as_deref(),
+                meaning(code, Protocol::Marlin, true, "mm").as_deref(),
                 Some(expected)
             );
         }
-        assert_eq!(meaning("M999", Protocol::Marlin, true), None);
-        let turn = meaning("G0 A90 C180", Protocol::Grbl, false);
+        let volume = meaning("G1 E-2.4 F1800", Protocol::Printhor, true, "mm³");
+        assert_eq!(
+            volume.as_deref(),
+            Some("Pulls the filament back by 2.4 mm³")
+        );
+        assert_eq!(meaning("M999", Protocol::Marlin, true, "mm"), None);
+        let turn = meaning("G0 A90 C180", Protocol::Grbl, false, "mm");
         assert_eq!(turn.as_deref(), Some("Turns the work to A90 C180"));
-        let dwell = meaning("G4 P0.5", Protocol::Grbl, false);
+        let dwell = meaning("G4 P0.5", Protocol::Grbl, false, "mm");
         assert_eq!(dwell.as_deref(), Some("Waits for 0.5 s"));
     }
 }

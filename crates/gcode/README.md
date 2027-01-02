@@ -65,6 +65,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         filament_diameter: 1.75,
         arcs: true,
         splines: false,
+        volumetric: false,
+        pressure_advance: None,
+        firmware_retraction: false,
+        start: String::new(),
+        end: String::new(),
         retraction: Retraction { length: 1.0, speed: 30.0 },
         full_power: 1000.0,
         full_speed: 10_000.0,
@@ -91,7 +96,8 @@ wall with arcs.
 ## Limitations
 
 - `parse` is not a general interpreter of G-code: it rejects commands that `write` does not use.
-- The text contains exactly the steps of the program. Homing, heating and other preparations of a machine must be part
+- The commands in `start` and `end` of `Settings` are written as they are, and nobody checks them.
+- Otherwise the text contains exactly the steps of the program. Homing, heating and other preparations of a machine must be part
   of it. Examine the result before sending it to a machine, and supervise its execution.
 - Before version 1.0, a minor version may change the public interface.
 

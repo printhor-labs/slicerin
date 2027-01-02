@@ -235,7 +235,7 @@ impl Studio {
         let files = Vec::new();
         // If the old settings are not valid any more, the default ones stay.
         let _ = studio.session.run(&OpenJob { job, files }, &());
-        studio.draft = *studio.session.settings();
+        studio.draft = studio.session.settings().clone();
         studio.session.defer_scans();
         studio.say("Open or drop a model or a scan to start.");
         studio
@@ -380,7 +380,7 @@ impl Studio {
                 let file = JobFile {
                     version: JobFile::VERSION,
                     objects: Vec::new(),
-                    settings: *self.settings(),
+                    settings: self.settings().clone(),
                 };
                 let task = Task::Scan(scan.request());
                 let news = match scan.kind() {
@@ -616,7 +616,7 @@ impl Studio {
     /// Takes the draft of the settings into the document, if it is valid.
     pub fn commit_draft(&mut self) {
         self.problems.clear();
-        let settings = self.draft;
+        let settings = self.draft.clone();
         match self.session.run(&ChangeSettings { settings }, &()) {
             Ok(_) => self.changed(),
             Err(OperationError::Settings(problems)) => {
@@ -1102,7 +1102,7 @@ impl Studio {
             if tool != UndoChange::NAME && count > before {
                 self.assisted[before..].fill(true);
             }
-            self.draft = *self.session.settings();
+            self.draft = self.session.settings().clone();
             self.problems.clear();
             let what = tool.replace('_', " ");
             self.say(if tool == KeepTool::NAME {
@@ -1376,7 +1376,7 @@ impl Studio {
         match self.session.run(operation, &()) {
             Ok(_) => {
                 self.changed();
-                self.draft = *self.session.settings();
+                self.draft = self.session.settings().clone();
                 self.problems.clear();
             }
             Err(error) => self.complain(error.to_string()),

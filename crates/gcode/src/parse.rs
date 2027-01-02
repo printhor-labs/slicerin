@@ -61,7 +61,8 @@ pub enum ParseErrorKind {
     UnknownPosition,
 }
 
-/// Reads the commands that [`write()`](crate::write()) uses. It never panics.
+/// Reads the commands that [`write()`](crate::write()) uses. It never panics. Those of the user at the start and the
+/// end ([`Settings::start`](crate::Settings::start)) may be others, which are an error.
 ///
 /// The first movement, and the first one after homing, must give all coordinates. It only
 /// sets the position, because where the tool comes from is unknown.
@@ -75,7 +76,8 @@ pub fn parse(text: &str, filament_diameter: f64) -> Result<Vec<Command>, ParseEr
         position: None,
         speed: None,
         is_relative: false,
-        area: filament_area(filament_diameter),
+        section: filament_area(filament_diameter),
+        is_volumetric: false,
     };
     let mut commands = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -100,7 +102,11 @@ impl Words {
     fn read(line: &str) -> Result<Option<Self>, ParseErrorKind> {
         let code = line.split(';').next().unwrap_or_default();
         let mut words = code.split_whitespace();
-        let Some(first) = words.next() else {
+        // The commands of Klipper have names instead of letters. Only this one is used, like `M900`.
+        let Some(first) = words
+            .next()
+            .filter(|first| *first != "SET_PRESSURE_ADVANCE")
+        else {
             return Ok(None);
         };
         let mut parameters: Vec<(char, f64)> = Vec::new();
@@ -169,7 +175,9 @@ struct Reader {
     /// Whether filament is given for each movement.
     is_relative: bool,
     /// Section of the filament, in mm².
-    area: f64,
+    section: f64,
+    /// Whether filament is given as a volume.
+    is_volumetric: bool,
 }
 
 impl Reader {
@@ -204,6 +212,16 @@ impl Reader {
             }
             "M83" => {
                 self.is_relative = true;
+                None
+            }
+            "G10" => Some(Command::Event(Event::Retract)),
+            "G11" => Some(Command::Event(Event::Prime)),
+            // How the filament follows its speed changes neither the path nor the amount.
+            "M900" => words.need('K').map(|_| None)?,
+            "M200" => {
+                let (is_on, diameter) = (words.take('S'), words.take('D'));
+                let has_diameter = diameter.is_some_and(|diameter| diameter > 0.0);
+                self.is_volumetric = is_on.map_or(has_diameter, |is_on| is_on != 0.0);
                 None
             }
             "M104" => Some(temperature(Heater::Nozzle, words.need('S')?, false)),
@@ -282,7 +300,12 @@ impl Reader {
         Ok(Some(Move {
             curve,
             speed,
-            volume: filament * self.area,
+            volume: filament
+                * if self.is_volumetric {
+                    1.0
+                } else {
+                    self.section
+                },
         }))
     }
 }

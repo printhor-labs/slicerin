@@ -39,6 +39,7 @@ impl Stream {
                 "HOST_WINDOW" => self.offered = value,
                 "ARCS" if value == 0 => self.lacks.extend(["G2", "G3"]),
                 "BEZIERS" if value == 0 => self.lacks.push("G5"),
+                "VOLUMETRIC" if value == 0 => self.lacks.push("M200"),
                 "REALTIME_COMMANDS" => self.is_live = value > 0,
                 _ => {}
             }
@@ -71,10 +72,16 @@ impl Stream {
             let command = code.split_whitespace().next()?;
             self.lacks.iter().find(|lacks| **lacks == command)
         })?;
-        Some(if *missing == "G5" {
-            "The firmware was built without Bézier curves. Turn them off in the settings of the machine."
-        } else {
-            "The firmware was built without arcs. Turn them off in the settings of the machine."
+        Some(match *missing {
+            "G5" => {
+                "The firmware was built without Bézier curves. Turn them off in the settings of the machine."
+            }
+            "M200" => {
+                "The firmware was built without volumetric extrusion. Turn it off in the settings of the machine."
+            }
+            _ => {
+                "The firmware was built without arcs. Turn them off in the settings of the machine."
+            }
         })
     }
 
@@ -234,6 +241,22 @@ mod tests {
         let text = commands.join("\n");
         commands.push("M400".to_owned());
         (text, commands)
+    }
+
+    #[test]
+    fn the_settings_are_asked_with_several_lines_on_their_way() {
+        let mut stream = Stream::new(Protocol::Printhor);
+        stream.greet();
+        stream.receive(b"ok\n");
+        stream.receive(b"Cap:HOST_WINDOW:4\nok\n");
+        stream.take_output();
+        stream.ask_settings();
+        stream.receive(b"Cap:VOLUMETRIC:1\nok N2\n");
+        stream.receive(b"echo:  M200 S1 D1.75 L0.00\nok N3\n");
+        assert!(stream.is_free());
+        let report = stream.firmware().unwrap();
+        assert_eq!(report.value("M200", 'S'), Some(1.0));
+        assert_eq!(report.has("VOLUMETRIC"), Some(true));
     }
 
     #[test]

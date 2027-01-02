@@ -17,6 +17,7 @@ use crate::milled::{Difference, difference};
 use crate::removal::Turned;
 use crate::session::{Plan, Session};
 use crate::settings::Profile;
+use crate::template::{self, Facts};
 use crate::view::Preview;
 
 /// Checks that a plan is safe for its machine and measures it.
@@ -159,8 +160,18 @@ fn gcode(
         (Profile::Laser, _) => (controlled_by(laser.controller), laser.arcs),
         (Profile::Mill, _) => (controlled_by(mill.controller), mill.arcs),
     };
+    let facts = Facts {
+        print_height: plan.tops.iter().copied().fold(0.0, f64::max),
+        layers: plan.tops.len(),
+    };
+    let [start, end] = template::commands(&plan.settings, facts)?;
     let settings = slicerin_gcode::Settings {
         dialect,
+        volumetric: machine.volumetric_extrusion,
+        pressure_advance: material.advance(),
+        firmware_retraction: machine.firmware_retraction,
+        start,
+        end,
         filament_diameter: material.filament_diameter_mm,
         arcs,
         splines: plan.settings.profile == Profile::Printer && machine.has_beziers(),

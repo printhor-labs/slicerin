@@ -29,7 +29,7 @@ impl Profile {
 /// Everything that a job depends on, apart from the objects.
 ///
 /// Values that are missing when it is read get their default. Unknown names are an error.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// The kind of machine, which decides what else is used.
@@ -61,7 +61,7 @@ impl Settings {
     /// What the planner of prints needs.
     pub fn printer(&self) -> FdmSettings {
         FdmSettings {
-            machine: self.machine,
+            machine: self.machine.clone(),
             material: self.material,
             process: self.process,
         }

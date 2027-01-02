@@ -7,6 +7,7 @@ use std::f64::consts::TAU;
 use proptest::{collection::vec, prelude::*};
 use slicerin_gcode::{
     Command, Dialect, Move, Retraction, Settings, WriteError, parse, rehearse, write,
+    write_with_lines,
 };
 use slicerin_kernel::{
     Arc2, Arc3, Bezier, Bounds3, Curve, Curve2, Curve3, Frame, Line, MotionLimits, NozzleShape,
@@ -54,6 +55,11 @@ fn settings(arcs: bool) -> Settings {
         filament_diameter: DIAMETER,
         arcs,
         splines: false,
+        volumetric: false,
+        pressure_advance: None,
+        firmware_retraction: false,
+        start: String::new(),
+        end: String::new(),
         retraction: Retraction {
             length: 1.0,
             speed: 30.0,
@@ -490,4 +496,195 @@ fn a_dry_run_follows_the_same_path_at_the_same_speeds() {
             assert_eq!(dry, Move { volume: 0.0, ..wet });
         }
     }
+}
+
+/// A print with its preparation: heat, home, one bead, and everything off.
+fn whole() -> Program {
+    let heat = |heater, celsius, wait| {
+        Step::Event(Event::Temperature {
+            heater,
+            celsius,
+            wait,
+        })
+    };
+    let bead = Line::new(
+        Point3::new(150.0, 150.0, 0.2),
+        Point3::new(200.0, 150.0, 0.2),
+    );
+    Program {
+        steps: vec![
+            heat(Heater::Bed, 60.0, true),
+            Step::Event(Event::Home),
+            heat(Heater::Nozzle, 210.0, true),
+            // As the planner does before the first travel.
+            Step::Event(Event::Retract),
+            Step::Event(Event::Prime),
+            wall(bead.into(), Profile::constant(0.45)),
+            Step::Event(Event::Retract),
+            Step::Travel(Travel {
+                curve: Line::new(bead.end, Point3::new(200.0, 150.0, 9.0)).into(),
+                speed: 10.0,
+            }),
+            heat(Heater::Nozzle, 0.0, false),
+            heat(Heater::Bed, 0.0, false),
+        ],
+        ..Program::default()
+    }
+}
+
+fn written(settings: &Settings) -> String {
+    let (program, tolerance) = (whole(), Tolerance::default());
+    let verified = verify(&program, &machine(), &tolerance).unwrap();
+    let (text, lines) = write_with_lines(&verified, settings, &tolerance).unwrap();
+    assert_eq!(lines.len(), program.steps.len());
+    // The lines of a step are still found after those of the user.
+    let text_lines: Vec<_> = text.lines().collect();
+    assert!(
+        text_lines[lines[5] as usize - 1].starts_with("G1 X200"),
+        "{text}"
+    );
+    assert!(lines.is_sorted() && lines[9] as usize <= text_lines.len());
+    text
+}
+
+fn codes(text: &str) -> Vec<&str> {
+    let lines = text
+        .lines()
+        .map(|line| line.split(';').next().unwrap().trim());
+    lines.filter(|line| !line.is_empty()).collect()
+}
+
+#[test]
+fn volumes_describe_the_same_print_as_lengths() {
+    let length = Settings {
+        dialect: Dialect::Printhor,
+        ..settings(true)
+    };
+    let volumetric = Settings {
+        volumetric: true,
+        ..length.clone()
+    };
+    let (text, other) = (written(&volumetric), written(&length));
+    let all = codes(&text);
+    let place = |code: &str| all.iter().position(|line| *line == code).unwrap();
+    let first = all.iter().position(|line| line.contains('E')).unwrap();
+    let last = all.iter().rposition(|line| line.contains('E')).unwrap();
+    assert!(place("M200 S1 D1.75") < first && last < place("M200 S0"));
+    // Work of 0.45 mm in width, and a retraction of 1 mm of filament with its area.
+    assert!(text.contains(" E-2.40528 F1800"), "{text}");
+    let (moves, others) = (moves(&text), moves(&other));
+    assert_eq!(moves.len(), others.len());
+    for (one, other) in moves.iter().zip(&others) {
+        assert!((one.volume - other.volume).abs() < 1e-4);
+        assert_eq!((&one.curve, one.speed), (&other.curve, other.speed));
+    }
+    // The others do not have it.
+    for dialect in [Dialect::Marlin, Dialect::Klipper] {
+        let text = written(&Settings {
+            dialect,
+            ..volumetric.clone()
+        });
+        assert!(!text.contains("M200"));
+    }
+}
+
+#[test]
+fn the_commands_of_the_user_come_around_the_print() {
+    let with = |start: &str, end: &str| Settings {
+        dialect: Dialect::Printhor,
+        volumetric: true,
+        start: start.to_owned(),
+        end: end.to_owned(),
+        ..settings(true)
+    };
+    // What they do not do comes before them.
+    let text = written(&with("G29 ; mesh\nM104 S150\n", "M84 X Y\n"));
+    let all = codes(&text);
+    assert_eq!(
+        all[..15],
+        [
+            "G21",
+            "G90",
+            "M83",
+            "M190 R60",
+            "G28",
+            "G29",
+            "M104 S150",
+            "M109 R210",
+            "G21",
+            "G90",
+            "M83",
+            "M200 S1 D1.75",
+            "G1 E-2.40528 F1800",
+            "G1 E2.40528",
+            "G0 X150 Y150 Z0.2 F2400",
+        ][..],
+        "{text}"
+    );
+    assert_eq!(
+        all[all.len() - 4..],
+        ["M200 S0", "M84 X Y", "M104 S0", "M140 S0"]
+    );
+    // Nothing is done twice.
+    let text = written(&with("M190 S50\nM109 S200\nG28 O", ""));
+    assert_eq!(
+        codes(&text)[3..9],
+        ["M190 S50", "M109 S200", "G28 O", "G21", "G90", "M83"],
+        "{text}"
+    );
+}
+
+#[test]
+fn the_firmware_retracts_and_advances_if_the_user_wants_it() {
+    let length = written(&settings(true));
+    for (dialect, advance) in [
+        (Dialect::Marlin, "M900 K0.05"),
+        (Dialect::Printhor, "M900 K0.05"),
+        (Dialect::Klipper, "SET_PRESSURE_ADVANCE ADVANCE=0.05"),
+    ] {
+        let wanted = Settings {
+            dialect,
+            volumetric: true,
+            pressure_advance: Some(0.05),
+            firmware_retraction: true,
+            ..settings(true)
+        };
+        let text = written(&wanted);
+        let all = codes(&text);
+        let place = |code: &str| all.iter().position(|line| *line == code).unwrap();
+        // Once, before anything that it changes.
+        assert!(
+            place(advance) < place("G10") && place("G10") < place("G11"),
+            "{text}"
+        );
+        assert_eq!(all.iter().filter(|line| **line == advance).count(), 1);
+        assert!(!text.contains("G1 E"), "{text}");
+        // It is the same print, and a dry run has nothing of this.
+        let (moves, others) = (moves(&text), moves(&length));
+        assert_eq!(moves.len(), others.len());
+        for (one, other) in moves.iter().zip(&others) {
+            assert!((one.volume - other.volume).abs() < 1e-4);
+            assert_eq!((&one.curve, one.speed), (&other.curve, other.speed));
+        }
+        let dry = rehearse(&text).unwrap();
+        assert!(
+            ["G10", "G11", "ADVANCE", "M900", "M200"]
+                .iter()
+                .all(|code| !dry.contains(code))
+        );
+    }
+    let off = Settings {
+        pressure_advance: Some(0.0),
+        ..settings(true)
+    };
+    assert!(written(&off).contains("M900 K0 ;"));
+    assert!(!length.contains("M900"));
+    let wrong = Settings {
+        pressure_advance: Some(-1.0),
+        ..settings(true)
+    };
+    let (program, tolerance) = (whole(), Tolerance::default());
+    let verified = verify(&program, &machine(), &tolerance).unwrap();
+    let error = write(&verified, &wrong, &tolerance).unwrap_err();
+    assert_eq!(error, WriteError::PressureAdvance { factor: -1.0 });
 }

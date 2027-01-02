@@ -151,7 +151,7 @@ pub struct RedoChange {}
 pub struct GetSettings {}
 
 /// Replaces all settings.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeSettings {
     /// The new settings.
@@ -202,7 +202,7 @@ pub struct ObjectSummary {
 }
 
 /// The settings of a document.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct SettingsResponse {
     /// The settings.
     pub settings: Settings,
@@ -271,7 +271,7 @@ impl Operation for OpenJob {
         }
         job.settings.validate().map_err(OperationError::Settings)?;
         let mut document = Document {
-            settings: job.settings,
+            settings: job.settings.clone(),
             ..Document::default()
         };
         let mut materials = Materials::default();
@@ -355,7 +355,7 @@ impl Operation for SaveJob {
             objects: objects
                 .map(|(id, object)| JobObject::new(*id, object))
                 .collect(),
-            settings: document.settings,
+            settings: document.settings.clone(),
         })
     }
 }
@@ -743,7 +743,7 @@ impl Operation for GetSettings {
         session: &mut Session,
         _: &dyn Monitor,
     ) -> Result<SettingsResponse, OperationError> {
-        let settings = *session.settings();
+        let settings = session.settings().clone();
         Ok(SettingsResponse { settings })
     }
 }
@@ -766,7 +766,7 @@ impl Operation for ChangeSettings {
     const IS_IDEMPOTENT: bool = true;
 
     fn run(&self, session: &mut Session, _: &dyn Monitor) -> Result<Done, OperationError> {
-        self.apply(session)
+        self.clone().apply(session)
     }
 }
 

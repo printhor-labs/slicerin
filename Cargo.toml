@@ -13,7 +13,7 @@ publish = false
 
 [workspace.dependencies]
 # Those with a version are published on crates.io, which does not know the paths. It is the version of
-# the workspace.
+# the workspace, or a later one of its own if only that crate has changed.
 slicerin-engine = { path = "crates/engine" }
 #
 slicerin-cam = { path = "crates/cam" }
@@ -24,7 +24,7 @@ slicerin-mill = { path = "crates/mill" }
 slicerin-kernel = { path = "crates/kernel", version = "0.2.0" }
 slicerin-formats = { path = "crates/formats", version = "0.2.0" }
 slicerin-motion = { path = "crates/motion", version = "0.2.0" }
-slicerin-gcode = { path = "crates/gcode", version = "0.2.0" }
+slicerin-gcode = { path = "crates/gcode", version = "0.2.1" }
 slicerin-reconstruct = { path = "crates/reconstruct", version = "0.2.0" }
 
 

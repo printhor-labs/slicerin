@@ -44,6 +44,8 @@ enum Kind {
     Share,
     /// One of some names.
     Choice,
+    /// Several lines of text.
+    Text,
 }
 
 /// The ends of names that tell the unit. The longest come first.
@@ -127,6 +129,14 @@ impl Editor {
         }
     }
 
+    /// The label of a setting, such as that of `machine.arcs`, and how these values look.
+    pub fn describe(&self, setting: &str, values: [&Value; 2]) -> Option<(String, [String; 2])> {
+        let (section, name) = setting.rsplit_once('.')?;
+        let mut fields = self.fields.iter();
+        let field = fields.find(|field| field.section == section && field.name == name)?;
+        Some((tr(&field.label), values.map(|value| field.describe(value))))
+    }
+
     /// Shows the settings of a page. Returns whether the user finished a change.
     pub fn show(&self, ui: &mut Ui, page: Page, studio: &mut Studio) -> bool {
         let mut is_done = false;
@@ -182,15 +192,18 @@ impl Field {
             Kind::Choice
         } else if has_type("boolean") {
             Kind::Flag
+        } else if has_type("string") {
+            Kind::Text
         } else if has_type("integer") {
             Kind::Count
-        } else if unit.is_empty() && name != "full_power" {
+        } else if unit.is_empty() && !["full_power", "pressure_advance_factor"].contains(&name) {
             Kind::Share
         } else {
             Kind::Number
         };
         let words = name.strip_suffix(suffix).unwrap_or(name).replace('_', " ");
         let words = words.replace(" xy", " X, Y").replace(" z", " Z");
+        let words = words.replace("gcode", "G-code");
         let description = property.get("description").and_then(Value::as_str);
         Self {
             section,
@@ -201,6 +214,11 @@ impl Field {
             kind,
             options,
         }
+    }
+
+    /// Its label, in the language of the user, and a value for them.
+    fn describe(&self, value: &Value) -> String {
+        tr(&self.write(value)).trim_end().to_owned()
     }
 
     fn is_motion(&self) -> bool {
@@ -230,7 +248,7 @@ impl Field {
         let mut is_done = false;
         // On a phone the button to reset goes below, or there would be no space for the name. The same is so for a
         // choice, whose text may be long.
-        let is_below = theme::is_touched(ui) || self.kind == Kind::Choice;
+        let is_below = theme::is_touched(ui) || matches!(self.kind, Kind::Choice | Kind::Text);
         let is_usual = before == usual;
         let reset = |ui: &mut Ui| {
             let reset = ui.add_visible(!is_usual, egui::Button::new(tr("Reset")).small());
@@ -238,6 +256,7 @@ impl Field {
             let name = format!("{}: {}", tr("Reset"), tr(&self.label));
             reset.on_hover_text(help).accessible_name(name).clicked()
         };
+        let mut name = None;
         ui.horizontal(|ui| {
             let color = if problem.is_some() {
                 theme::ERROR
@@ -248,7 +267,9 @@ impl Field {
             let spacing = ui.spacing().item_spacing.x;
             let whole = ui.available_width();
             let width = self.width(ui, &before).min(whole - NARROWEST - spacing);
-            let mut rest = width + spacing;
+            // A text goes below its name.
+            let is_text = self.kind == Kind::Text;
+            let mut rest = if is_text { 0.0 } else { width + spacing };
             if !is_below {
                 // How long the word is depends on the language.
                 let padding = 2.0 * ui.spacing().button_padding.x;
@@ -267,6 +288,10 @@ impl Field {
             egui::Popup::from_toggle_button_response(&label)
                 .width(300.0_f32.min(ui.ctx().content_rect().width() - 40.0))
                 .show(|ui| ui.add(egui::Label::new(&description).wrap()));
+            name = Some(label.id);
+            if is_text {
+                return;
+            }
             let layout = egui::Layout::right_to_left(egui::Align::Center);
             ui.with_layout(layout, |ui| {
                 // The place of the button is always kept, so that nothing jumps.
@@ -280,6 +305,15 @@ impl Field {
                 is_done |= edited.changed() && !edited.dragged() || edited.drag_stopped();
             });
         });
+        if self.kind == Kind::Text {
+            let edited = self.write_text(ui, &mut after).on_hover_text(&description);
+            let edited = match name {
+                Some(name) => edited.labelled_by(name),
+                None => edited,
+            };
+            // Each letter would be a change to undo.
+            is_done |= edited.lost_focus();
+        }
         if is_below && !is_usual {
             let layout = egui::Layout::right_to_left(egui::Align::Min);
             ui.with_layout(layout, |ui| {
@@ -299,7 +333,7 @@ impl Field {
             );
         }
         if after != before
-            && let Ok(mut settings) = serde_json::to_value(*draft)
+            && let Ok(mut settings) = serde_json::to_value(&*draft)
             && let Some(place) = settings.pointer_mut(&path)
         {
             *place = after;
@@ -360,6 +394,23 @@ impl Field {
         response
     }
 
+    /// A field for several lines, as wide as the card.
+    fn write_text(&self, ui: &mut Ui, value: &mut Value) -> egui::Response {
+        let mut text = value.as_str().unwrap_or_default().to_owned();
+        let field = egui::TextEdit::multiline(&mut text)
+            .id_salt((self.section, &self.name))
+            .code_editor()
+            .lock_focus(false)
+            .background_color(theme::INPUT)
+            .desired_width(f32::INFINITY)
+            .desired_rows(4);
+        let response = ui.add(field);
+        if response.changed() {
+            *value = text.into();
+        }
+        response
+    }
+
     fn choose(&self, ui: &mut Ui, value: &mut Value, width: f32) -> egui::Response {
         let current = value.as_str().unwrap_or_default().to_owned();
         let mut chosen = None;
@@ -386,6 +437,9 @@ impl Field {
     }
 
     fn write(&self, value: &Value) -> String {
+        if self.kind == Kind::Text {
+            return "no commands".to_owned();
+        }
         if let Some(name) = value.as_str() {
             return capitalized(name);
         }
@@ -465,8 +519,10 @@ mod tests {
                 assert!(!field.description.is_empty(), "{name}");
                 assert_eq!(field.kind == Kind::Flag, value.is_boolean(), "{name}");
                 assert_eq!(field.kind == Kind::Count, value.is_u64(), "{name}");
-                assert_eq!(field.kind == Kind::Choice, value.is_string(), "{name}");
-                if let Some(value) = value.as_str() {
+                let is_text = matches!(field.kind, Kind::Choice | Kind::Text);
+                assert_eq!(is_text, value.is_string(), "{name}");
+                assert_eq!(field.kind == Kind::Text, name.ends_with("_gcode"), "{name}");
+                if let Some(value) = value.as_str().filter(|_| field.kind == Kind::Choice) {
                     assert!(
                         field
                             .options
@@ -511,6 +567,8 @@ mod tests {
             ("spindle_rpm", "Spindle", "rpm"),
             ("step_over", "Step over", "%"),
             ("full_power", "Full power", ""),
+            ("pressure_advance_factor", "Pressure advance factor", ""),
+            ("start_gcode", "Start G-code", ""),
         ] {
             assert_eq!((find(name).label.as_str(), find(name).unit), (label, unit));
         }

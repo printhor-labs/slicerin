@@ -261,7 +261,7 @@ impl Document {
             }
             Command::ChangeSettings(settings) => {
                 settings.validate().map_err(OperationError::Settings)?;
-                document.settings = **settings;
+                document.settings.clone_from(settings);
             }
         }
         Ok(document)

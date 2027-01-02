@@ -75,6 +75,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         filament_diameter: 1.75,
         arcs: true,
         splines: false,
+        volumetric: false,
+        pressure_advance: None,
+        firmware_retraction: false,
+        start: String::new(),
+        end: String::new(),
         retraction: Retraction {
             length: 1.0,
             speed: 30.0,

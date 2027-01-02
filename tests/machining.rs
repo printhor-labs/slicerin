@@ -232,7 +232,7 @@ fn a_part_is_milled_and_the_simulation_measures_it() {
     );
 
     // Only the origin of the text changes.
-    let mut settings = *session.settings();
+    let mut settings = session.settings().clone();
     settings.mill.machine.origin = WorkOrigin::StockCenter;
     session.run(&ChangeSettings { settings }, &()).unwrap();
     let other = write(&mut session);
@@ -416,7 +416,7 @@ fn a_part_is_turned_to_mill_its_sides() {
     let change = |session: &mut Session, settings: Settings| {
         session.run(&ChangeSettings { settings }, &()).unwrap();
     };
-    change(&mut session, settings);
+    change(&mut session, settings.clone());
     let request = format!(r#"{{ "name": "crossed", "recipe": {CROSSED} }}"#);
     let request: CreateObject = serde_json::from_str(&request).unwrap();
     session.run(&request, &()).unwrap();

@@ -8,6 +8,8 @@ mod window;
 
 use std::collections::VecDeque;
 
+use crate::filament_area;
+use crate::firmware::FirmwareReport;
 use crate::rehearse::{self, RehearsalError};
 use report::{Numbers, Report};
 use window::Window;
@@ -92,6 +94,10 @@ struct Known {
     speed: Option<String>,
     /// Whether the last movement of the filament was forwards, so that it can drip.
     is_flowing: bool,
+    /// Whether coordinates count from the last place (`G91`), as some commands of the user do.
+    is_relative: bool,
+    /// Whether the filament counts from its origin (`M82`).
+    is_filament_absolute: bool,
 }
 
 /// What a pause changed.
@@ -136,6 +142,8 @@ pub struct Stream {
     is_held: bool,
     parked: Option<Parked>,
     known: Known,
+    /// The section of the filament in mm², while the machine gets volumes of it (`M200`) and not lengths.
+    volumetric: Option<f64>,
     /// Whether the printer has finished all commands, and not only accepted them.
     is_settled: bool,
     /// The number of the last line.
@@ -158,6 +166,9 @@ pub struct Stream {
     rotary: String,
     /// Whether the machine was asked for its name and abilities.
     is_known: bool,
+    /// What the machine has told so far about its settings, while it does.
+    reading: Option<FirmwareReport>,
+    firmware: Option<FirmwareReport>,
     /// Whether the program uses a beam or a cutter, and no filament.
     is_cutting: bool,
     /// Whether the machine holds a movement (`!`), which ends with `~`.
@@ -193,6 +204,7 @@ impl Default for Stream {
             is_held: false,
             parked: None,
             known: Known::default(),
+            volumetric: None,
             is_settled: true,
             number: 0,
             line: String::new(),
@@ -205,6 +217,8 @@ impl Default for Stream {
             lacks: Vec::new(),
             rotary: String::new(),
             is_known: false,
+            reading: None,
+            firmware: None,
             is_cutting: false,
             is_frozen: false,
             is_reset: false,
@@ -317,6 +331,27 @@ impl Stream {
                 _ => "G28",
             });
         }
+    }
+
+    /// Asks for the settings (`M503`) and abilities (`M115`) of the machine, if it has nothing to do. Nothing moves and
+    /// nothing changes. GRBL has other settings, so it is not asked.
+    pub fn ask_settings(&mut self) {
+        if self.is_free() && self.extra.is_empty() && self.protocol != Protocol::Grbl {
+            self.firmware = None;
+            self.reading = Some(FirmwareReport::default());
+            self.extra.push_back("M503".to_owned());
+            self.write_line("M115");
+        }
+    }
+
+    /// Whether the answer to [`ask_settings`](Self::ask_settings) is under way.
+    pub fn is_asking(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// The settings and abilities that the machine has told.
+    pub fn firmware(&self) -> Option<&FirmwareReport> {
+        self.firmware.as_ref()
     }
 
     /// What it does now.
@@ -507,7 +542,7 @@ impl Stream {
                 self.extra.push_back(format!("G0 Z{z} F600"));
             }
             if before.is_flowing {
-                self.extra.push_back("G1 E1 F1800".to_owned());
+                self.extra.push_back(self.move_filament(1.0));
             }
             if let Some((z, speed)) = before.z.zip(before.speed.as_deref()) {
                 // Only the speed changes. The program does not repeat it.
@@ -561,8 +596,15 @@ impl Stream {
                 return self.reset();
             }
             self.output.extend_from_slice(b"M999 S1\n");
-            self.introduce();
             self.awaited = 2;
+            if self.volumetric.take().is_some() {
+                // The alarm came before the end of the program.
+                self.output.extend_from_slice(b"M200 S0\n");
+                self.awaited += 1;
+            }
+            let awaited = self.awaited;
+            self.introduce();
+            self.awaited = awaited;
         }
     }
 
@@ -601,6 +643,11 @@ impl Stream {
         }
         if matches!(self.state, StreamState::Greeting | StreamState::Clearing)
             && self.learn_ability(line)
+        {
+            return;
+        }
+        if let Some(report) = &mut self.reading
+            && report.read(line)
         {
             return;
         }
@@ -656,6 +703,8 @@ impl Stream {
         }
         self.window.clear();
         self.is_frozen = false;
+        self.volumetric = None;
+        (self.reading, self.firmware) = (None, None);
         self.note = None;
         let was_silent = self.state == StreamState::Greeting && self.awaited == 0;
         self.extra.clear();
@@ -740,8 +789,13 @@ impl Stream {
                 self.outcome = Some(Outcome::Homed);
                 self.state = StreamState::Idle;
             }
-            // Movements by hand.
-            StreamState::Idle => self.send_extra(),
+            // Movements by hand, or questions.
+            StreamState::Idle => {
+                if self.extra.is_empty() {
+                    self.firmware = self.reading.take().or(self.firmware.take());
+                }
+                self.send_extra();
+            }
             StreamState::Paused if self.note.is_some() => self.send_extra(),
             // Everything waits for `resume`.
             StreamState::Pausing | StreamState::Paused if self.is_frozen => {}
@@ -909,12 +963,27 @@ impl Stream {
             let command = self.commands[self.sent].1.clone();
             self.sent += 1;
             self.known.learn(&command);
+            if let Some(volumetric) = volumetric(&command) {
+                self.volumetric = volumetric;
+            }
             if self.is_live {
                 self.numbers
                     .add(self.number + 1, self.commands[self.sent - 1].0);
             }
             self.write_line(&command);
         }
+    }
+
+    /// The command that moves only the filament, by so many millimetres.
+    fn move_filament(&self, length: f64) -> String {
+        let amount = length * self.volumetric.unwrap_or(1.0);
+        let amount = (amount * 1e5).round() / 1e5;
+        format!("G1 E{amount} F1800")
+    }
+
+    /// Whether the machine gets the filament as a volume in mm³ now, and not as a length in mm.
+    pub fn is_volumetric(&self) -> bool {
+        self.volumetric.is_some()
     }
 
     /// Takes the nozzle away from the part.
@@ -928,7 +997,7 @@ impl Stream {
         }
         let before = self.known.clone();
         if before.is_flowing {
-            self.extra.push_back("G1 E-1 F1800".to_owned());
+            self.extra.push_back(self.move_filament(-1.0));
         }
         let raised = before.z.map(|z| (z + LIFT).min(self.highest).max(z));
         let raised = raised.filter(|raised| Some(*raised) != before.z);
@@ -985,6 +1054,12 @@ impl Stream {
             self.output.extend_from_slice(command.as_bytes());
             self.output.push(b'\n');
         }
+        let mut count = commands.len();
+        if self.volumetric.take().is_some() {
+            // The machine keeps it, and the next program may have lengths.
+            self.output.extend_from_slice(b"M200 S0\n");
+            count += 1;
+        }
         // `M410` ends a hold too.
         self.is_frozen = false;
         if self.window.is_used() {
@@ -992,7 +1067,7 @@ impl Stream {
             self.window.clear();
             self.awaited = 0;
         }
-        self.awaited += commands.len();
+        self.awaited += count;
         self.state = StreamState::Stopping(reason);
     }
 
@@ -1009,6 +1084,7 @@ impl Stream {
         self.extra.clear();
         self.window.clear();
         self.awaited = 0;
+        self.reading = None;
         self.is_repeated = false;
         self.is_frozen = false;
         self.note = None;
@@ -1016,6 +1092,7 @@ impl Stream {
     }
 
     fn close(&mut self, reason: Option<&str>) {
+        self.reading = None;
         self.state = StreamState::Closed(reason.map(str::to_owned));
     }
 }
@@ -1024,20 +1101,47 @@ impl Known {
     fn learn(&mut self, code: &str) {
         let mut words = code.split_whitespace();
         match words.next() {
-            Some("G28") => self.z = None,
+            Some("G28" | "G92") => self.z = None,
+            Some("G90") => self.is_relative = false,
+            // Nobody can go back to a height that is not known.
+            Some("G91") => (self.is_relative, self.z) = (true, None),
+            Some("M82") => (self.is_filament_absolute, self.is_flowing) = (true, false),
+            Some("M83") => self.is_filament_absolute = false,
+            Some("G10") => self.is_flowing = false,
+            Some("G11") => self.is_flowing = true,
             Some("G0" | "G1" | "G2" | "G3" | "G5") => {
-                self.z = height(code).or(self.z);
+                if !self.is_relative {
+                    self.z = height(code).or(self.z);
+                }
                 for word in words {
                     if let Some(speed) = word.strip_prefix('F') {
                         self.speed = Some(speed.to_owned());
                     } else if let Some(length) = word.strip_prefix('E') {
-                        self.is_flowing = !length.starts_with('-');
+                        self.is_flowing = !self.is_filament_absolute && !length.starts_with('-');
                     }
                 }
             }
             _ => {}
         }
     }
+}
+
+/// What `M200` changes: the section of the filament if its amounts are volumes from now on. `None` for other commands.
+///
+/// See <https://marlinfw.org/docs/gcode/M200.html>.
+fn volumetric(code: &str) -> Option<Option<f64>> {
+    let mut words = code.split_whitespace();
+    words.next().filter(|command| *command == "M200")?;
+    let (mut is_on, mut diameter) = (None, None);
+    for word in words {
+        if let Some(value) = word.strip_prefix('S') {
+            is_on = Some(value != "0");
+        } else if let Some(value) = word.strip_prefix('D') {
+            diameter = value.parse().ok().filter(|diameter| *diameter > 0.0);
+        }
+    }
+    let is_on = is_on.unwrap_or(diameter.is_some());
+    Some(is_on.then(|| filament_area(diameter.unwrap_or(1.75))))
 }
 
 /// Whether the program waits for the user here.
@@ -1079,8 +1183,13 @@ fn asked_again(lower: &str) -> Option<u64> {
 }
 
 /// Whether an error is about a damaged line. The printer then asks for it again.
+///
+/// Printhor says `ParserError` if a line makes no sense, before it gets to the checksum. The programs here only have
+/// lines that do, so it was damaged.
 fn is_transmission(lower: &str) -> bool {
-    lower.contains("checksum") || lower.contains("line number")
+    ["checksum", "line number", "parsererror"]
+        .iter()
+        .any(|sign| lower.contains(sign))
 }
 
 #[cfg(test)]
@@ -1335,6 +1444,110 @@ mod tests {
         // A line that is not known any more.
         other.receive(b"Resend: 1\nok\n");
         assert_eq!(commands(&mut other), STOP);
+    }
+
+    /// What Printhor says if a part of the line was lost.
+    #[test]
+    fn a_line_that_printhor_cannot_read_is_sent_again() {
+        let mut stream = started(false, false);
+        let line = sent(&mut stream);
+        stream.receive(b"Error:ParserError\nResend: 1\nok\n");
+        assert_eq!(sent(&mut stream), line);
+        stream.receive(b"ok\n");
+        assert_eq!(commands(&mut stream), ["M109 R200"]);
+    }
+
+    #[test]
+    fn the_settings_of_the_machine_are_asked() {
+        let mut stream = connected();
+        stream.ask_settings();
+        assert!(stream.is_asking() && !stream.is_free());
+        assert_eq!(commands(&mut stream), ["M115"]);
+        // One question at a time.
+        stream.ask_settings();
+        stream.receive(b"FIRMWARE_NAME:Marlin\nCap:ARCS:1\nok\n");
+        assert_eq!(commands(&mut stream), ["M503"]);
+        // A damaged line is sent again.
+        stream.receive(b"Error:checksum mismatch\nResend: 2\nok\n");
+        assert_eq!(commands(&mut stream), ["M503"]);
+        assert_eq!(stream.firmware(), None);
+        stream.receive(b"echo:; Maximum feedrates (units/s):\necho:  M203 X200.0 Y200.0\nok\n");
+        assert!(stream.is_free() && !stream.is_asking());
+        let report = stream.firmware().unwrap();
+        assert_eq!(report.value("M203", 'X'), Some(200.0));
+        assert_eq!(report.has("ARCS"), Some(true));
+        // A print goes on as always.
+        assert!(stream.print(PROGRAM, false, false).unwrap());
+        assert_eq!(obeyed(&mut stream).len(), 5);
+        // A firmware without that command.
+        stream.ask_settings();
+        commands(&mut stream);
+        stream.receive(b"ok\n");
+        commands(&mut stream);
+        stream.receive(b"echo:Unknown command: \"M503\"\nok\n");
+        assert!(stream.is_free() && stream.firmware().unwrap().is_empty());
+        // It may end in between.
+        stream.ask_settings();
+        stream.receive(b"Error:Printer halted. kill() called!\n");
+        assert!(!stream.is_asking());
+        let mut stream = Stream::new(Protocol::Grbl);
+        stream.ask_settings();
+        assert!(!stream.is_asking());
+    }
+
+    const VOLUMETRIC: &str = "G28\nM200 S1 D2\nG1 X5 Z2 E1 F900\nG0 X4\nG0 Z4\nM200 S0\nG0 X0\n";
+
+    /// Obeys this number of commands.
+    fn obey(stream: &mut Stream, count: usize) {
+        for _ in 0..count {
+            assert_eq!(commands(stream).len(), 1);
+            stream.receive(b"ok\n");
+        }
+    }
+
+    #[test]
+    fn a_pause_moves_volumes_while_the_program_does() {
+        let mut stream = connected();
+        assert!(stream.print(VOLUMETRIC, false, false).unwrap());
+        obey(&mut stream, 2);
+        assert!(stream.is_volumetric());
+        assert_eq!(commands(&mut stream), ["G1 X5 Z2 E1 F900"]);
+        stream.pause();
+        stream.receive(b"ok\n");
+        // One millimetre of a filament of 2 mm has π mm³.
+        assert_eq!(obeyed(&mut stream)[1], "G1 E-3.14159 F1800");
+        stream.resume();
+        let back = obeyed(&mut stream);
+        assert!(back.contains(&"G1 E3.14159 F1800".to_owned()), "{back:?}");
+        assert!(!stream.is_volumetric());
+        assert_eq!(stream.outcome(), Some(&Outcome::Done));
+    }
+
+    #[test]
+    fn a_cancelled_print_goes_back_to_lengths() {
+        let mut stream = connected();
+        assert!(stream.print(VOLUMETRIC, false, false).unwrap());
+        obey(&mut stream, 2);
+        stream.cancel();
+        let all = commands(&mut stream);
+        assert_eq!(all.last().map(String::as_str), Some("M200 S0"));
+        assert!(!stream.is_volumetric());
+        // All have an answer, and then the printer is free.
+        stream.receive(&b"ok\n".repeat(all.len()));
+        obeyed(&mut stream);
+        assert_eq!(*stream.state(), StreamState::Idle);
+        assert_eq!(stream.outcome(), Some(&Outcome::Cancelled));
+    }
+
+    #[test]
+    fn a_pause_after_relative_movements_does_not_go_back_to_a_wrong_height() {
+        let mut stream = connected();
+        let program = "G28\nG0 Z5 F900\nG91\nG0 Z1\nG0 X1\nG90\nG0 X0\n";
+        assert!(stream.print(program, false, false).unwrap());
+        obey(&mut stream, 4);
+        stream.pause();
+        let all = obeyed(&mut stream);
+        assert!(all.iter().all(|command| !command.contains('Z')), "{all:?}");
     }
 
     #[test]

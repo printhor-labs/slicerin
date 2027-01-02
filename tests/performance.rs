@@ -132,7 +132,7 @@ fn measure(case: Case) {
     };
     session.run(&request, &()).unwrap();
     if shape != LayerShape::Flat {
-        let mut settings = *session.settings();
+        let mut settings = session.settings().clone();
         settings.process.layer_shape = shape;
         settings.machine.nozzle_length_mm = 15.0;
         session.run(&ChangeSettings { settings }, &()).unwrap();

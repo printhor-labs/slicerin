@@ -33,6 +33,8 @@ const APP: &[&str] = &[
 /// The files with errors that may reach the user.
 const BELOW: &[&str] = &[
     include_str!("../../../engine/src/error.rs"),
+    include_str!("../../../engine/src/firmware.rs"),
+    include_str!("../../../engine/src/template.rs"),
     include_str!("../../../engine/src/operations/photos.rs"),
     include_str!("../../../engine/src/recipe/expression.rs"),
     include_str!("../../../cut/src/plan.rs"),

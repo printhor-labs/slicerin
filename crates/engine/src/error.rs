@@ -15,6 +15,7 @@ use thiserror::Error;
 use crate::document::ObjectId;
 use crate::operations::PlanId;
 use crate::recipe::{DimensionError, ScanJob};
+use crate::template::TemplateError;
 
 /// How many kinds of problems of a program are described.
 const DESCRIBED: usize = 5;
@@ -197,6 +198,9 @@ pub enum OperationError {
     /// Some settings, or parts of a placement, are not valid.
     #[error("{}", lines(.0))]
     Settings(Vec<InvalidSetting>),
+    /// The G-code of the user has a name without a value.
+    #[error(transparent)]
+    Template(#[from] TemplateError),
     /// The objects do not fit next to each other on the bed.
     #[error(
         "the objects do not all fit on the bed of {width} x {depth} mm; use a smaller gap, or remove some of them"
